@@ -45,6 +45,7 @@ impl Shell {
         self.detail.image_ready_seen = false;
         if let Some(model) = self.model() {
             model.retain_detail_progress(|_| false);
+            model.clear_detail_downloads();
         }
         if self.page == crate::state::Page::Detail {
             self.ensure_detail_media();
@@ -170,8 +171,11 @@ impl Shell {
         );
     }
 
-    /// Keep progress only for the current post's live request or the current
-    /// video; neighbours may be downloading but their progress never paints.
+    /// Keep progress for the current post's live request, the current video
+    /// and every download still running in the background; neighbours may be
+    /// downloading but their progress never paints (the loading slot reads
+    /// only its own post's entry). Dropping a running download's progress
+    /// here is what made returning to it flash a restarted bar.
     pub(crate) fn drop_stale_detail_progress(&mut self) {
         let video_id = self.detail.video.as_ref().map(|(id, _)| *id).or_else(|| {
             match self.detail.video_state {
@@ -183,7 +187,10 @@ impl Shell {
             .current_detail_id()
             .filter(|id| self.detail.requests.contains_key(id));
         if let Some(model) = self.model().cloned() {
-            model.retain_detail_progress(|id| Some(id) == current_request || Some(id) == video_id);
+            let running = model.detail_download_running_ids();
+            model.retain_detail_progress(|id| {
+                Some(id) == current_request || Some(id) == video_id || running.contains(&id)
+            });
         }
     }
 
@@ -319,9 +326,42 @@ impl Shell {
     }
 
     fn request_detail_media(&mut self, model: Arc<AppModel>, id: PostId, is_video: bool) {
-        // `Latest` has one answer slot; every new request supersedes the old
+        // The download itself lives in the model, keyed by post id, and runs
+        // on its own worker thread: swiping to another post supersedes the
+        // `Latest` waiter below but cannot orphan or duplicate the download,
+        // and swiping back re-attaches to the same entry (or replays its
+        // finished path) instead of starting a second download from byte 0.
+        let (download, started) = model.begin_detail_download(id, model.search_gen());
+        if started {
+            let worker_model = Arc::clone(&model);
+            let worker_download = Arc::clone(&download);
+            let spawned = std::thread::Builder::new()
+                .name("leafbooru-detail-download".to_owned())
+                .spawn(move || {
+                    let _permit = worker_model.acquire_detail_download_slot();
+                    let progress_model = Arc::clone(&worker_model);
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        worker_model.media_path_with_progress(
+                            id,
+                            MediaVariant::Full,
+                            is_video,
+                            &mut |done, total| {
+                                progress_model.note_detail_progress(id, done, total);
+                            },
+                        )
+                    }))
+                    .unwrap_or_else(|_| Err("detail download worker panicked".to_owned()));
+                    worker_download.finish(result);
+                });
+            if spawned.is_err() {
+                download.finish(Err("detail download worker spawn failed".to_owned()));
+            }
+        }
+        // `Latest` has one answer slot; every new waiter supersedes the old
         // one, so only the newest id may stay in the map or a revisit could
-        // wait forever on an answer that will never arrive.
+        // wait forever on an answer that will never arrive. Superseding a
+        // waiter costs nothing: the download keeps running in the model and
+        // the next visit submits a fresh waiter for the same entry.
         self.detail.requests.clear();
         self.detail.requests.insert(id, self.detail.next_request);
         let request = self.detail.next_request;
@@ -332,17 +372,7 @@ impl Shell {
         self.tasks
             .detail_latest
             .request((request, id), move |(request, id)| {
-                let progress_model = Arc::clone(&model);
-                let result = model
-                    .media_path_with_progress(
-                        id,
-                        MediaVariant::Full,
-                        is_video,
-                        &mut |done, total| {
-                            progress_model.note_detail_progress(id, done, total);
-                        },
-                    )
-                    .map_err(|error| error.to_string());
+                let result = download.wait();
                 DetailAnswer {
                     request,
                     id,
@@ -350,5 +380,164 @@ impl Shell {
                     result,
                 }
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use leafbooru_core::models::PostId;
+
+    use crate::grid::thumbs::ThumbPool;
+    use crate::model::DownloadProgress;
+    use crate::tests::TestEnv;
+
+    use super::*;
+
+    fn image_posts(shell: &Shell) -> [(usize, PostId); 2] {
+        let model = shell.model().expect("fixture model");
+        let tiles = shell.grid.tiles.borrow();
+        let mut found = Vec::new();
+        for (index, tile) in tiles.iter().enumerate() {
+            if !tile.video {
+                let post = model.post_at(index).expect("post");
+                found.push((index, post.id));
+            }
+            if found.len() == 2 {
+                break;
+            }
+        }
+        [found[0], found[1]]
+    }
+
+    /// Swiping away mid-download and back must re-attach to the same download:
+    /// one worker ever started for the post, the same registry entry, and its
+    /// progress retained instead of restarting at zero.
+    #[test]
+    fn swipe_away_and_back_keeps_one_download() {
+        let env = TestEnv::new("detail-download-dedupe");
+        let mut shell = env.shell_with_posts(20);
+        let [(index_a, id_a), (index_b, id_b)] = image_posts(&shell);
+        let model = shell.model().expect("fixture model").clone();
+
+        // A running entry with no worker behind it: deterministic still-loading
+        // state (finish() at the end releases the blocked waiter).
+        let (entry_a, started) = model.begin_detail_download(id_a, model.search_gen());
+        assert!(started, "first visit starts the download");
+
+        shell.open_detail(index_a);
+        assert!(
+            Arc::ptr_eq(&entry_a, &model.detail_download(id_a).expect("entry A")),
+            "opening the post joins the running download"
+        );
+        assert_eq!(model.detail_download_starts(id_a), 1);
+        model.note_detail_progress(id_a, 4096, Some(16 * 1024));
+
+        shell.jump_detail(index_b);
+        assert_eq!(
+            model.detail_progress(id_a),
+            Some(DownloadProgress {
+                done: 4096,
+                total: Some(16 * 1024)
+            }),
+            "progress survives swiping away while the download runs"
+        );
+
+        shell.jump_detail(index_a);
+        assert_eq!(
+            model.detail_download_starts(id_a),
+            1,
+            "returning must not start a second download"
+        );
+        assert!(
+            Arc::ptr_eq(&entry_a, &model.detail_download(id_a).expect("entry A")),
+            "returning re-attaches to the same download entry"
+        );
+        assert_eq!(
+            shell.detail.requests.len(),
+            1,
+            "exactly one live waiter exists (for the current post)"
+        );
+        assert!(
+            shell.detail.requests.contains_key(&id_a),
+            "the live waiter is for post A again"
+        );
+        assert_eq!(model.detail_progress(id_a).map(|progress| progress.done), Some(4096));
+        assert_eq!(
+            model.detail_download_starts(id_b),
+            1,
+            "the post visited in between downloaded exactly once too"
+        );
+
+        entry_a.finish(Err("test done".to_owned()));
+    }
+
+    /// The neighbour preview is a thumbnail request only; previewing a post
+    /// whose full media is downloading (or already downloaded) never spawns a
+    /// second full download, and the current post spawns exactly one.
+    #[test]
+    fn neighbour_preview_never_spawns_a_second_full_download() {
+        let env = TestEnv::new("detail-download-preview");
+        let mut shell = env.shell_with_posts(20);
+        let [(index_a, id_a), (index_b, id_b)] = image_posts(&shell);
+        let model = shell.model().expect("fixture model").clone();
+        shell.grid.thumbs = Some(ThumbPool::new(Arc::clone(&model)));
+        shell
+            .grid
+            .thumbs
+            .as_ref()
+            .expect("thumbs")
+            .set_waker(Arc::new(|| {}));
+
+        shell.open_detail(index_a);
+        shell.jump_detail(index_b);
+        shell.jump_detail(index_a);
+
+        assert_eq!(
+            model.detail_download_starts(id_a),
+            1,
+            "previewing A while away and returning spawn no second Full download"
+        );
+        assert_eq!(
+            model.detail_download_starts(id_b),
+            1,
+            "the current post spawns exactly one Full download"
+        );
+    }
+
+    /// A finished download replays its path to a later waiter without any new
+    /// download (the cache-hit path stays instant).
+    #[test]
+    fn finished_download_reattaches_without_new_download() {
+        let env = TestEnv::new("detail-download-finished");
+        let mut shell = env.shell_with_posts(20);
+        let [(index_a, id_a), _] = image_posts(&shell);
+        let model = shell.model().expect("fixture model").clone();
+
+        let path = PathBuf::from("/cache/finished.jpg");
+        let (entry, started) = model.begin_detail_download(id_a, model.search_gen());
+        assert!(started);
+        entry.finish(Ok(path.clone()));
+
+        shell.open_detail(index_a);
+        assert_eq!(
+            model.detail_download_starts(id_a),
+            1,
+            "a finished download is reused, not restarted"
+        );
+        assert!(shell.detail.requests.contains_key(&id_a));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let answer = loop {
+            if let Some(answer) = shell.tasks.detail_latest.take() {
+                break answer;
+            }
+            assert!(Instant::now() < deadline, "the waiter answer lands");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(answer.id, id_a);
+        assert_eq!(answer.result, Ok(path));
+        assert_eq!(model.detail_download_starts(id_a), 1);
     }
 }

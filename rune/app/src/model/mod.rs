@@ -9,7 +9,7 @@ mod source;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Instant;
 
 use leafbooru_core::cache::DiskCache;
@@ -34,6 +34,111 @@ pub struct DownloadProgress {
     /// total. `None` while the header is absent and bytes are still arriving.
     pub total: Option<u64>,
 }
+
+/// One full-media download for a detail post: the worker thread that runs it
+/// and every waiter that re-attaches after the user swipes away and back share
+/// this entry, so a post never downloads twice at once. It lives in the model,
+/// not the shell, so a page change (which clears the shell's request map and
+/// supersedes the `Latest` answer slot) cannot orphan the download or lose
+/// its result: returning to the post waits on the same entry instead of
+/// starting over from byte zero.
+pub(crate) struct DetailDownload {
+    generation: u64,
+    state: Mutex<Option<Result<PathBuf, String>>>,
+    ready: Condvar,
+}
+
+impl DetailDownload {
+    fn new(generation: u64) -> Self {
+        Self {
+            generation,
+            state: Mutex::new(None),
+            ready: Condvar::new(),
+        }
+    }
+
+    pub(crate) fn finish(&self, result: Result<PathBuf, String>) {
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.is_none() {
+                *state = Some(result);
+            }
+        }
+        self.ready.notify_all();
+    }
+
+    pub(crate) fn wait(&self) -> Result<PathBuf, String> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(result) = state.as_ref() {
+                return result.clone();
+            }
+            state = self
+                .ready
+                .wait(state)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn result(&self) -> Option<Result<PathBuf, String>> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn is_running(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+    }
+}
+
+/// Counting semaphore capping concurrent detail download workers, so swiping
+/// through many posts queues threads on a condvar instead of opening many
+/// downloads at once (the count matches the old shared `Latest` pool cap).
+struct DownloadSlots {
+    available: Mutex<usize>,
+    ready: Condvar,
+}
+
+pub(crate) struct DownloadSlotPermit {
+    slots: Arc<DownloadSlots>,
+}
+
+impl DownloadSlots {
+    fn new(permits: usize) -> Self {
+        Self {
+            available: Mutex::new(permits),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn acquire(self: &Arc<Self>) -> DownloadSlotPermit {
+        let mut available = self.available.lock().unwrap_or_else(|e| e.into_inner());
+        while *available == 0 {
+            available = self.ready.wait(available).unwrap_or_else(|e| e.into_inner());
+        }
+        *available -= 1;
+        DownloadSlotPermit {
+            slots: Arc::clone(self),
+        }
+    }
+}
+
+impl Drop for DownloadSlotPermit {
+    fn drop(&mut self) {
+        {
+            let mut available = self
+                .slots
+                .available
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *available += 1;
+        }
+        self.slots.ready.notify_one();
+    }
+}
+
+const DETAIL_DOWNLOAD_WORKERS: usize = 4;
 
 /// Thumbnail throughput for the diagnostics HUD (grid page only).
 #[derive(Clone, Copy, Debug, Default)]
@@ -77,6 +182,12 @@ pub struct AppModel {
     detail_progress_rev: AtomicU64,
     /// Last revision the detail tick consumed.
     detail_progress_seen: AtomicU64,
+    /// Full-media downloads keyed by post id; see [`DetailDownload`]. Entries
+    /// are replaced on a search-generation change or after a failure.
+    detail_downloads: Mutex<HashMap<PostId, Arc<DetailDownload>>>,
+    /// How many download workers were ever started per post id.
+    detail_download_starts: Mutex<HashMap<PostId, u64>>,
+    detail_download_slots: Arc<DownloadSlots>,
     /// Queue/in-flight thumbnail requests for the HUD.
     thumb_track: Mutex<ThumbTrack>,
     thumb_completed: AtomicU64,
@@ -135,6 +246,9 @@ impl AppModel {
             detail_progress: Mutex::new(HashMap::new()),
             detail_progress_rev: AtomicU64::new(0),
             detail_progress_seen: AtomicU64::new(0),
+            detail_downloads: Mutex::new(HashMap::new()),
+            detail_download_starts: Mutex::new(HashMap::new()),
+            detail_download_slots: Arc::new(DownloadSlots::new(DETAIL_DOWNLOAD_WORKERS)),
             thumb_track: Mutex::new(ThumbTrack {
                 generation: 0,
                 started: HashMap::new(),
@@ -330,6 +444,80 @@ impl AppModel {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|id, _| keep(*id));
+    }
+
+    /// Join the download for `id` under `generation`, creating it when there
+    /// is nothing reusable. The bool says whether the caller must run the
+    /// download: it is false while a worker is already running and after a
+    /// success (the finished path is reused), and true for a first attempt or
+    /// a retry after a failure. A generation mismatch (new search or source,
+    /// where the same id may name different media) always starts fresh.
+    pub(crate) fn begin_detail_download(
+        &self,
+        id: PostId,
+        generation: u64,
+    ) -> (Arc<DetailDownload>, bool) {
+        let mut downloads = self
+            .detail_downloads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = downloads.get(&id)
+            && existing.generation == generation
+            && !matches!(existing.result(), Some(Err(_)))
+        {
+            return (Arc::clone(existing), false);
+        }
+        let entry = Arc::new(DetailDownload::new(generation));
+        downloads.insert(id, Arc::clone(&entry));
+        let mut starts = self
+            .detail_download_starts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *starts.entry(id).or_default() += 1;
+        (entry, true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn detail_download(&self, id: PostId) -> Option<Arc<DetailDownload>> {
+        self.detail_downloads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .cloned()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn detail_download_starts(&self, id: PostId) -> u64 {
+        self.detail_download_starts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn detail_download_running_ids(&self) -> Vec<PostId> {
+        self.detail_downloads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(_, entry)| entry.is_running())
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// Forget every download entry (the disk cache was cleared, so finished
+    /// paths point at deleted files). Workers still running keep their entry
+    /// alive through their own `Arc` and finish into it harmlessly.
+    pub(crate) fn clear_detail_downloads(&self) {
+        self.detail_downloads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    pub(crate) fn acquire_detail_download_slot(&self) -> DownloadSlotPermit {
+        Arc::clone(&self.detail_download_slots).acquire()
     }
 
     /// True once per progress revision.
