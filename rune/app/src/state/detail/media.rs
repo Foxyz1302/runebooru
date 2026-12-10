@@ -70,8 +70,6 @@ impl Shell {
         self.retain_detail_media();
         self.drop_stale_detail_progress();
         self.request_detail_previews();
-        // A page change re-arms the chrome auto-hide timer for the new post.
-        self.note_video_activity();
     }
 
     /// Keep the pager neighbours' grid previews warm so a drag shows them

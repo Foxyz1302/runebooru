@@ -256,10 +256,8 @@ impl Shell {
             .current()
             .min(self.post_count().saturating_sub(1));
         if index != self.detail.index {
-            // Chrome visibility persists across page changes: the per-post
-            // reset in `on_detail_index_changed` re-reveals chrome as video
-            // activity, so restore the pre-swipe state afterwards.
-            let chrome_visible = self.detail.chrome_visible;
+            // Chrome visibility persists across page changes within detail;
+            // only a fresh open resets it (see `open_detail`).
             self.detail.index = index;
             if self.detail.reset_zoom_on_page_change {
                 self.detail.reset_zoom_on_page_change = false;
@@ -267,10 +265,6 @@ impl Shell {
             }
             self.on_detail_index_changed();
             self.ensure_detail_media();
-            if !chrome_visible {
-                self.detail.chrome_visible = false;
-                self.detail.chrome_deadline = None;
-            }
         } else if !self.detail.pager.is_animating() {
             // A drag that snapped back never changed page; drop the request.
             self.detail.reset_zoom_on_page_change = false;
