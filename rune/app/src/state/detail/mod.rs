@@ -66,11 +66,19 @@ pub(crate) struct DetailState {
     /// `ui.last_now` when the current open request was issued; the wait is
     /// bounded from here so a stream that never opens goes idle.
     pub(crate) video_wait_started: f64,
-    /// While playing, hide the scrub/control bar after a quiet period.
-    pub(crate) video_chrome_visible: bool,
-    pub(crate) video_chrome_deadline: Option<f64>,
-    /// Set when input revealed a hidden bar; `poll` must report the change.
-    pub(crate) video_chrome_dirty: bool,
+    /// Unified detail chrome visibility (back/counter/arrows/tags + video
+    /// controls). Tap toggles it; it auto-hides after a quiet period while an
+    /// image is shown or a video plays. Paused/ended/failed keep it shown.
+    pub(crate) chrome_visible: bool,
+    pub(crate) chrome_deadline: Option<f64>,
+    /// Set when input revealed/toggled hidden chrome; `poll` must report it.
+    pub(crate) chrome_dirty: bool,
+    /// Chrome visibility captured on drag Down, before pointer-move reveals;
+    /// a clean tap restores the opposite of this.
+    pub(crate) chrome_was_visible_at_drag_start: bool,
+    /// Video fullscreen toggle (Android: orientation lock; desktop: window
+    /// fullscreen). Reset with the video session.
+    pub(crate) video_fullscreen: bool,
     pub(crate) sheet: bool,
     /// The current gesture was handed from a zoom pan to the pager; the pager
     /// owns the rest of it and the zoom must not pan until the finger lifts.
@@ -112,9 +120,11 @@ impl Default for DetailState {
             video_speed: 1.0,
             video_sampled_at: 0.0,
             video_wait_started: 0.0,
-            video_chrome_visible: true,
-            video_chrome_deadline: None,
-            video_chrome_dirty: false,
+            chrome_visible: true,
+            chrome_deadline: None,
+            chrome_dirty: false,
+            chrome_was_visible_at_drag_start: true,
+            video_fullscreen: false,
             sheet: false,
             pager_handoff: false,
             image_ready_seen: false,
@@ -145,10 +155,12 @@ impl Shell {
         self.update_zoom_bounds();
         self.ensure_detail_media();
         self.refresh_detail_ambient();
+        crate::detail::video::set_system_immersive(true);
     }
 
     pub(crate) fn close_detail(&mut self) {
         self.page = super::Page::Grid;
+        crate::detail::video::set_system_immersive(false);
         self.grid.restore_scroll_frames = 3;
         self.reset_video();
         self.detail.zoom.reset();

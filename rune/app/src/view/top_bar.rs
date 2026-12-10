@@ -5,7 +5,7 @@ use rune::{El, col, el, row, text, text_input};
 
 use crate::state::Shell;
 
-use super::controls::action_chip;
+use super::controls::{icon_chip, icons};
 
 /// Two-line HUD block: frame timings first, thumbnail stats second.
 fn hud_column(frame: &str, thumbs: &str, width: f32, theme: &tok::Theme) -> El {
@@ -92,10 +92,14 @@ pub(crate) fn top_bar(
                     .on_edit(|s: &mut Shell| &mut s.query)
                     .on_submit(|s: &mut Shell, _| s.submit()),
             )
-            .child(action_chip("search", "go", false, theme, |s| s.submit()))
+            .child(icon_chip("search", icons::SEARCH, "Search", false, theme, |s| {
+                s.submit()
+            }))
             .child(
-                action_chip("settings", "set", false, theme, |s| s.open_settings())
-                    .focus_on_press(),
+                icon_chip("settings", icons::SETTINGS, "Settings", false, theme, |s| {
+                    s.open_settings()
+                })
+                .focus_on_press(),
             );
     } else if medium {
         capsule = capsule.child(text("leafbooru").font(type_::TITLE).color(theme.text));
@@ -127,12 +131,14 @@ pub(crate) fn top_bar(
                     .on_edit(|s: &mut Shell| &mut s.query)
                     .on_submit(|s: &mut Shell, _| s.submit()),
             )
-            .child(action_chip("search", "Search", false, theme, |s| {
+            .child(icon_chip("search", icons::SEARCH, "Search", false, theme, |s| {
                 s.submit()
             }))
             .child(
-                action_chip("settings", "settings", false, theme, |s| s.open_settings())
-                    .focus_on_press(),
+                icon_chip("settings", icons::SETTINGS, "Settings", false, theme, |s| {
+                    s.open_settings()
+                })
+                .focus_on_press(),
             );
     } else {
         let search = text_input(&shell.query, type_::BODY)
@@ -173,12 +179,14 @@ pub(crate) fn top_bar(
         capsule = capsule
             .child(el().grow(1.0))
             .child(search)
-            .child(action_chip("search", "Search", false, theme, |s| {
+            .child(icon_chip("search", icons::SEARCH, "Search", false, theme, |s| {
                 s.submit()
             }))
             .child(
-                action_chip("settings", "settings", false, theme, |s| s.open_settings())
-                    .focus_on_press(),
+                icon_chip("settings", icons::SETTINGS, "Settings", false, theme, |s| {
+                    s.open_settings()
+                })
+                .focus_on_press(),
             );
     }
     row()

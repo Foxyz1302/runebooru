@@ -122,7 +122,9 @@ defaults apps to 60 Hz if neither vote lands. Debug intent extras: `fixtures`, `
   pager, pinch/double-tap zoom, vertical dismiss and page clipping work on video. Fixture
   640×360 plays; 1080p60 vertical and 4K60 landscape are smooth on the direct-sampled
   importer (4K60 at 1220×686: p50 17.6 ms, p95 34.0 ms; was 25.2 / 75-92 ms on `1ecebea`).
-  Audio, HEVC/AV1 and background lifecycle remain unverified.
+  Detail chrome is unified (tap toggles, 3 s auto-hide with fade, immersive
+  system UI in detail) with Lucide icon controls and a fullscreen orientation
+  toggle. Audio, HEVC/AV1 and background lifecycle remain unverified.
   Emulator smoke: a Sankaku search returns posts through the webpki TLS client; with Vulkan
   disabled the app falls back to GLES.
 - Final verification (2026-12-08): 240-post wheel gate (12 pages, 240 unique tiles, no blank

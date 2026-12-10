@@ -42,6 +42,24 @@ mod surface;
 #[cfg(target_os = "android")]
 pub use surface::VideoSession;
 
+/// Hide or show the system bars (immersive detail view). No-op on desktop.
+pub fn set_system_immersive(immersive: bool) {
+    #[cfg(target_os = "android")]
+    leafbooru_video_android::set_immersive(immersive);
+    #[cfg(not(target_os = "android"))]
+    let _ = immersive;
+}
+
+/// Lock the Android activity orientation (`mode` is an ActivityInfo value;
+/// -1 = unspecified). No-op on desktop, where the fullscreen toggle drives
+/// the window instead.
+pub fn set_video_orientation(mode: i32) {
+    #[cfg(target_os = "android")]
+    leafbooru_video_android::set_orientation(mode);
+    #[cfg(not(target_os = "android"))]
+    let _ = mode;
+}
+
 /// Create the Android video reader at the render size and return its
 /// generation. Returns `0` on desktop or when the host is not ready.
 pub fn prepare_native_surface(width: u32, height: u32) -> u64 {

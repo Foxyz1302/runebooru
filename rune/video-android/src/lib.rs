@@ -13,7 +13,7 @@ use std::os::fd::{FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
-use jni::objects::{GlobalRef, JObject};
+use jni::objects::{GlobalRef, JObject, JValueGen};
 use jni::sys::{jint, jlong, jobject};
 use jni::{JNIEnv, JavaVM};
 use rune::NativeSurface;
@@ -206,6 +206,46 @@ pub fn attach(generation: u64, surface: NativeSurface) {
     }
 }
 
+/// Total frames pushed into Rune surfaces since process start (diagnostics).
+pub fn pushed_frames() -> u64 {
+    NEXT_FRAME.load(Ordering::Relaxed)
+}
+
+fn call_activity_void(name: &str, sig: &str, args: &[JValueGen<&JObject>]) {
+    let (vm, activity) = {
+        let host = host();
+        let Some(host) = host.as_ref() else {
+            return;
+        };
+        (host.vm.clone(), host.activity.clone())
+    };
+    let (Some(vm), Some(activity)) = (vm, activity) else {
+        return;
+    };
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return;
+    };
+    let _ = env.call_method(&activity, name, sig, args);
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+}
+
+/// Hide or show the system bars (immersive detail view).
+pub fn set_immersive(immersive: bool) {
+    call_activity_void("setVideoImmersive", "(Z)V", &[immersive.into()]);
+}
+
+/// Lock activity orientation (`mode` is an `ActivityInfo` orientation value;
+/// -1 = unspecified).
+pub fn set_orientation(mode: i32) {
+    call_activity_void(
+        "setVideoOrientation",
+        "(I)V",
+        &[jint::from(mode).into()],
+    );
+}
+
 /// Stop delivering frames for `generation`.
 pub fn detach(generation: u64) {
     let mut host = host_mut();
@@ -361,17 +401,12 @@ pub extern "system" fn Java_dev_foxyz_leafbooru_rune_LeafbooruActivity_nativeVid
     };
     if !FRAME_LOGGED.swap(true, Ordering::Relaxed) {
         eprintln!(
-            "video AHB {:?} format {} usage {}",
+            "video AHB {:?} format {} usage {} caps {:?}",
             frame.size(),
             frame.ahb_format(),
-            frame.desc().usage
+            frame.desc().usage,
+            rune::native_surface::android::import_capabilities()
         );
-        if !rune::native_surface::android::is_supported() {
-            eprintln!(
-                "video AHB unsupported: {:?}",
-                rune::native_surface::android::import_capabilities()
-            );
-        }
     }
     let vm = env.get_java_vm().ok().map(Arc::new);
     let global = env.new_global_ref(&image).ok();

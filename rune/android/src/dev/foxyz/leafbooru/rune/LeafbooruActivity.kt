@@ -14,6 +14,8 @@ import android.os.ParcelFileDescriptor
 import android.system.Os
 import android.view.Choreographer
 import android.view.Surface
+import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.view.SurfaceControl
 import android.view.SurfaceHolder
 import android.view.View
@@ -109,11 +111,11 @@ class LeafbooruActivity : RuneActivity() {
                 w,
                 h,
                 PixelFormat.RGBX_8888,
-                4,
+                6,
                 HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE or HardwareBuffer.USAGE_GPU_COLOR_OUTPUT,
             )
         } else {
-            ImageReader.newInstance(w, h, PixelFormat.RGBX_8888, 4)
+            ImageReader.newInstance(w, h, PixelFormat.RGBX_8888, 6)
         }
         videoReader = reader
         val generation = nativeVideoSurface(reader.surface, w, h)
@@ -169,6 +171,39 @@ class LeafbooruActivity : RuneActivity() {
         videoFrameGeneration = nativeVideoSurface(null, 0, 0)
         videoReader?.close()
         videoReader = null
+    }
+
+    /** Immersive detail view: hide system bars (transient on swipe), or restore them. */
+    fun setVideoImmersive(immersive: Boolean) {
+        runOnUiThread {
+            if (Build.VERSION.SDK_INT >= 30) {
+                val controller = window.decorView.windowInsetsController ?: return@runOnUiThread
+                if (immersive) {
+                    controller.systemBarsBehavior =
+                        WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                    controller.hide(WindowInsets.Type.systemBars())
+                } else {
+                    controller.show(WindowInsets.Type.systemBars())
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                window.decorView.systemUiVisibility = if (immersive) {
+                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+                        View.SYSTEM_UI_FLAG_FULLSCREEN or
+                        View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                        View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                        View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+                        View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                } else {
+                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                }
+            }
+        }
+    }
+
+    /** Lock orientation for fullscreen video (-1 = unspecified). */
+    fun setVideoOrientation(mode: Int) {
+        runOnUiThread { requestedOrientation = mode }
     }
 
     external fun nativeHost()

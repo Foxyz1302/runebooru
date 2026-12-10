@@ -1,10 +1,10 @@
 //! Detail chrome: back, counter, pager arrows, tags button and video controls.
 
 use rune::tok::{self, type_};
-use rune::{Drag, El, Phase, Tx, el, row, text};
+use rune::{Curve, Drag, Easing, El, Phase, Tx, el, row, text};
 
 use crate::state::{Shell, VideoState};
-use crate::view::controls::action_chip;
+use crate::view::controls::{action_chip, icon_chip, icon_text, icon_text_chip, icons};
 
 const EDGE: f32 = 12.0;
 const COUNTER_W: f32 = 92.0;
@@ -15,13 +15,6 @@ fn leading_x(leading: f32) -> f32 {
 
 fn trailing_x(width: f32, trailing: f32, element_w: f32) -> f32 {
     (width - trailing - element_w - EDGE).max(EDGE)
-}
-
-fn video_controls_metrics(width: f32, leading: f32, trailing: f32) -> (f32, f32) {
-    let usable = (width - leading - trailing - 2.0 * EDGE).max(200.0);
-    let controls_w = usable.min(520.0);
-    let left = leading + (width - leading - trailing - controls_w) * 0.5;
-    (left.max(EDGE), controls_w)
 }
 
 fn video_status(state: &VideoState, buffering: bool) -> String {
@@ -57,7 +50,7 @@ fn speed_label(speed: f64) -> String {
 
 pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -> Vec<El> {
     let count = shell.post_count();
-    if count == 0 {
+    if count == 0 || !shell.detail.chrome_visible {
         return Vec::new();
     }
     let [safe_top, safe_right, safe_bottom, safe_left] = safe;
@@ -78,7 +71,13 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
         .radius(8.0)
         .fill(theme.card)
         .on_press(|s: &mut Shell| s.close_detail())
-        .child(text("‹ grid").font(type_::LABEL).color(theme.text));
+        .child(
+            row()
+                .gap(4.0)
+                .items_center()
+                .child(icon_text(icons::CHEVRON_LEFT, 16.0, theme.text))
+                .child(text("grid").font(type_::LABEL).color(theme.text)),
+        );
     chrome.push(back);
     let counter = text(format!("{} / {count}", shell.detail.index + 1))
         .font(type_::LABEL)
@@ -113,7 +112,7 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
                 .radius(8.0)
                 .fill(theme.card)
                 .on_press(|s: &mut Shell| s.step_detail(-1))
-                .child(text("‹").font(type_::TITLE).color(theme.text)),
+                .child(icon_text(icons::CHEVRON_LEFT, 22.0, theme.text)),
         );
         chrome.push(
             el().key("detail-next")
@@ -129,9 +128,16 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
                 .radius(8.0)
                 .fill(theme.card)
                 .on_press(|s: &mut Shell| s.step_detail(1))
-                .child(text("›").font(type_::TITLE).color(theme.text)),
+                .child(icon_text(icons::CHEVRON_RIGHT, 22.0, theme.text)),
         );
     }
+    // On video posts the bottom bar owns the lowest strip; tags floats above
+    // the seek track instead of overlapping the play chip.
+    let tags_bottom = if shell.current_video_id().is_some() {
+        114.0
+    } else {
+        46.0
+    };
     chrome.push(
         el().key("detail-tags")
             .role("button")
@@ -139,15 +145,24 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
             .focusable(true)
             .absolute(
                 safe_left + leading_x(leading),
-                safe_top + (content_height - 46.0).max(EDGE),
+                safe_top + (content_height - tags_bottom).max(EDGE),
             )
             .h(34.0)
             .px(12.0)
             .center()
             .radius(8.0)
             .fill(theme.card)
-            .on_press(|s: &mut Shell| s.detail.sheet = !s.detail.sheet)
-            .child(text("tags").font(type_::LABEL).color(theme.text)),
+            .on_press(|s: &mut Shell| {
+                s.detail.sheet = !s.detail.sheet;
+                s.note_video_activity();
+            })
+            .child(
+                row()
+                    .gap(6.0)
+                    .items_center()
+                    .child(icon_text(icons::TAG, 15.0, theme.text))
+                    .child(text("tags").font(type_::LABEL).color(theme.text)),
+            ),
     );
     if shell.current_video_id().is_some() {
         let settings = shell
@@ -163,8 +178,6 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
         let state = &shell.detail.video_state;
         let duration = shell.detail.video_duration.max(0.0);
         let position = shell.detail.video_position.clamp(0.0, duration.max(0.0));
-        let playing = matches!(state, VideoState::Playing);
-        let show_bar = !playing || shell.detail.video_chrome_visible;
         let has_session = shell.detail.video.is_some();
         let time_label = if shell.detail.video_ui_text.is_empty() {
             format!("{position:5.1} / {duration:5.1}")
@@ -181,9 +194,9 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
         } else {
             video_status(state, shell.detail.buffering)
         };
-        let (left, controls_w) = video_controls_metrics(content_width, leading, trailing);
-        let left = safe_left + left;
-        if show_bar {
+        let bar_w = (content_width - 2.0 * EDGE).max(200.0);
+        let bar_left = safe_left + EDGE;
+        {
             if duration > 0.0
                 && matches!(
                     state,
@@ -219,8 +232,8 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
                         .a11y_value(format!("{position:.1} / {duration:.1} s"))
                         .focusable(true)
                         .keyboard_focus_only()
-                        .absolute(left, safe_top + (content_height - 78.0).max(EDGE))
-                        .w(controls_w)
+                        .absolute(bar_left, safe_top + (content_height - 72.0).max(EDGE))
+                        .w(bar_w)
                         .h(16.0)
                         .items_center()
                         .on_step(|s: &mut Shell, steps: i32, _tx: &mut Tx| {
@@ -260,30 +273,43 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
                                 }
                             }
                         })
-                        .child(track),
+                        .child(track)
+                        .child(
+                            el().absolute(
+                                (played * bar_w - 6.0).clamp(0.0, (bar_w - 12.0).max(0.0)),
+                                2.0,
+                            )
+                            .size(12.0, 12.0)
+                            .radius(6.0)
+                            .fill(tok::accent(0, true))
+                            .a11y_hidden(),
+                        ),
                 );
             }
             let mut controls = row()
                 .key("video-controls")
-                .absolute(left, safe_top + (content_height - 58.0).max(EDGE))
-                .w(controls_w)
+                .absolute(bar_left, safe_top + (content_height - 47.0).max(EDGE))
+                .w(bar_w)
                 .h(40.0)
-                .px(8.0)
                 .gap(8.0)
-                .items_center()
-                .justify_center()
-                .radius(10.0)
-                .fill(theme.card)
-                .child(
+                .items_center();
+            let show_status = matches!(
+                state,
+                VideoState::Opening { .. } | VideoState::Failed { .. } | VideoState::Ended
+            ) || shell.detail.buffering;
+            if show_status {
+                controls = controls.child(
                     text(status)
                         .key("video-status")
                         .font(type_::MONO_CAPTION)
                         .color(theme.text_secondary),
                 );
+            }
             match state {
                 VideoState::Failed { .. } => {
-                    controls = controls.child(action_chip(
+                    controls = controls.child(icon_text_chip(
                         "video-retry",
+                        icons::REFRESH_CCW,
                         "retry",
                         false,
                         theme,
@@ -291,8 +317,9 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
                     ));
                 }
                 VideoState::Ended => {
-                    controls = controls.child(action_chip(
+                    controls = controls.child(icon_text_chip(
                         "video-replay",
+                        icons::ROTATE_CCW,
                         "replay",
                         false,
                         theme,
@@ -305,38 +332,66 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
                     );
                 }
                 VideoState::Playing | VideoState::Paused if has_session => {
+                    let paused = matches!(state, VideoState::Paused);
                     controls = controls
-                        .child(action_chip(
+                        .child(icon_chip(
                             "video-play",
-                            if matches!(state, VideoState::Paused) {
-                                "play"
-                            } else {
-                                "pause"
-                            },
+                            if paused { icons::PLAY } else { icons::PAUSE },
+                            if paused { "Play" } else { "Pause" },
                             false,
                             theme,
                             |s: &mut Shell| s.toggle_video_pause(),
                         ))
-                        .child(action_chip("video-back10", "−10s", false, theme, |s| {
-                            s.seek_video(-10.0)
-                        }))
-                        .child(action_chip("video-fwd10", "+10s", false, theme, |s| {
-                            s.seek_video(10.0)
-                        }))
-                        .child(action_chip(
+                        .child(icon_chip(
+                            "video-back10",
+                            icons::REWIND,
+                            "Back 10 seconds",
+                            false,
+                            theme,
+                            |s| s.seek_video(-10.0),
+                        ))
+                        .child(icon_chip(
+                            "video-fwd10",
+                            icons::FAST_FORWARD,
+                            "Forward 10 seconds",
+                            false,
+                            theme,
+                            |s| s.seek_video(10.0),
+                        ))
+                        .child(icon_chip(
                             "video-mute",
                             if settings.video_muted {
-                                "muted"
+                                icons::VOLUME_OFF
                             } else {
-                                "sound"
+                                icons::VOLUME_ON
+                            },
+                            if settings.video_muted {
+                                "Unmute"
+                            } else {
+                                "Mute"
                             },
                             settings.video_muted,
                             theme,
                             |s| s.toggle_video_mute(),
-                        ))
-                        .child(action_chip(
+                        ));
+                    if !shell.detail.buffering {
+                        controls = controls.child(
+                            text(time_label)
+                                .font(type_::MONO_CAPTION)
+                                .color(theme.text_secondary),
+                        );
+                    }
+                }
+                _ => {}
+            }
+            if matches!(state, VideoState::Playing | VideoState::Paused) {
+                controls = controls.child(el().grow(1.0).h_full());
+                if has_session {
+                    controls = controls
+                        .child(icon_chip(
                             "video-loop",
-                            "loop",
+                            icons::REPEAT,
+                            "Loop",
                             settings.video_loop,
                             theme,
                             |s| s.toggle_video_loop(),
@@ -347,19 +402,64 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
                             (shell.detail.video_speed - 1.0).abs() > 0.01,
                             theme,
                             |s| s.cycle_video_speed(),
-                        ))
-                        .child(
-                            text(time_label)
-                                .font(type_::MONO_CAPTION)
-                                .color(theme.text_secondary),
-                        );
+                        ));
                 }
-                _ => {}
+                controls = controls.child(
+                    el().key("video-fullscreen")
+                        .role("button")
+                        .label("Toggle fullscreen")
+                        .checked(shell.detail.video_fullscreen)
+                        .focusable(true)
+                        .keyboard_focus_only()
+                        .h(30.0)
+                        .px(10.0)
+                        .center()
+                        .radius(7.0)
+                        .fill(if shell.detail.video_fullscreen {
+                            tok::accent(0, true)
+                        } else {
+                            theme.control_track
+                        })
+                        .on_press(|s: &mut Shell, tx: &mut Tx| {
+                            s.toggle_video_fullscreen(tx)
+                        })
+                        .child(icon_text(
+                            if shell.detail.video_fullscreen {
+                                icons::MINIMIZE
+                            } else {
+                                icons::MAXIMIZE
+                            },
+                            16.0,
+                            if shell.detail.video_fullscreen {
+                                theme.bg
+                            } else {
+                                theme.text
+                            },
+                        )),
+                );
             }
+            chrome.push(
+                el().key("video-scrim")
+                    .absolute(safe_left, safe_top + (content_height - 54.0).max(EDGE))
+                    .w(content_width)
+                    .h(54.0)
+                    .fill(theme.bg.alpha(0.45))
+                    .a11y_hidden(),
+            );
             chrome.push(controls);
         }
     }
+    // Unified fade for every chrome element: short enter/exit opacity tweens
+    // instead of pop-in/out when the tap toggle or auto-hide fires.
     chrome
+        .into_iter()
+        .map(|el| {
+            el.transition_opacity_motion(
+                Curve::tween(0.15, Easing::EASE_OUT),
+                Curve::tween(0.12, Easing::EASE_IN),
+            )
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -487,6 +587,13 @@ mod tests {
         assert_eq!(scrub["value"], "1.0 / 3.0 s");
         assert!(rt.find("video-controls").is_some());
         assert!(rt.find("video-retry").is_none());
+    }
+
+    #[test]
+    fn video_chrome_exposes_fullscreen_toggle() {
+        let (rt, tree) = video_shell("video-chrome-fullscreen", VideoState::Paused);
+        assert!(find_a11y(&tree, "video-fullscreen").is_some(), "fullscreen chip");
+        assert!(rt.find("video-fullscreen").is_some());
     }
 
     #[test]

@@ -18,6 +18,7 @@ pub struct VideoSession {
     pixels: Pixels,
     native: NativeSurface,
     native_generation: u64,
+    initial_revision: u64,
     size: (u32, u32),
     surface_size: (u32, u32),
     looping: bool,
@@ -79,10 +80,10 @@ impl VideoSession {
         if is_stream {
             builder = builder
                 .property("cache", "yes")
-                .property("cache-secs", "10")
-                .property("demuxer-max-bytes", "150MiB")
+                .property("cache-secs", "30")
+                .property("demuxer-max-bytes", "300MiB")
                 .property("cache-pause", "yes")
-                .property("cache-pause-wait", "2")
+                .property("cache-pause-wait", "0.5")
                 .property("cache-pause-initial", "yes");
         } else {
             builder = builder.property("cache", "no");
@@ -105,6 +106,7 @@ impl VideoSession {
             .set_property("vo", "gpu")
             .map_err(|e| format!("mpv gpu output failed: {e}"))?;
         let native = NativeSurface::new();
+        let initial_revision = native.revision();
         native.set_waker(waker);
         leafbooru_video_android::attach(native_generation, native.clone());
         match &source {
@@ -137,6 +139,7 @@ impl VideoSession {
             pixels: Pixels::new(),
             native,
             native_generation,
+            initial_revision,
             size: (0, 0),
             surface_size: (render_width, render_height),
             looping,
@@ -155,6 +158,11 @@ impl VideoSession {
     /// The Android backend paints into Rune's scene, not `Pixels`.
     pub fn surface(&self) -> Option<&NativeSurface> {
         Some(&self.native)
+    }
+
+    /// Whether at least one frame has been pushed to the native surface.
+    pub fn has_frame(&self) -> bool {
+        self.native.revision() != self.initial_revision
     }
 
     pub fn pixels(&self) -> &Pixels {
@@ -229,9 +237,10 @@ impl VideoSession {
                 .get_property::<i64>("decoder-frame-drop-count")
                 .unwrap_or(0);
             eprintln!(
-                "video {:.1} fps speed {:.2} vo-drops {drops} decoder-drops {decoder_drops}",
+                "video {:.1} fps speed {:.2} vo-drops {drops} decoder-drops {decoder_drops} pushes {}",
                 fps,
-                self.speed()
+                self.speed(),
+                leafbooru_video_android::pushed_frames()
             );
         }
         changed

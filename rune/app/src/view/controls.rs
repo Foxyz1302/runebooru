@@ -255,6 +255,117 @@ pub(crate) fn action_chip(
         )
 }
 
+/// Lucide icon glyphs (private-use codepoints in the bundled subset font,
+/// `assets/lucide.ttf`, registered via `AppSpec::fonts`).
+#[allow(dead_code)]
+pub(crate) mod icons {
+    pub const PLAY: &str = "\u{e13f}";
+    pub const PAUSE: &str = "\u{e131}";
+    pub const REWIND: &str = "\u{e14a}";
+    pub const FAST_FORWARD: &str = "\u{e0c1}";
+    pub const VOLUME_ON: &str = "\u{e1aa}";
+    pub const VOLUME_OFF: &str = "\u{e1ab}";
+    pub const REPEAT: &str = "\u{e149}";
+    pub const MAXIMIZE: &str = "\u{e115}";
+    pub const MINIMIZE: &str = "\u{e11d}";
+    pub const CHEVRON_LEFT: &str = "\u{e072}";
+    pub const CHEVRON_RIGHT: &str = "\u{e073}";
+    pub const TAG: &str = "\u{e182}";
+    pub const REFRESH_CCW: &str = "\u{e147}";
+    pub const ROTATE_CCW: &str = "\u{e14b}";
+    pub const LOADER: &str = "\u{e10d}";
+    pub const GAUGE: &str = "\u{e1be}";
+    pub const CLOSE: &str = "\u{e1b1}";
+    pub const SETTINGS: &str = "\u{e157}";
+    pub const SEARCH: &str = "\u{e154}";
+    pub const ARROW_LEFT: &str = "\u{e04c}";
+    pub const SKIP_BACK: &str = "\u{e162}";
+    pub const SKIP_FORWARD: &str = "\u{e163}";
+}
+
+/// One Lucide glyph as a text element in the bundled icon font.
+pub(crate) fn icon_text(glyph: &str, size: f32, color: Color) -> El {
+    text(glyph.to_owned())
+        .font(TextStyle::new(size, 400.0).family(rune::Family::Named("lucide")))
+        .color(color)
+        .a11y_hidden()
+}
+
+/// Icon-only chip; `label` is the accessibility name.
+pub(crate) fn icon_chip(
+    key: &str,
+    glyph: &str,
+    label: &str,
+    active: bool,
+    theme: &tok::Theme,
+    on: impl Fn(&mut Shell) + 'static,
+) -> El {
+    el().key(key)
+        .role("button")
+        .label(label)
+        .checked(active)
+        .focusable(true)
+        .keyboard_focus_only()
+        .h(30.0)
+        .px(10.0)
+        .center()
+        .radius(7.0)
+        .fill(if active {
+            tok::accent(0, true)
+        } else {
+            theme.control_track
+        })
+        .on_press(on)
+        .hover(theme.text.alpha(0.10))
+        .child(icon_text(
+            glyph,
+            16.0,
+            if active { theme.bg } else { theme.text },
+        ))
+}
+
+/// Icon + visible text chip; `label` is both the visible text and the
+/// accessibility name.
+pub(crate) fn icon_text_chip(
+    key: &str,
+    glyph: &str,
+    label: &str,
+    active: bool,
+    theme: &tok::Theme,
+    on: impl Fn(&mut Shell) + 'static,
+) -> El {
+    let ink = if active { theme.bg } else { theme.text };
+    el().key(key)
+        .role("button")
+        .label(label)
+        .checked(active)
+        .focusable(true)
+        .keyboard_focus_only()
+        .h(30.0)
+        .px(10.0)
+        .center()
+        .radius(7.0)
+        .fill(if active {
+            tok::accent(0, true)
+        } else {
+            theme.control_track
+        })
+        .on_press(on)
+        .hover(theme.text.alpha(0.10))
+        .child(
+            row()
+                .gap(6.0)
+                .items_center()
+                .child(icon_text(glyph, 15.0, ink))
+                .child(
+                    text(label.to_owned())
+                        .font(type_::LABEL)
+                        .color(ink)
+                        .a11y_hidden(),
+                ),
+        )
+}
+
 pub(crate) fn modal_layer(
     key: &str,
     scrim_key: &str,

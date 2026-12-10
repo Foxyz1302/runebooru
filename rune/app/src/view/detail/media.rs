@@ -3,12 +3,12 @@
 use leafbooru_core::Post;
 use leafbooru_core::models::PostId;
 use rune::tok::{self, type_};
-use rune::{El, Image, SurfaceFit, col, el, text};
+use rune::{El, Image, SurfaceFit, col, el, row, text};
 
 use crate::detail::zoom::{Rect, Size};
 use crate::model::DownloadProgress;
 use crate::state::{Shell, VideoState};
-use crate::view::controls::progress_bar;
+use crate::view::controls::{icon_text, icons, progress_bar};
 
 fn detail_image_el(post_id: PostId, bounds: Rect, image: &Image) -> El {
     el().key(format!("detail-image-{post_id}"))
@@ -52,16 +52,19 @@ fn detail_media_content(shell: &Shell, theme: &tok::Theme, post: &Post) -> El {
             && *id == post.id
         {
             if let Some(surface) = session.surface() {
-                let bounds = shell.detail.zoom.image_bounds();
-                return el()
-                    .key(format!("detail-video-{}", post.id))
-                    .absolute(bounds.x, bounds.y)
-                    .size(bounds.width, bounds.height)
-                    .enter_in_instant()
-                    .transition(rune::Transition::none())
-                    .native_surface(surface, SurfaceFit::Fill);
-            }
-            if session.size().0 > 0 {
+                // Until the first frame lands, fall through to the loading
+                // slot (poster preview + status) instead of a blank quad.
+                if session.has_frame() {
+                    let bounds = shell.detail.zoom.image_bounds();
+                    return el()
+                        .key(format!("detail-video-{}", post.id))
+                        .absolute(bounds.x, bounds.y)
+                        .size(bounds.width, bounds.height)
+                        .enter_in_instant()
+                        .transition(rune::Transition::none())
+                        .native_surface(surface, SurfaceFit::Fill);
+                }
+            } else if session.size().0 > 0 {
                 let bounds = shell.detail.zoom.image_bounds();
                 return el()
                     .key(format!("detail-video-{}", post.id))
@@ -176,15 +179,28 @@ pub(crate) fn loading_slot(
                 .map(|p| p.done as f32 / total as f32)
                 .unwrap_or(0.0)
         });
+    let show_loader = label.contains("loading")
+        || label.contains("buffering")
+        || label.contains("decoding");
     let mut card = col()
         .padding(14.0)
         .radius(10.0)
         .gap(8.0)
         .fill(theme.card)
         .child(
-            text(label.to_owned())
-                .font(type_::LABEL)
-                .color(theme.text_secondary),
+            row()
+                .gap(8.0)
+                .items_center()
+                .child(if show_loader {
+                    icon_text(icons::LOADER, 16.0, theme.text_secondary)
+                } else {
+                    el().size(0.0, 0.0)
+                })
+                .child(
+                    text(label.to_owned())
+                        .font(type_::LABEL)
+                        .color(theme.text_secondary),
+                ),
         );
     if let Some(fraction) = fraction {
         card = card.child(el().w(240.0).child(progress_bar(fraction, theme)));

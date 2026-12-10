@@ -38,7 +38,6 @@ pub(crate) fn on_layout(s: &mut Shell, rect: [f32; 4]) {
 }
 
 pub(crate) fn drag(s: &mut Shell, drag: &mut Drag, tx: &mut Tx) {
-    s.note_video_activity();
     // The slide-out owns the screen until it closes; a new gesture must not
     // grab the media mid-flight.
     if s.detail.dismiss.phase() == DismissPhase::Out {
@@ -49,6 +48,7 @@ pub(crate) fn drag(s: &mut Shell, drag: &mut Drag, tx: &mut Tx) {
     let height = s.detail.height.max(1.0);
     match drag.phase {
         Phase::Down => {
+            s.detail.chrome_was_visible_at_drag_start = s.detail.chrome_visible;
             s.detail.drag_last = [drag.x, drag.y];
             s.detail.drag_tracker.reset();
             s.detail.drag_tracker.push(drag.start_x, drag.start_y, now);
@@ -63,6 +63,7 @@ pub(crate) fn drag(s: &mut Shell, drag: &mut Drag, tx: &mut Tx) {
             }
         }
         Phase::Move => {
+            s.note_video_activity();
             let dx = drag.x - s.detail.drag_last[0];
             let dy = drag.y - s.detail.drag_last[1];
             s.detail.drag_tracker.push(drag.x, drag.y, now);
@@ -96,6 +97,27 @@ pub(crate) fn drag(s: &mut Shell, drag: &mut Drag, tx: &mut Tx) {
             s.detail.drag_last = [drag.x, drag.y];
         }
         Phase::Up => {
+            // A clean tap (no real travel) toggles the unified chrome instead
+            // of ending a pager drag. The bottom band is excluded so taps on
+            // the seek track / tags button don't hide chrome mid-interaction.
+            let travel_x = drag.x - drag.start_x;
+            let travel_y = drag.y - drag.start_y;
+            let is_tap = !drag.cancelled()
+                && travel_x.hypot(travel_y) < 14.0
+                && drag.start_y < height - 110.0;
+            if is_tap {
+                s.detail.dismiss.reset();
+                if s.detail.pager_handoff || !s.detail.zoom.is_zoomed() {
+                    s.detail.pager.cancel(reduced_motion);
+                } else {
+                    s.detail.zoom.stop_pan();
+                }
+                s.set_detail_chrome_visible(!s.detail.chrome_was_visible_at_drag_start);
+                s.detail.pager_handoff = false;
+                tx.request_poll();
+                return;
+            }
+            s.note_video_activity();
             s.detail.drag_tracker.push(drag.x, drag.y, now);
             let velocity = s.detail.drag_tracker.velocity();
             if drag.cancelled() {
@@ -274,6 +296,51 @@ mod tests {
         assert!(
             (screen.0 - tap.0).abs() < 1.0 && (screen.1 - tap.1).abs() < 1.0,
             "the tap point stays anchored: tapped {tap:?}, now {screen:?}"
+        );
+    }
+
+    #[test]
+    fn tap_toggles_detail_chrome() {
+        let env = TestEnv::new("tap-chrome");
+        let mut shell = env.shell_with_posts(20);
+        shell.open_detail(0);
+        shell.detail.requests.clear();
+        let mut rt = Runtime::new(shell, view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.poll = Some(crate::app::poll);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.detail.chrome_visible, "chrome starts shown");
+        assert!(rt.find("detail-back").is_some());
+
+        rt.pointer_down(640.0, 400.0);
+        rt.pointer_up(640.0, 400.0);
+        rt.frame(0.0);
+        assert!(!rt.state.detail.chrome_visible, "a clean tap hides chrome");
+        frame(&mut rt, 30);
+        assert!(rt.find("detail-back").is_none(), "chrome unmounts after fade");
+
+        rt.pointer_down(640.0, 400.0);
+        rt.pointer_up(640.0, 400.0);
+        rt.frame(0.0);
+        assert!(rt.state.detail.chrome_visible, "a second tap shows chrome again");
+        assert!(rt.find("detail-back").is_some());
+    }
+
+    #[test]
+    fn image_chrome_auto_hides_after_timeout() {
+        let env = TestEnv::new("chrome-timeout");
+        let mut shell = env.shell_with_posts(20);
+        shell.open_detail(0);
+        shell.detail.requests.clear();
+        let mut rt = Runtime::new(shell, view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.poll = Some(crate::app::poll);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.detail.chrome_visible);
+        frame(&mut rt, 60 * 4);
+        assert!(
+            !rt.state.detail.chrome_visible,
+            "image chrome auto-hides after the quiet timeout"
         );
     }
 

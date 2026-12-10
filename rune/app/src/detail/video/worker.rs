@@ -183,10 +183,10 @@ impl VideoSession {
             // `cache-pause-initial` delays the first frame by `cache-pause-wait`.
             builder = builder
                 .property("cache", "yes")
-                .property("cache-secs", "10")
-                .property("demuxer-max-bytes", "150MiB")
+                .property("cache-secs", "30")
+                .property("demuxer-max-bytes", "300MiB")
                 .property("cache-pause", "yes")
-                .property("cache-pause-wait", "2")
+                .property("cache-pause-wait", "0.5")
                 .property("cache-pause-initial", "yes");
         } else {
             builder = builder.property("cache", "no");
@@ -255,6 +255,10 @@ impl VideoSession {
     /// Desktop paints frames into `Pixels`; Android uses `NativeSurface`.
     pub fn surface(&self) -> Option<&rune::NativeSurface> {
         None
+    }
+
+    pub fn has_frame(&self) -> bool {
+        self.size().0 > 0
     }
 
     pub fn size(&self) -> (u32, u32) {

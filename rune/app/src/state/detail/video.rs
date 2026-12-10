@@ -23,7 +23,7 @@ const VIDEO_OPEN_POLL_MS: u64 = 100;
 /// bypass poll through `Pixels`; this timer only keeps a stalled stream alive.
 const VIDEO_SAMPLE_SECS: f64 = 0.5;
 /// The scrub/control bar hides after this long without input while playing.
-const VIDEO_CHROME_HIDE_SECS: f64 = 3.0;
+const CHROME_HIDE_SECS: f64 = 3.0;
 /// Cycle order for the speed chip; session-only, never persisted.
 const VIDEO_SPEEDS: [f64; 4] = [0.5, 1.0, 1.5, 2.0];
 
@@ -62,9 +62,13 @@ impl Shell {
         self.detail.video_speed = 1.0;
         self.detail.video_sampled_at = 0.0;
         self.detail.video_wait_started = 0.0;
-        self.detail.video_chrome_visible = true;
-        self.detail.video_chrome_deadline = None;
-        self.detail.video_chrome_dirty = false;
+        self.detail.chrome_visible = true;
+        self.detail.chrome_deadline = None;
+        self.detail.chrome_dirty = false;
+        if self.detail.video_fullscreen {
+            self.detail.video_fullscreen = false;
+            crate::detail::video::set_video_orientation(-1);
+        }
     }
 
     /// Close the session from the app close/quit flush hooks.
@@ -148,8 +152,8 @@ impl Shell {
         // `ui.now` can still be 0 on the first frame; the timeout only needs a
         // non-zero anchor.
         self.detail.video_wait_started = self.ui.now.max(1e-6);
-        self.detail.video_chrome_visible = true;
-        self.detail.video_chrome_deadline = None;
+        self.detail.chrome_visible = true;
+        self.detail.chrome_deadline = None;
         // A successful open replaces a remembered path error for this post.
         self.detail.paths.remove(&id);
         self.detail.path_order.retain(|queued| *queued != id);
@@ -255,8 +259,8 @@ impl Shell {
                 self.detail.video_state = VideoState::Failed { message };
                 self.detail.buffering = false;
                 self.detail.video_wait_started = 0.0;
-                self.detail.video_chrome_visible = true;
-                self.detail.video_chrome_deadline = None;
+                self.detail.chrome_visible = true;
+                self.detail.chrome_deadline = None;
                 true
             }
         }
@@ -278,9 +282,9 @@ impl Shell {
         self.detail.video_state = VideoState::Failed { message };
         self.detail.buffering = false;
         self.detail.video_wait_started = 0.0;
-        self.detail.video_chrome_visible = true;
-        self.detail.video_chrome_deadline = None;
-        self.detail.video_chrome_dirty = false;
+        self.detail.chrome_visible = true;
+        self.detail.chrome_deadline = None;
+        self.detail.chrome_dirty = false;
     }
 
     /// Drop the failed session/state and open the current video again. The
@@ -291,19 +295,83 @@ impl Shell {
         self.ensure_detail_media();
     }
 
-    /// Any pointer/key/seek shows the HUD again and restarts the 3 s timer while
-    /// playing. Paused/ended/failed never arm a timer.
-    pub(crate) fn note_video_activity(&mut self) {
-        if !self.detail.video_chrome_visible {
-            self.detail.video_chrome_visible = true;
-            self.detail.video_chrome_dirty = true;
+    /// Whether the unified detail chrome auto-hides after a quiet period:
+    /// images always; videos only while playing (paused/ended/failed/opening
+    /// keep their controls). The facts sheet disarms it while open.
+    fn chrome_auto_hide_armed(&self) -> bool {
+        if self.page != crate::state::Page::Detail || self.detail.sheet {
+            return false;
         }
-        self.detail.video_chrome_deadline =
-            if matches!(self.detail.video_state, VideoState::Playing) {
-                Some(self.ui.now + VIDEO_CHROME_HIDE_SECS)
+        if matches!(self.detail.video_state, VideoState::Playing) {
+            return true;
+        }
+        self.model()
+            .and_then(|model| model.post_at(self.detail.index))
+            .is_some_and(|post| !post.is_video())
+    }
+
+    fn arm_chrome_deadline(&mut self) {
+        self.detail.chrome_deadline = if self.chrome_auto_hide_armed() {
+            Some(self.ui.now + CHROME_HIDE_SECS)
+        } else {
+            None
+        };
+    }
+
+    /// Any pointer/key/seek shows the chrome again and restarts the timer
+    /// where auto-hide applies.
+    pub(crate) fn note_video_activity(&mut self) {
+        if !self.detail.chrome_visible {
+            self.detail.chrome_visible = true;
+            self.detail.chrome_dirty = true;
+        }
+        self.arm_chrome_deadline();
+    }
+
+    /// Set unified chrome visibility (tap toggle). Showing re-arms the timer
+    /// where auto-hide applies; hiding disarms it.
+    pub(crate) fn set_detail_chrome_visible(&mut self, visible: bool) {
+        if self.detail.chrome_visible != visible {
+            self.detail.chrome_visible = visible;
+            self.detail.chrome_dirty = true;
+        }
+        if visible {
+            self.arm_chrome_deadline();
+        } else {
+            self.detail.chrome_deadline = None;
+        }
+    }
+
+    /// Fullscreen toggle for the current video. Android locks orientation to
+    /// the video's aspect (sensor variant); desktop toggles window fullscreen.
+    pub(crate) fn toggle_video_fullscreen(&mut self, tx: &mut Tx) {
+        let Some((width, height)) = self
+            .model()
+            .and_then(|model| model.post_at(self.detail.index))
+            .filter(|post| post.is_video())
+            .map(|post| (post.width, post.height))
+        else {
+            return;
+        };
+        let on = !self.detail.video_fullscreen;
+        self.detail.video_fullscreen = on;
+        #[cfg(target_os = "android")]
+        {
+            let mode = if !on {
+                -1 // SCREEN_ORIENTATION_UNSPECIFIED
+            } else if width >= height {
+                6 // SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             } else {
-                None
+                7 // SCREEN_ORIENTATION_SENSOR_PORTRAIT
             };
+            crate::detail::video::set_video_orientation(mode);
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = (width, height);
+            tx.set_full_screen(on);
+        }
+        self.note_video_activity();
     }
 
     pub(crate) fn toggle_video_pause(&mut self) {
@@ -440,7 +508,7 @@ impl Shell {
     /// playback to the explicit state machine, and arm the one timer the state
     /// needs. Paused/ended/failed return without scheduling a wake.
     pub(crate) fn poll_video(&mut self, now: f64, tx: &mut Tx) -> bool {
-        let mut changed = std::mem::take(&mut self.detail.video_chrome_dirty);
+        let mut changed = std::mem::take(&mut self.detail.chrome_dirty);
         if let VideoState::Opening { request, id } = self.detail.video_state {
             let waited = self.detail.video_wait_started;
             if waited > 0.0 && now - waited >= VIDEO_OPEN_TIMEOUT_SECS {
@@ -452,8 +520,8 @@ impl Shell {
                 };
                 self.detail.video_wait_started = 0.0;
                 self.detail.buffering = false;
-                self.detail.video_chrome_visible = true;
-                self.detail.video_chrome_deadline = None;
+                self.detail.chrome_visible = true;
+                self.detail.chrome_deadline = None;
                 changed = true;
             } else {
                 tx.wake_after(Duration::from_millis(VIDEO_OPEN_POLL_MS));
@@ -536,29 +604,27 @@ impl Shell {
             self.detail.video_ui_text = format!("{position:5.1} / {duration:5.1}");
             self.detail.video_state = VideoState::Ended;
             self.detail.buffering = false;
-            self.detail.video_chrome_visible = true;
-            self.detail.video_chrome_deadline = None;
+            self.detail.chrome_visible = true;
+            self.detail.chrome_deadline = None;
             changed = true;
         }
 
-        if matches!(self.detail.video_state, VideoState::Playing) {
-            if self.detail.video_chrome_visible {
-                let deadline = *self
-                    .detail
-                    .video_chrome_deadline
-                    .get_or_insert(now + VIDEO_CHROME_HIDE_SECS);
-                if now >= deadline {
-                    self.detail.video_chrome_visible = false;
-                    self.detail.video_chrome_deadline = None;
-                    changed = true;
-                } else {
-                    tx.wake_after(Duration::from_secs_f64(
-                        (deadline - now).min(VIDEO_SAMPLE_SECS),
-                    ));
-                }
+        if self.detail.chrome_visible && self.chrome_auto_hide_armed() {
+            let deadline = *self
+                .detail
+                .chrome_deadline
+                .get_or_insert(now + CHROME_HIDE_SECS);
+            if now >= deadline {
+                self.detail.chrome_visible = false;
+                self.detail.chrome_deadline = None;
+                changed = true;
             } else {
-                tx.wake_after(Duration::from_secs_f64(VIDEO_SAMPLE_SECS));
+                tx.wake_after(Duration::from_secs_f64(
+                    (deadline - now).min(VIDEO_SAMPLE_SECS),
+                ));
             }
+        } else if matches!(self.detail.video_state, VideoState::Playing) {
+            tx.wake_after(Duration::from_secs_f64(VIDEO_SAMPLE_SECS));
         }
         changed
     }

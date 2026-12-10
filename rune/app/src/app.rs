@@ -405,6 +405,7 @@ pub(crate) fn on_key(shell: &mut Shell, key: &rune::KeyEvent, _tx: &mut Tx) -> b
 
 pub fn spec() -> AppSpec<Shell> {
     AppSpec {
+        fonts: &[include_bytes!("../assets/lucide.ttf")],
         setup: Some(setup),
         poll: Some(poll),
         on_key: Some(on_key),

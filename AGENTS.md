@@ -33,8 +33,22 @@ Source-only repo for now; no releases yet.
 ## Gotchas
 
 - Android video is in Rune's scene (`push_hardware_buffer`): the `ImageReader`
-  must stay RGBX_8888 (mpv EGL output format 0x2; RGBA mismatches). The Java
-  image closes in Rune's `on_release`; generation numbers guard stale readers.
+  must stay RGBX_8888 (mpv EGL output format 0x2; RGBA mismatches), 6 buffers
+  (raised from 4: the freeze-on-large-videos report fits BufferQueue starvation
+  — mailbox + importer cache + completion closure hold ~3 slots before mpv
+  writes the next frame). The Java image closes in Rune's `on_release`;
+  generation numbers guard stale readers. Stream cache is tuned for starting
+  sooner: `cache-secs=30`, `demuxer-max-bytes=300MiB`, `cache-pause-wait=0.5`.
+- Detail chrome is unified for images and videos: tap toggles it (bottom band
+  excluded so seek/tags taps don't), it auto-hides after 3 s for images and
+  playing video (paused/ended/failed/opening keep it), and it fades via
+  `transition_opacity_motion` on every chrome element. System bars are hidden
+  (immersive) only while in detail; the video fullscreen chip locks activity
+  orientation to the video aspect (desktop: window fullscreen via Tx).
+- Icons are Lucide glyphs from the bundled subset font
+  (`rune/app/assets/lucide.ttf`, registered via `AppSpec::fonts`, family
+  `"lucide"`); glyph constants and `icon_chip`/`icon_text_chip` helpers live in
+  `rune/app/src/view/controls.rs`. Keep visible text alongside ambiguous icons.
 - Direct-sampled AHB import landed in #5300 (pin `53432e1`): 4K60 landscape at
   1220×686 measures p50 17.6 / p95 34.0 ms (was 25.2 / 75-92 on `1ecebea`), and
   capped vertical 4K60 p50 16.7 / p95 25.3 ms. Keep the 1920×1080 render cap

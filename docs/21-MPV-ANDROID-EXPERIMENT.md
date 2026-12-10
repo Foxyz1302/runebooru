@@ -829,7 +829,7 @@ seek were deliberately not copied.
 
 ### 10.6 Android video state (2026-12-10)
 
-- **Current (pin `53432e1`):** Kotlin creates an `ImageReader` (RGBX_8888, 4
+- **Current (pin `53432e1`):** Kotlin creates an `ImageReader` (RGBX_8888, 6
   buffers, `GPU_SAMPLED_IMAGE|GPU_COLOR_OUTPUT`) at the contained media size and
   passes its Surface to mpv as `wid` (`hwdec=mediacodec`, `vo=gpu`,
   `gpu-context=android`, bilinear scaling). Each `Image`/AHB/sync fence goes
@@ -846,6 +846,13 @@ seek were deliberately not copied.
   Full-height portrait rendering is still GPU-bound (1080×1920 p50 ~41 ms; 1220×2170
   p50 ~42 ms) — that cost is mpv's render + the final composite at >2M px, not an importer
   copy. The 1920×1080 render cap stays deliberate.
+- **Freeze/buffering follow-ups (2026-12-10):** reader pool raised 4→6 buffers (the
+  freeze-on-large-videos report fits BufferQueue starvation: mailbox + importer cache +
+  completion closure hold ~3 of 4 slots before mpv writes the next frame; unverified on
+  device — no reproducible freeze clip yet). Caps log confirms
+  `VK_KHR_external_semaphore_fd` on this Adreno 710, so fence deferral is not the freeze
+  path. Stream cache tuned: `cache-secs=30`, `demuxer-max-bytes=300MiB`,
+  `cache-pause-wait=0.5` (was 10 / 150MiB / 2).
 - **Next lever:** portrait full-height render cost (mpv upscale/render + composite), not
   the importer. Direct sampling landed via
   [#5254](https://github.com/anomalyco/rune/issues/5254) / #5300. `vo=mediacodec_embed`
