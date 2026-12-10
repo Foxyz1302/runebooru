@@ -57,6 +57,20 @@ pub(crate) fn drag(s: &mut Shell, drag: &mut Drag, tx: &mut Tx) {
             // it cannot fire mid-pan, or ahead of this press's double-tap.
             s.detail.chrome_toggle_at = None;
             s.detail.chrome_was_visible_at_drag_start = s.detail.chrome_visible;
+            // `clicks` counts this press in its run (Rune: 1, then 2 within
+            // the double-click interval): a second tap must never arm a
+            // chrome toggle on release — the double-press owns it. If the
+            // first tap's delayed toggle already fired (slow double-tap),
+            // restore the visibility it found right now, at Down, instead
+            // of flipping chrome and undoing it a frame later.
+            s.detail.chrome_tap_suppressed = drag.clicks >= 2;
+            if drag.clicks >= 2
+                && let Some((fired_at, before)) = s.detail.chrome_toggle_fired.take()
+                && tx.clock() - fired_at < 0.55
+                && s.detail.chrome_visible != before
+            {
+                s.set_detail_chrome_visible(before);
+            }
             s.detail.reset_zoom_on_page_change = false;
             s.detail.drag_last = [drag.x, drag.y];
             s.detail.drag_tracker.reset();
@@ -128,12 +142,24 @@ pub(crate) fn drag(s: &mut Shell, drag: &mut Drag, tx: &mut Tx) {
                 } else {
                     s.detail.zoom.stop_pan();
                 }
-                if s.detail.chrome_toggle_at.is_some() {
-                    // Second tap of a double-tap: cancel the pending toggle;
-                    // the double-press handler owns this gesture.
+                // A second tap of a double-tap arrives here with
+                // `clicks >= 2` (its release precedes the double-press in
+                // Rune's queue): never arm a toggle for it, whatever the
+                // pending state says — Down already cancelled any pending
+                // toggle, so re-arming here is exactly how a double-tap
+                // used to resurrect chrome 260 ms later.
+                let suppressed = s.detail.chrome_tap_suppressed || drag.clicks >= 2;
+                s.detail.chrome_tap_suppressed = false;
+                if suppressed {
                     s.detail.chrome_toggle_at = None;
+                    s.detail.chrome_toggle_fired = None;
                 } else {
-                    s.detail.chrome_toggle_at = Some(now + DOUBLE_TAP_WINDOW_SECS);
+                    // Deadline on the handler/poll clock (`Tx::clock`):
+                    // `Drag::time` for touch is the platform timestamp
+                    // (uptime seconds on Android), a different epoch than
+                    // poll's `now`, so a deadline stamped from it would
+                    // never fire in poll.
+                    s.detail.chrome_toggle_at = Some(tx.clock() + DOUBLE_TAP_WINDOW_SECS);
                     s.detail.chrome_toggle_to = !s.detail.chrome_was_visible_at_drag_start;
                     tx.wake_after(Duration::from_secs_f64(DOUBLE_TAP_WINDOW_SECS));
                 }
@@ -141,6 +167,7 @@ pub(crate) fn drag(s: &mut Shell, drag: &mut Drag, tx: &mut Tx) {
                 tx.request_poll();
                 return;
             }
+            s.detail.chrome_tap_suppressed = false;
             s.detail.drag_tracker.push(drag.x, drag.y, now);
             let velocity = s.detail.drag_tracker.velocity();
             if drag.cancelled() {
@@ -215,10 +242,14 @@ fn dismisses(s: &Shell, drag: &Drag, velocity_y: f32) -> bool {
 }
 
 pub(crate) fn magnify(s: &mut Shell, ev: MagnifyEvent, tx: &mut Tx) -> bool {
-    // Pinching must not resurrect hidden chrome.
+    // Pinching must not resurrect hidden chrome (and must not leave a tap
+    // toggle armed behind it): drop any pending toggle and suppress the
+    // tap logic for the rest of this gesture family.
     let center = Point::new(ev.x, ev.y);
     match ev.phase {
         rune::GesturePhase::Began => {
+            s.detail.chrome_toggle_at = None;
+            s.detail.chrome_tap_suppressed = true;
             s.detail.dismiss.reset();
             s.detail.zoom.begin_pinch(center);
             tx.instant();
@@ -238,6 +269,13 @@ pub(crate) fn magnify(s: &mut Shell, ev: MagnifyEvent, tx: &mut Tx) -> bool {
 }
 
 pub(crate) fn wheel(s: &mut Shell, ev: WheelEvent, tx: &mut Tx) -> bool {
+    if ev.touch {
+        // Two-finger touchscreen pan: Rune emits these alongside every
+        // pinch (the pan channel opens on pinch begin and follows the
+        // midpoint). Consume them silently — no chrome reveal, no paging,
+        // no zoom; magnify owns the gesture.
+        return true;
+    }
     s.note_video_activity();
     let horizontal = ev.dx.abs() > ev.dy.abs();
     if ev.mods.shift || horizontal {
@@ -283,22 +321,28 @@ pub(crate) fn double_press(s: &mut Shell, tx: &mut Tx) {
     // A double-tap owns the gesture: cancel any pending tap-to-toggle so
     // chrome does not flicker around zoom/seek actions.
     s.detail.chrome_toggle_at = None;
+    s.detail.chrome_tap_suppressed = true;
     // A slow double-tap may land after that toggle already fired (the
     // 260 ms debounce is shorter than Rune's 500 ms double-click window):
     // restore the visibility the first tap found, so the double-tap
-    // itself leaves chrome untouched.
-    if let Some((fired_at, before)) = s.detail.chrome_toggle_fired
-        && s.ui.now - fired_at < 0.55
+    // itself leaves chrome untouched. The drag-Down path normally already
+    // restored this via `clicks`; this covers pairings `clicks` missed.
+    if let Some((fired_at, before)) = s.detail.chrome_toggle_fired.take()
+        && tx.clock() - fired_at < 0.55
         && s.detail.chrome_visible != before
     {
         s.set_detail_chrome_visible(before);
     }
-    s.detail.chrome_toggle_fired = None;
     let point = tx
         .press_point()
         .map(|press| Point::new(press.x, press.y))
         .unwrap_or_else(|| Point::new(s.detail.width * 0.5, s.detail.height * 0.5));
     if s.current_video_id().is_some() {
+        // Compute the feedback kind from the pre-action state first (a
+        // pause toggle would flip Playing<->Paused before the helper
+        // reads it). Seek/pause below only re-arm the auto-hide timer;
+        // they never reveal hidden chrome.
+        s.show_video_double_tap_feedback(point.x, s.detail.width, tx.clock());
         match video_double_tap_zone(point.x, s.detail.width) {
             VideoDoubleTapZone::Left => s.seek_video(-10.0),
             VideoDoubleTapZone::Right => s.seek_video(10.0),
@@ -444,7 +488,7 @@ mod tests {
     }
 
     #[test]
-    fn image_chrome_auto_hides_after_timeout() {
+    fn image_chrome_stays_visible_after_timeout() {
         let env = TestEnv::new("chrome-timeout");
         let mut shell = env.shell_with_posts(20);
         shell.open_detail(0);
@@ -454,11 +498,299 @@ mod tests {
         rt.frame(0.0);
         rt.frame(1.0 / 60.0);
         assert!(rt.state.detail.chrome_visible);
+        frame(&mut rt, 60 * 10);
+        assert!(
+            rt.state.detail.chrome_visible,
+            "image chrome is manual-toggle only: it must not auto-hide"
+        );
+    }
+
+    fn hide_chrome_with_a_tap(rt: &mut Runtime<Shell>) {
+        rt.pointer_down(640.0, 400.0);
+        rt.pointer_up(640.0, 400.0);
+        rt.frame(0.0);
+        frame(rt, 20);
+        assert!(!rt.state.detail.chrome_visible, "the tap hid chrome");
+        // Let any pairing window lapse so the next taps pair up fresh.
+        frame(rt, 30);
+    }
+
+    fn double_tap(rt: &mut Runtime<Shell>, x: f32, y: f32) {
+        for _ in 0..2 {
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.0);
+        }
+    }
+
+    #[test]
+    fn fast_double_tap_while_chrome_visible_keeps_it_visible() {
+        let env = TestEnv::new("fast-double-visible");
+        let mut rt = detail_runtime(&env);
+        assert!(rt.state.detail.chrome_visible);
+        double_tap(&mut rt, 640.0, 400.0);
+        frame(&mut rt, 30);
+        assert!(
+            rt.state.detail.chrome_visible,
+            "a fast double-tap must not toggle chrome off"
+        );
+        assert!(
+            rt.state.detail.zoom.scale() > 1.0,
+            "the double-tap still zooms, got {}",
+            rt.state.detail.zoom.scale()
+        );
+    }
+
+    #[test]
+    fn fast_double_tap_while_chrome_hidden_keeps_it_hidden() {
+        let env = TestEnv::new("fast-double-hidden");
+        let mut rt = detail_runtime(&env);
+        hide_chrome_with_a_tap(&mut rt);
+        double_tap(&mut rt, 640.0, 400.0);
+        frame(&mut rt, 30);
+        assert!(
+            !rt.state.detail.chrome_visible,
+            "a fast double-tap must not bring hidden chrome back"
+        );
+        assert!(
+            rt.state.detail.zoom.scale() > 1.0,
+            "the double-tap still zooms, got {}",
+            rt.state.detail.zoom.scale()
+        );
+    }
+
+    #[test]
+    fn slow_double_tap_while_chrome_hidden_keeps_it_hidden() {
+        let env = TestEnv::new("slow-double-hidden");
+        let mut rt = detail_runtime(&env);
+        hide_chrome_with_a_tap(&mut rt);
+        // First tap of the double: its delayed toggle fires at 260 ms and
+        // would show chrome on its own…
+        rt.pointer_down(640.0, 400.0);
+        rt.pointer_up(640.0, 400.0);
+        rt.frame(0.0);
+        frame(&mut rt, 20);
+        assert!(
+            rt.state.detail.chrome_visible,
+            "the first tap's delayed toggle fired (slow double-tap setup)"
+        );
+        // …the second tap lands inside Rune's 500 ms double-click window:
+        // chrome must return to hidden and stay there.
+        rt.pointer_down(640.0, 400.0);
+        rt.pointer_up(640.0, 400.0);
+        rt.frame(0.0);
+        assert!(
+            !rt.state.detail.chrome_visible,
+            "the slow double-tap restored the hidden chrome it found"
+        );
+        frame(&mut rt, 30);
+        assert!(
+            !rt.state.detail.chrome_visible,
+            "no pending toggle fires after the double-tap"
+        );
+        assert!(
+            rt.state.detail.zoom.scale() > 1.0,
+            "the second tap still counted as a double-tap zoom, got {}",
+            rt.state.detail.zoom.scale()
+        );
+    }
+
+    #[test]
+    fn hidden_chrome_survives_a_page_swipe() {
+        let env = TestEnv::new("hidden-survives-swipe");
+        let mut rt = detail_runtime(&env);
+        hide_chrome_with_a_tap(&mut rt);
+        swipe(&mut rt, (800.0, 400.0), (400.0, 400.0));
+        frame(&mut rt, 60);
+        assert_eq!(rt.state.detail.index, 1, "the swipe paged");
+        assert!(
+            !rt.state.detail.chrome_visible,
+            "hidden chrome persists across a page change"
+        );
+    }
+
+    fn video_detail_runtime(env: &TestEnv, state: crate::state::VideoState) -> Runtime<Shell> {
+        let mut shell = env.shell_with_posts(20);
+        let (index, id) = {
+            let tiles = shell.grid.tiles.borrow();
+            tiles
+                .iter()
+                .enumerate()
+                .find(|(_, tile)| tile.video)
+                .map(|(index, tile)| (index, tile.id))
+                .expect("fixture video")
+        };
+        shell.detail.width = 1280.0;
+        shell.detail.height = 800.0;
+        shell.page = crate::state::Page::Detail;
+        shell.detail.index = index;
+        shell.detail.pager.set_count(shell.post_count());
+        shell.detail.pager.jump_to(index as f32);
+        shell.detail.video_state = state;
+        shell.detail.video_request = Some((id, 8));
+        shell.detail.video_position = 1.0;
+        shell.detail.video_duration = 3.0;
+        let mut rt = Runtime::new(shell, view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.poll = Some(crate::app::poll);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt
+    }
+
+    #[test]
+    fn playing_video_chrome_auto_hides() {
+        let env = TestEnv::new("video-autohide");
+        let mut rt = video_detail_runtime(&env, crate::state::VideoState::Playing);
+        assert!(rt.state.detail.chrome_visible);
         frame(&mut rt, 60 * 4);
         assert!(
             !rt.state.detail.chrome_visible,
-            "image chrome auto-hides after the quiet timeout"
+            "playing-video chrome auto-hides after the quiet timeout"
         );
+    }
+
+    #[test]
+    fn tap_toggles_chrome_on_a_video_post() {
+        let env = TestEnv::new("video-tap-chrome");
+        let mut rt = video_detail_runtime(&env, crate::state::VideoState::Paused);
+        assert!(rt.state.detail.chrome_visible, "chrome starts shown");
+        hide_chrome_with_a_tap(&mut rt);
+        rt.pointer_down(640.0, 400.0);
+        rt.pointer_up(640.0, 400.0);
+        rt.frame(0.0);
+        frame(&mut rt, 20);
+        assert!(
+            rt.state.detail.chrome_visible,
+            "a tap on a video shows hidden chrome again"
+        );
+    }
+
+    #[test]
+    fn pinch_while_chrome_hidden_keeps_it_hidden() {
+        let env = TestEnv::new("pinch-hidden");
+        let mut rt = detail_runtime(&env);
+        hide_chrome_with_a_tap(&mut rt);
+        // A real two-finger touch pinch whose midpoint drifts: Rune emits
+        // touch-pan wheel events alongside magnify, and neither may
+        // resurrect chrome.
+        rt.touch(1, rune::TouchPhase::Started, 540.0, 400.0, 5.0);
+        rt.touch(2, rune::TouchPhase::Started, 740.0, 400.0, 5.01);
+        rt.frame(1.0 / 60.0);
+        rt.touch(1, rune::TouchPhase::Moved, 500.0, 410.0, 5.05);
+        rt.touch(2, rune::TouchPhase::Moved, 810.0, 420.0, 5.06);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            !rt.state.detail.chrome_visible,
+            "pinch moves must not reveal hidden chrome"
+        );
+        rt.touch(2, rune::TouchPhase::Ended, 810.0, 420.0, 5.1);
+        rt.touch(1, rune::TouchPhase::Ended, 500.0, 410.0, 5.12);
+        frame(&mut rt, 30);
+        assert!(
+            !rt.state.detail.chrome_visible,
+            "pinch release must not reveal hidden chrome"
+        );
+        assert!(
+            rt.state.detail.zoom.scale() > 1.0,
+            "the pinch still zooms, got {}",
+            rt.state.detail.zoom.scale()
+        );
+    }
+
+    #[test]
+    fn touch_tap_toggles_chrome_on_the_poll_clock() {
+        // Android touch timestamps are uptime seconds (a different epoch
+        // than poll's clock): a tap deadline stamped from `Drag::time`
+        // would never fire. Touch taps must toggle on `Tx::clock`.
+        let env = TestEnv::new("touch-tap-chrome");
+        let mut rt = detail_runtime(&env);
+        assert!(rt.state.detail.chrome_visible);
+        rt.touch(1, rune::TouchPhase::Started, 640.0, 400.0, 5000.0);
+        rt.touch(1, rune::TouchPhase::Ended, 640.0, 400.0, 5000.05);
+        rt.frame(0.0);
+        frame(&mut rt, 20);
+        assert!(
+            !rt.state.detail.chrome_visible,
+            "a touch tap hides chrome after the double-tap window"
+        );
+        frame(&mut rt, 30);
+        rt.touch(2, rune::TouchPhase::Started, 640.0, 400.0, 5001.0);
+        rt.touch(2, rune::TouchPhase::Ended, 640.0, 400.0, 5001.05);
+        rt.frame(0.0);
+        frame(&mut rt, 20);
+        assert!(
+            rt.state.detail.chrome_visible,
+            "a second touch tap shows chrome again"
+        );
+    }
+
+    #[test]
+    fn chrome_exit_fades_instead_of_popping() {
+        let env = TestEnv::new("chrome-fade");
+        let mut rt = detail_runtime(&env);
+        rt.pointer_down(640.0, 400.0);
+        rt.pointer_up(640.0, 400.0);
+        rt.frame(0.0);
+        // Just past the 260 ms debounce the toggle has fired; the exit
+        // fade (120 ms) must still be playing, not an instant unmount.
+        frame(&mut rt, 17);
+        assert!(!rt.state.detail.chrome_visible);
+        let exiting = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("detail-back"))
+            .expect("chrome stays mounted while its exit fade plays");
+        assert!(exiting.exiting, "chrome is exiting, not gone");
+        assert!(
+            exiting.opacity < 0.99,
+            "the exit fade is under way, opacity {}",
+            exiting.opacity
+        );
+        frame(&mut rt, 30);
+        assert!(
+            rt.find("detail-back").is_none(),
+            "chrome unmounts once the fade completes"
+        );
+    }
+
+    #[test]
+    fn video_double_tap_shows_feedback_that_expires_and_retriggers() {
+        let env = TestEnv::new("video-feedback");
+        let mut rt = video_detail_runtime(&env, crate::state::VideoState::Paused);
+        hide_chrome_with_a_tap(&mut rt);
+
+        // Middle double-tap on a paused video: play feedback, chrome
+        // stays hidden.
+        double_tap(&mut rt, 640.0, 400.0);
+        assert!(
+            !rt.state.detail.chrome_visible,
+            "a video double-tap must not reveal chrome"
+        );
+        assert_eq!(
+            rt.state.detail_feedback_kind_code(),
+            Some(3),
+            "paused + middle double-tap shows play feedback"
+        );
+        let key = format!("detail-feedback-{}", rt.state.detail.feedback_seq);
+        assert!(rt.find(&key).is_some(), "feedback pill is mounted: {key}");
+        let seq = rt.state.detail.feedback_seq;
+
+        frame(&mut rt, 80);
+        assert!(
+            rt.state.detail.feedback.is_none(),
+            "the feedback pill expires"
+        );
+        assert!(rt.find(&key).is_none(), "the feedback pill unmounts");
+
+        // Left-zone double-tap: -10s feedback, and the sequence bumps so a
+        // repeated double-tap remounts the pill.
+        double_tap(&mut rt, 200.0, 400.0);
+        assert_eq!(rt.state.detail_feedback_kind_code(), Some(0));
+        assert!(
+            rt.state.detail.feedback_seq > seq,
+            "a repeated double-tap retriggers the feedback"
+        );
+        assert!(!rt.state.detail.chrome_visible);
     }
 
     fn zoomed_runtime(env: &TestEnv) -> Runtime<Shell> {

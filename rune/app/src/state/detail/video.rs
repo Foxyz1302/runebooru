@@ -10,7 +10,7 @@ use rune::Tx;
 use crate::detail::video::{VideoSession, VideoSource, fit_render_size};
 use crate::util::env::detail_log;
 
-use super::Shell;
+use super::{DetailFeedback, Shell};
 use crate::state::tasks::VideoOpenAnswer;
 
 /// Opening a session builds an mpv engine on a worker; the UI keeps a bounded
@@ -24,6 +24,9 @@ const VIDEO_OPEN_POLL_MS: u64 = 100;
 const VIDEO_SAMPLE_SECS: f64 = 0.5;
 /// The scrub/control bar hides after this long without input while playing.
 const CHROME_HIDE_SECS: f64 = 3.0;
+/// How long a video double-tap feedback pill stays up before poll clears it
+/// (its exit fade plays as part of the clearing commit).
+pub(crate) const DETAIL_FEEDBACK_SECS: f64 = 0.7;
 /// Cycle order for the speed chip; session-only, never persisted.
 const VIDEO_SPEEDS: [f64; 4] = [0.5, 1.0, 1.5, 2.0];
 
@@ -62,11 +65,13 @@ impl Shell {
         self.detail.video_speed = 1.0;
         self.detail.video_sampled_at = 0.0;
         self.detail.video_wait_started = 0.0;
-        self.detail.chrome_visible = true;
-        self.detail.chrome_deadline = None;
-        self.detail.chrome_dirty = false;
+        // Chrome visibility is not per-post state: it persists across pager
+        // page changes (which reset the video) and is only reset by a fresh
+        // `open_detail`. Pending toggle/feedback are per-gesture and drop.
         self.detail.chrome_toggle_at = None;
         self.detail.chrome_toggle_fired = None;
+        self.detail.chrome_tap_suppressed = false;
+        self.detail.feedback = None;
         self.detail.video_stats.clear();
         if self.detail.video_fullscreen {
             self.detail.video_fullscreen = false;
@@ -155,7 +160,9 @@ impl Shell {
         // `ui.now` can still be 0 on the first frame; the timeout only needs a
         // non-zero anchor.
         self.detail.video_wait_started = self.ui.now.max(1e-6);
-        self.detail.chrome_visible = true;
+        // Not a fresh open: preserve chrome visibility across page changes
+        // (a fresh `open_detail` sets it visible itself). The auto-hide
+        // deadline re-arms when the session attaches and starts playing.
         self.detail.chrome_deadline = None;
         // A successful open replaces a remembered path error for this post.
         self.detail.paths.remove(&id);
@@ -245,7 +252,7 @@ impl Shell {
                 self.detail.video_position = 0.0;
                 self.detail.video_duration = 0.0;
                 self.detail.video_ui_text.clear();
-                self.note_video_activity();
+                self.arm_chrome_deadline_if_visible();
                 self.set_detail_video_target();
                 true
             }
@@ -299,18 +306,13 @@ impl Shell {
     }
 
     /// Whether the unified detail chrome auto-hides after a quiet period:
-    /// images always; videos only while playing (paused/ended/failed/opening
-    /// keep their controls). The facts sheet disarms it while open.
+    /// only while a video is playing. Images are manual-toggle only, and
+    /// paused/ended/failed/opening videos keep their controls. The facts
+    /// sheet disarms it while open.
     fn chrome_auto_hide_armed(&self) -> bool {
-        if self.page != crate::state::Page::Detail || self.detail.sheet {
-            return false;
-        }
-        if matches!(self.detail.video_state, VideoState::Playing) {
-            return true;
-        }
-        self.model()
-            .and_then(|model| model.post_at(self.detail.index))
-            .is_some_and(|post| !post.is_video())
+        self.page == crate::state::Page::Detail
+            && !self.detail.sheet
+            && matches!(self.detail.video_state, VideoState::Playing)
     }
 
     fn arm_chrome_deadline(&mut self) {
@@ -321,8 +323,75 @@ impl Shell {
         };
     }
 
-    /// Any pointer/key/seek shows the chrome again and restarts the timer
-    /// where auto-hide applies.
+    /// Restart the auto-hide timer without changing visibility. Video
+    /// commands (seek, pause toggle, ...) use this so acting — including
+    /// by double-tap — never reveals hidden chrome.
+    pub(crate) fn arm_chrome_deadline_if_visible(&mut self) {
+        if self.detail.chrome_visible {
+            self.arm_chrome_deadline();
+        }
+    }
+
+    /// Show the transient feedback pill for a video double-tap at window
+    /// x over `width`, when a seek/pause action applies (playing, paused
+    /// or ended; opening/failed/idle show nothing). The zone split matches
+    /// the input handler's thirds. `now` is a `Tx::clock` timestamp
+    /// (poll's epoch); the sequence bumps so a repeated double-tap
+    /// remounts and replays the entrance.
+    pub(crate) fn show_video_double_tap_feedback(&mut self, x: f32, width: f32, now: f64) {
+        let Some(kind) = self.detail_feedback_for_double_tap(x, width) else {
+            return;
+        };
+        self.detail.feedback_seq = self.detail.feedback_seq.wrapping_add(1);
+        self.detail.feedback = Some((kind, now));
+    }
+
+    /// 0 = back 10s, 1 = forward 10s, 2 = pause, 3 = play, for the view's
+    /// icon/label mapping (the feedback enum itself stays state-private).
+    pub(crate) fn detail_feedback_kind_code(&self) -> Option<u8> {
+        self.detail.feedback.map(|(kind, _)| match kind {
+            DetailFeedback::Back10 => 0,
+            DetailFeedback::Forward10 => 1,
+            DetailFeedback::Pause => 2,
+            DetailFeedback::Play => 3,
+        })
+    }
+
+    fn detail_feedback_for_double_tap(
+        &self,
+        x: f32,
+        width: f32,
+    ) -> Option<DetailFeedback> {
+        if self.current_video_id().is_none() {
+            return None;
+        }
+        let width = width.max(1.0);
+        if x < width / 3.0 {
+            self.detail_feedback_seek(DetailFeedback::Back10)
+        } else if x > width * 2.0 / 3.0 {
+            self.detail_feedback_seek(DetailFeedback::Forward10)
+        } else {
+            match self.detail.video_state {
+                VideoState::Playing => Some(DetailFeedback::Pause),
+                VideoState::Paused | VideoState::Ended => Some(DetailFeedback::Play),
+                _ => None,
+            }
+        }
+    }
+
+    fn detail_feedback_seek(&self, kind: DetailFeedback) -> Option<DetailFeedback> {
+        matches!(
+            self.detail.video_state,
+            VideoState::Playing | VideoState::Paused | VideoState::Ended
+        )
+        .then_some(kind)
+    }
+
+    /// Desktop activity (keyboard, wheel) shows the chrome again and
+    /// restarts the timer where auto-hide applies. Video commands and
+    /// touch gestures must not use this — they only re-arm the timer via
+    /// [`Self::arm_chrome_deadline_if_visible`], so they never reveal
+    /// hidden chrome.
     pub(crate) fn note_video_activity(&mut self) {
         if !self.detail.chrome_visible {
             self.detail.chrome_visible = true;
@@ -374,7 +443,7 @@ impl Shell {
             let _ = (width, height);
             tx.set_full_screen(on);
         }
-        self.note_video_activity();
+        self.arm_chrome_deadline_if_visible();
     }
 
     pub(crate) fn toggle_video_pause(&mut self) {
@@ -407,7 +476,7 @@ impl Shell {
             self.detail.buffering = false;
             VideoState::Paused
         };
-        self.note_video_activity();
+        self.arm_chrome_deadline_if_visible();
     }
 
     pub(crate) fn seek_video(&mut self, delta: f64) {
@@ -441,7 +510,7 @@ impl Shell {
             let text = format!("{target:5.1} / {duration:5.1}");
             self.detail.video_ui_text = text;
         }
-        self.note_video_activity();
+        self.arm_chrome_deadline_if_visible();
     }
 
     /// Restart an ended video from 0 without closing the session.
@@ -465,7 +534,7 @@ impl Shell {
         self.detail.video_state = VideoState::Playing;
         self.detail.video_position = 0.0;
         self.detail.video_ui_text = format!("{:5.1} / {duration:5.1}", 0.0);
-        self.note_video_activity();
+        self.arm_chrome_deadline_if_visible();
     }
 
     pub(crate) fn toggle_video_mute(&mut self) {
@@ -477,7 +546,7 @@ impl Shell {
         if let Some((_, session)) = &mut self.detail.video {
             session.set_muted(muted);
         }
-        self.note_video_activity();
+        self.arm_chrome_deadline_if_visible();
     }
 
     pub(crate) fn toggle_video_loop(&mut self) {
@@ -489,7 +558,7 @@ impl Shell {
         if let Some((_, session)) = &mut self.detail.video {
             session.set_looping(looping);
         }
-        self.note_video_activity();
+        self.arm_chrome_deadline_if_visible();
     }
 
     /// Cycle the session speed 0.5 → 1.0 → 1.5 → 2.0. Session-only: a post
@@ -504,13 +573,14 @@ impl Shell {
         if let Some((_, session)) = &mut self.detail.video {
             session.set_speed(next);
         }
-        self.note_video_activity();
+        self.arm_chrome_deadline_if_visible();
     }
 
     /// Poll while the detail page is up: attach frames, errors and the end of
     /// playback to the explicit state machine, and arm the one timer the state
     /// needs. Paused/ended/failed return without scheduling a wake.
     pub(crate) fn poll_video(&mut self, now: f64, tx: &mut Tx) -> bool {
+        let chrome_visible_before = self.detail.chrome_visible;
         let mut changed = std::mem::take(&mut self.detail.chrome_dirty);
         if let Some(at) = self.detail.chrome_toggle_at
             && now >= at
@@ -521,6 +591,21 @@ impl Shell {
             self.detail.chrome_toggle_fired = Some((now, before));
             self.set_detail_chrome_visible(to);
             changed = true;
+        }
+        // Expire the double-tap feedback pill on the poll clock; the
+        // clearing commit is marked animated below so its exit fade plays.
+        let mut feedback_expired = false;
+        if let Some((_, shown_at)) = self.detail.feedback {
+            let expiry = shown_at + DETAIL_FEEDBACK_SECS;
+            if now >= expiry {
+                self.detail.feedback = None;
+                feedback_expired = true;
+                changed = true;
+            } else {
+                tx.wake_after(Duration::from_secs_f64(
+                    (expiry - now).clamp(0.01, DETAIL_FEEDBACK_SECS),
+                ));
+            }
         }
         if let VideoState::Opening { request, id } = self.detail.video_state {
             let waited = self.detail.video_wait_started;
@@ -606,7 +691,7 @@ impl Shell {
                 self.detail.buffering = buffering;
                 changed = true;
                 if buffering {
-                    self.note_video_activity();
+                    self.arm_chrome_deadline_if_visible();
                 }
             }
             let text = format!("{position:5.1} / {duration:5.1}");
@@ -645,8 +730,22 @@ impl Shell {
                     (deadline - now).min(VIDEO_SAMPLE_SECS),
                 ));
             }
-        } else if matches!(self.detail.video_state, VideoState::Playing) {
-            tx.wake_after(Duration::from_secs_f64(VIDEO_SAMPLE_SECS));
+        } else {
+            if !self.chrome_auto_hide_armed() {
+                // A deadline armed by an earlier playing stint must not
+                // fire the moment playback resumes.
+                self.detail.chrome_deadline = None;
+            }
+            if matches!(self.detail.video_state, VideoState::Playing) {
+                tx.wake_after(Duration::from_secs_f64(VIDEO_SAMPLE_SECS));
+            }
+        }
+        // A poll commit is unprompted, so mounts/unmounts land at once and
+        // the chrome/feedback fades would pop. When poll itself flipped
+        // chrome visibility or cleared the feedback pill, ask for an
+        // animated commit so the exit/enter transitions play.
+        if self.detail.chrome_visible != chrome_visible_before || feedback_expired {
+            tx.animated();
         }
         changed
     }

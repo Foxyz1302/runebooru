@@ -11,7 +11,7 @@ use rune::{Cx, El, col, el, text};
 use crate::state::Shell;
 
 use super::root_fill;
-use chrome::detail_chrome;
+use chrome::{detail_chrome, detail_feedback};
 use media::{detail_ambient, detail_media, detail_neighbor};
 use sheet::detail_sheet;
 
@@ -23,10 +23,6 @@ pub(crate) fn detail_view(shell: &Shell, cx: &mut Cx<Shell>, theme: &tok::Theme)
         .h_full()
         .clip_soft(0.0)
         .on_layout(input::on_layout)
-        .on_pointer_move_local(|s: &mut Shell, _point, tx: &mut rune::Tx| {
-            s.note_video_activity();
-            tx.request_poll();
-        })
         .on_drag(input::drag)
         .on_magnify(input::magnify)
         .on_wheel(input::wheel)
@@ -83,6 +79,9 @@ pub(crate) fn detail_view(shell: &Shell, cx: &mut Cx<Shell>, theme: &tok::Theme)
     root = root.child(area);
     for chrome in detail_chrome(shell, theme, [top, right, bottom, left]) {
         root = root.child(chrome);
+    }
+    if let Some(feedback) = detail_feedback(shell, theme, [top, right, bottom, left]) {
+        root = root.child(feedback);
     }
     if let Some(hud) = super::hud_overlay(shell, theme, [top, right, bottom, left], 54.0) {
         root = root.child(hud);

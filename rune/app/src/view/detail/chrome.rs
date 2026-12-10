@@ -1,7 +1,7 @@
 //! Detail chrome: back, counter, pager arrows, tags button and video controls.
 
 use rune::tok::{self, type_};
-use rune::{Curve, Drag, Easing, El, Phase, Tx, el, row, text};
+use rune::{Curve, Drag, Easing, El, Phase, Transition, Tx, el, row, text};
 
 use crate::state::{Shell, VideoState};
 use crate::view::controls::{action_chip, icon_chip, icon_text, icon_text_chip, icons};
@@ -452,16 +452,69 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
         }
     }
     // Unified fade for every chrome element: short enter/exit opacity tweens
-    // instead of pop-in/out when the tap toggle or auto-hide fires.
+    // instead of pop-in/out when the tap toggle or auto-hide fires. The
+    // explicit opacity transition is the presence track the opacity-motion
+    // curves override; poll commits that flip visibility ask `Tx::animated`
+    // so the exit actually plays instead of unmounting at once.
     chrome
         .into_iter()
         .map(|el| {
-            el.transition_opacity_motion(
+            el.transition(Transition::opacity()).transition_opacity_motion(
                 Curve::tween(0.15, Easing::EASE_OUT),
                 Curve::tween(0.12, Easing::EASE_IN),
             )
         })
         .collect()
+}
+
+/// Transient feedback pill for a video double-tap (−10s / pause / play /
+/// +10s), centred over the media. Rendered independently of chrome
+/// visibility — a double-tap while chrome is hidden still shows it. It
+/// carries no input handlers, so presses resolve through to the detail
+/// area beneath it. Poll clears it after its visible window; the exit
+/// fade plays from the transition.
+pub(crate) fn detail_feedback(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -> Option<El> {
+    let code = shell.detail_feedback_kind_code()?;
+    let (icon, label) = match code {
+        0 => (icons::REWIND, "-10s"),
+        1 => (icons::FAST_FORWARD, "+10s"),
+        2 => (icons::PAUSE, "Paused"),
+        _ => (icons::PLAY, "Playing"),
+    };
+    let [safe_top, safe_right, safe_bottom, safe_left] = safe;
+    let content_width = (shell.detail.width - safe_left - safe_right).max(1.0);
+    let content_height = (shell.detail.height - safe_top - safe_bottom).max(1.0);
+    const PILL_W: f32 = 150.0;
+    const PILL_H: f32 = 64.0;
+    let x = safe_left + ((content_width - PILL_W) * 0.5).max(0.0);
+    let y = safe_top + ((content_height - PILL_H) * 0.5).max(0.0);
+    // Reduced motion: a plain opacity fade, no scale travel.
+    let transition = if shell.ui.reduced_motion.get() {
+        Transition::opacity()
+    } else {
+        Transition::opacity().combined(Transition::scale(0.85))
+    };
+    Some(
+        el().key(format!("detail-feedback-{}", shell.detail.feedback_seq))
+            .absolute(x, y)
+            .size(PILL_W, PILL_H)
+            .center()
+            .radius(16.0)
+            .fill(theme.card)
+            .a11y_hidden()
+            .transition(transition)
+            .transition_opacity_motion(
+                Curve::tween(0.12, Easing::EASE_OUT),
+                Curve::tween(0.18, Easing::EASE_IN),
+            )
+            .child(
+                row()
+                    .gap(8.0)
+                    .items_center()
+                    .child(icon_text(icon, 26.0, theme.text))
+                    .child(text(label).font(type_::TITLE).color(theme.text)),
+            ),
+    )
 }
 
 #[cfg(test)]
