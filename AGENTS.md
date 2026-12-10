@@ -81,7 +81,9 @@ Source-only repo for now; no releases yet.
   Ambient is one 64 px box-blurred `Pixels` texture — no `El::blur`/dissolve.
   Detail root cross-fades/blurs in and out (`Transition::blur(1.5)`).
 - Credentials live in the local config in plain text; never log them.
-- Fixtures are synthetic by design; never commit real-post media or screenshots.
-  Real Sankaku only with `rating:s` when explicitly needed for a smoke test.
+- Fixtures are synthetic by design; never commit real-post media as fixtures.
+  README screenshots are owner-provided device captures and may show real
+  posts (added at the owner's explicit direction, 2026-12-10). Real Sankaku
+  only with `rating:s` when explicitly needed for a smoke test.
 - Real-display testing is user-owned: don't launch GUI apps or send input to a
   phone the user is testing.

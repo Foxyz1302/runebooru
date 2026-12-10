@@ -22,12 +22,19 @@ optional in-app perf HUD (frame graph + video stats).
 
 ## Screenshots
 
-Captured from the synthetic fixture source (generated checkerboard posts and
-a test-pattern clip — the repo ships no real-post media):
+Device captures (Xiaomi 2312DRA50G) of a live Sankaku search:
 
-| Grid + HUD | Image detail | Video detail + HUD |
-| --- | --- | --- |
-| ![Fixture grid](docs/screenshots/grid.jpg) | ![Image detail](docs/screenshots/detail-image.jpg) | ![Video detail](docs/screenshots/detail-video.jpg) |
+<table>
+  <tr>
+    <td><img src="docs/screenshots/grid.jpg" alt="Grid" width="220"></td>
+    <td><img src="docs/screenshots/grid-scenery.jpg" alt="Grid, scrolled" width="220"></td>
+    <td><img src="docs/screenshots/detail-video.jpg" alt="Animated post detail with video controls" width="220"></td>
+  </tr>
+  <tr>
+    <td><img src="docs/screenshots/detail-loading.jpg" alt="Image loading with progress chip" width="220"></td>
+    <td><img src="docs/screenshots/detail-image.jpg" alt="Image detail" width="220"></td>
+  </tr>
+</table>
 
 ## Building
 
