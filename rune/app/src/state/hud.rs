@@ -32,7 +32,6 @@ pub(crate) struct FrameStats {
     /// (whose host never fires the hook).
     pub(crate) samples: std::collections::VecDeque<f64>,
     pub(crate) last_poll_now: f64,
-    pub(crate) last_publish_now: f64,
 }
 
 impl FrameStats {
@@ -130,7 +129,6 @@ impl HudAccumulator {
             enabled: true,
             samples: self.samples.iter().rev().take(90).rev().copied().collect(),
             last_poll_now: 0.0,
-            last_publish_now: 0.0,
         })
     }
 
@@ -273,16 +271,6 @@ pub(crate) fn note_poll_frame(stats: &mut FrameStats, now: f64) -> bool {
     recorded
 }
 
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
-pub(crate) fn take_poll_publish(stats: &mut FrameStats, now: f64) -> bool {
-    if now - stats.last_publish_now >= CADENCE_MS / 1000.0 {
-        stats.last_publish_now = now;
-        true
-    } else {
-        false
-    }
-}
-
 pub(crate) fn wants_frame_pump(
     hud_on: bool,
     loading_spinner_visible: bool,
@@ -322,7 +310,7 @@ mod tests {
     }
 
     #[test]
-    fn poll_sampler_records_display_rate_frames_and_throttles_publish() {
+    fn poll_sampler_records_display_rate_frames() {
         let mut stats = FrameStats::default();
         assert!(!note_poll_frame(&mut stats, 1.0), "the first poll only primes");
         assert!(note_poll_frame(&mut stats, 1.0 + 1.0 / 120.0));
@@ -330,11 +318,9 @@ mod tests {
         assert!(stats.enabled);
         assert!(!note_poll_frame(&mut stats, 11.0), "an idle gap is not a frame");
         assert_eq!(stats.frames, 1);
-
-        let mut stats = FrameStats::default();
-        assert!(!take_poll_publish(&mut stats, 0.1));
-        assert!(take_poll_publish(&mut stats, 0.25));
-        assert!(!take_poll_publish(&mut stats, 0.4));
-        assert!(take_poll_publish(&mut stats, 0.5));
+        // Every recorded sample publishes (app::poll commits on `true`): the
+        // HUD graph updates at display rate even while the grid is idle.
+        assert!(note_poll_frame(&mut stats, 11.0 + 1.0 / 120.0));
+        assert_eq!(stats.frames, 2);
     }
 }

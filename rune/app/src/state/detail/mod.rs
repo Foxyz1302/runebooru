@@ -94,10 +94,16 @@ pub(crate) struct DetailState {
     pub(crate) chrome_toggle_at: Option<f64>,
     pub(crate) chrome_toggle_to: bool,
     /// When the delayed tap-toggle last fired and the visibility it found:
-    /// a slow double-tap (past the 260 ms debounce, inside Rune's 500 ms
+    /// a slow double-tap (past the debounce, inside Rune's 500 ms
     /// double-click window) restores this, so the double-tap leaves
     /// chrome untouched.
     pub(crate) chrome_toggle_fired: Option<(f64, bool)>,
+    /// Last tap release (`Tx::clock` seconds, x, y): the app's own tap
+    /// pairing backstop. Rune's pairing misses when tap 2 lands outside
+    /// its 40 pt multi-tap slop (`clicks` stays 1, no double-press), but
+    /// a tap this soon and this close is still the second tap of a pair
+    /// and must not arm a toggle either.
+    pub(crate) last_tap_up: Option<(f64, f32, f32)>,
     /// The current press is the second tap of a double-tap (`Drag::clicks`
     /// >= 2 on Down): its release must not arm a tap-toggle.
     pub(crate) chrome_tap_suppressed: bool,
@@ -161,6 +167,7 @@ impl Default for DetailState {
             chrome_toggle_at: None,
             chrome_toggle_to: true,
             chrome_toggle_fired: None,
+            last_tap_up: None,
             chrome_tap_suppressed: false,
             feedback: None,
             feedback_seq: 0,
@@ -187,6 +194,7 @@ impl Shell {
         self.detail.pager_handoff = false;
         self.detail.chrome_toggle_at = None;
         self.detail.chrome_toggle_fired = None;
+        self.detail.last_tap_up = None;
         self.detail.dismiss.reset();
         self.detail.ambient.clear();
         self.detail.zoom.reset();

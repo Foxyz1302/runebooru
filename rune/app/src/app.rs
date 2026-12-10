@@ -80,10 +80,8 @@ pub fn poll(shell: &mut Shell, now: f64, tx: &mut Tx) -> bool {
             .perf_hud
     });
     #[cfg(target_os = "android")]
-    if perf_hud
-        && crate::state::hud::note_poll_frame(&mut shell.ui.frame_stats, now)
-        && crate::state::hud::take_poll_publish(&mut shell.ui.frame_stats, now)
-    {
+    if perf_hud && crate::state::hud::note_poll_frame(&mut shell.ui.frame_stats, now) {
+        // Publish per sample: the HUD graph tracks display rate even idle.
         changed = true;
     }
 

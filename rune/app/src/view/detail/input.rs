@@ -20,8 +20,19 @@ const DISMISS_VELOCITY: f32 = 1200.0;
 /// never dismisses here either.
 const DISMISS_VERTICAL_RATIO: f32 = 1.5;
 /// A single tap toggles chrome only after this window, so a double-tap
-/// (zoom / seek / play-toggle) is not preceded by a chrome flicker.
-const DOUBLE_TAP_WINDOW_SECS: f64 = 0.26;
+/// (zoom / seek / play-toggle) is not preceded by a chrome flicker. It
+/// matches Rune's default double-click interval (0.5 s): a paired second
+/// tap always lands inside it, so the toggle can never fire between the
+/// taps of a pair (desktop portals may configure longer intervals; the
+/// `chrome_toggle_fired` restore covers those).
+const DOUBLE_TAP_WINDOW_SECS: f64 = 0.5;
+/// How close (logical px) a second tap must land to the first to count as
+/// its pair for toggle suppression. Deliberately wider than Rune's 40 pt
+/// multi-tap slop: finger taps drift, and a missed pairing used to flip
+/// chrome with no zoom.
+const TAP_PAIR_SLOP: f32 = 80.0;
+/// How soon after the previous tap a release still counts as paired.
+const TAP_PAIR_WINDOW_SECS: f64 = 0.55;
 
 pub(crate) fn on_layout(s: &mut Shell, rect: [f32; 4]) {
     if detail_log() {
@@ -147,12 +158,31 @@ pub(crate) fn drag(s: &mut Shell, drag: &mut Drag, tx: &mut Tx) {
                 // Rune's queue): never arm a toggle for it, whatever the
                 // pending state says — Down already cancelled any pending
                 // toggle, so re-arming here is exactly how a double-tap
-                // used to resurrect chrome 260 ms later.
-                let suppressed = s.detail.chrome_tap_suppressed || drag.clicks >= 2;
+                // used to resurrect chrome after the debounce. Rune's
+                // pairing can also miss outright (tap 2 outside its 40 pt
+                // slop: clicks stays 1 and no double-press fires), so pair
+                // against the previous tap release ourselves too.
+                let clock = tx.clock();
+                let paired = s.detail.last_tap_up.is_some_and(|(at, x, y)| {
+                    clock - at < TAP_PAIR_WINDOW_SECS
+                        && (drag.x - x).hypot(drag.y - y) < TAP_PAIR_SLOP
+                });
+                let suppressed = s.detail.chrome_tap_suppressed || drag.clicks >= 2 || paired;
                 s.detail.chrome_tap_suppressed = false;
+                s.detail.last_tap_up = Some((clock, drag.x, drag.y));
                 if suppressed {
                     s.detail.chrome_toggle_at = None;
-                    s.detail.chrome_toggle_fired = None;
+                    // The pair's first tap may already have fired its
+                    // toggle (desktop intervals past the debounce): put
+                    // chrome back the way that tap found it. The Down
+                    // path handles the clicks>=2 case; this covers pairs
+                    // Rune's clicks missed.
+                    if let Some((fired_at, before)) = s.detail.chrome_toggle_fired.take()
+                        && clock - fired_at < 1.0
+                        && s.detail.chrome_visible != before
+                    {
+                        s.set_detail_chrome_visible(before);
+                    }
                 } else {
                     // Deadline on the handler/poll clock (`Tx::clock`):
                     // `Drag::time` for touch is the platform timestamp
@@ -168,6 +198,7 @@ pub(crate) fn drag(s: &mut Shell, drag: &mut Drag, tx: &mut Tx) {
                 return;
             }
             s.detail.chrome_tap_suppressed = false;
+            s.detail.last_tap_up = None;
             s.detail.drag_tracker.push(drag.x, drag.y, now);
             let velocity = s.detail.drag_tracker.velocity();
             if drag.cancelled() {
@@ -322,8 +353,8 @@ pub(crate) fn double_press(s: &mut Shell, tx: &mut Tx) {
     // chrome does not flicker around zoom/seek actions.
     s.detail.chrome_toggle_at = None;
     s.detail.chrome_tap_suppressed = true;
-    // A slow double-tap may land after that toggle already fired (the
-    // 260 ms debounce is shorter than Rune's 500 ms double-click window):
+    // A slow double-tap may land after that toggle already fired (desktop
+    // double-click intervals can exceed the debounce window):
     // restore the visibility the first tap found, so the double-tap
     // itself leaves chrome untouched. The drag-Down path normally already
     // restored this via `clicks`; this covers pairings `clicks` missed.
@@ -431,7 +462,7 @@ mod tests {
             rt.state.detail.chrome_visible,
             "a tap arms the toggle but waits out the double-tap window"
         );
-        frame(&mut rt, 20);
+        frame(&mut rt, 35);
         assert!(!rt.state.detail.chrome_visible, "the delayed tap hides chrome");
         frame(&mut rt, 30);
         assert!(rt.find("detail-back").is_none(), "chrome unmounts after fade");
@@ -439,13 +470,13 @@ mod tests {
         rt.pointer_down(640.0, 400.0);
         rt.pointer_up(640.0, 400.0);
         rt.frame(0.0);
-        frame(&mut rt, 20);
+        frame(&mut rt, 35);
         assert!(rt.state.detail.chrome_visible, "a second tap shows chrome again");
         assert!(rt.find("detail-back").is_some());
     }
 
     #[test]
-    fn slow_double_tap_restores_chrome_it_toggled() {
+    fn slow_double_tap_never_toggles_chrome() {
         let env = TestEnv::new("slow-double-tap");
         let mut shell = env.shell_with_posts(20);
         shell.open_detail(0);
@@ -455,27 +486,27 @@ mod tests {
         rt.frame(0.0);
         rt.frame(1.0 / 60.0);
 
-        // First tap: the delayed toggle fires at 260 ms.
+        // First tap arms the toggle for the full 500 ms double-click
+        // window: at 333 ms it has not fired (and never will, because the
+        // second tap of a pair always lands inside the window).
         rt.pointer_down(640.0, 400.0);
         rt.pointer_up(640.0, 400.0);
         rt.frame(0.0);
         frame(&mut rt, 20);
         assert!(
-            !rt.state.detail.chrome_visible,
-            "the first tap hid chrome after the debounce"
+            rt.state.detail.chrome_visible,
+            "the first tap alone must not flip chrome mid-pair"
         );
 
-        // Second tap lands inside Rune's 500 ms double-click window but
-        // after the debounce: it is a double-tap (zoom), and it must put
-        // chrome back instead of leaving the toggle behind.
+        // Second tap completes the double-tap (zoom): chrome untouched.
         rt.pointer_down(640.0, 400.0);
         rt.pointer_up(640.0, 400.0);
         rt.frame(0.0);
         assert!(
             rt.state.detail.chrome_visible,
-            "the double-tap restored the chrome the first tap found"
+            "the double-tap left chrome as it found it"
         );
-        frame(&mut rt, 20);
+        frame(&mut rt, 40);
         assert!(
             rt.state.detail.chrome_visible,
             "no pending toggle fires after the double-tap"
@@ -484,6 +515,45 @@ mod tests {
             rt.state.detail.zoom.scale() > 1.0,
             "the second tap still counted as a double-tap zoom, got {}",
             rt.state.detail.zoom.scale()
+        );
+    }
+
+    #[test]
+    fn sloppy_second_tap_still_suppresses_the_toggle() {
+        // Rune's own pairing misses when tap 2 lands outside its multi-tap
+        // slop (clicks stays 1, no double-press zoom): the toggle must
+        // still not flip chrome for the pair — that miss was the
+        // intermittent "double-tap hid chrome" report. A later single
+        // tap outside the pairing window toggles normally again.
+        let env = TestEnv::new("sloppy-double-tap");
+        let mut rt = detail_runtime(&env);
+        assert!(rt.state.detail.chrome_visible);
+
+        rt.pointer_down(640.0, 400.0);
+        rt.pointer_up(640.0, 400.0);
+        rt.frame(0.0);
+        frame(&mut rt, 10);
+        rt.pointer_down(700.0, 430.0);
+        rt.pointer_up(700.0, 430.0);
+        rt.frame(0.0);
+        frame(&mut rt, 40);
+        assert!(
+            rt.state.detail.chrome_visible,
+            "a sloppy double-tap pair must not toggle chrome"
+        );
+        assert!(
+            (rt.state.detail.zoom.scale() - 1.0).abs() < 1e-3,
+            "Rune pairing missed, so no zoom either, got {}",
+            rt.state.detail.zoom.scale()
+        );
+
+        rt.pointer_down(640.0, 400.0);
+        rt.pointer_up(640.0, 400.0);
+        rt.frame(0.0);
+        frame(&mut rt, 35);
+        assert!(
+            !rt.state.detail.chrome_visible,
+            "a single tap outside the pairing window toggles again"
         );
     }
 
@@ -509,7 +579,7 @@ mod tests {
         rt.pointer_down(640.0, 400.0);
         rt.pointer_up(640.0, 400.0);
         rt.frame(0.0);
-        frame(rt, 20);
+        frame(rt, 35);
         assert!(!rt.state.detail.chrome_visible, "the tap hid chrome");
         // Let any pairing window lapse so the next taps pair up fresh.
         frame(rt, 30);
@@ -564,24 +634,24 @@ mod tests {
         let env = TestEnv::new("slow-double-hidden");
         let mut rt = detail_runtime(&env);
         hide_chrome_with_a_tap(&mut rt);
-        // First tap of the double: its delayed toggle fires at 260 ms and
-        // would show chrome on its own…
+        // First tap of the double arms a show-toggle for the full 500 ms
+        // window; at 333 ms it has not fired…
         rt.pointer_down(640.0, 400.0);
         rt.pointer_up(640.0, 400.0);
         rt.frame(0.0);
         frame(&mut rt, 20);
         assert!(
-            rt.state.detail.chrome_visible,
-            "the first tap's delayed toggle fired (slow double-tap setup)"
+            !rt.state.detail.chrome_visible,
+            "the first tap alone must not flip chrome mid-pair"
         );
-        // …the second tap lands inside Rune's 500 ms double-click window:
-        // chrome must return to hidden and stay there.
+        // …the second tap completes the double-tap inside Rune's window:
+        // chrome stays hidden throughout.
         rt.pointer_down(640.0, 400.0);
         rt.pointer_up(640.0, 400.0);
         rt.frame(0.0);
         assert!(
             !rt.state.detail.chrome_visible,
-            "the slow double-tap restored the hidden chrome it found"
+            "the slow double-tap kept the hidden chrome it found"
         );
         frame(&mut rt, 30);
         assert!(
@@ -658,7 +728,7 @@ mod tests {
         rt.pointer_down(640.0, 400.0);
         rt.pointer_up(640.0, 400.0);
         rt.frame(0.0);
-        frame(&mut rt, 20);
+        frame(&mut rt, 35);
         assert!(
             rt.state.detail.chrome_visible,
             "a tap on a video shows hidden chrome again"
@@ -708,7 +778,7 @@ mod tests {
         rt.touch(1, rune::TouchPhase::Started, 640.0, 400.0, 5000.0);
         rt.touch(1, rune::TouchPhase::Ended, 640.0, 400.0, 5000.05);
         rt.frame(0.0);
-        frame(&mut rt, 20);
+        frame(&mut rt, 35);
         assert!(
             !rt.state.detail.chrome_visible,
             "a touch tap hides chrome after the double-tap window"
@@ -717,7 +787,7 @@ mod tests {
         rt.touch(2, rune::TouchPhase::Started, 640.0, 400.0, 5001.0);
         rt.touch(2, rune::TouchPhase::Ended, 640.0, 400.0, 5001.05);
         rt.frame(0.0);
-        frame(&mut rt, 20);
+        frame(&mut rt, 35);
         assert!(
             rt.state.detail.chrome_visible,
             "a second touch tap shows chrome again"
@@ -731,9 +801,9 @@ mod tests {
         rt.pointer_down(640.0, 400.0);
         rt.pointer_up(640.0, 400.0);
         rt.frame(0.0);
-        // Just past the 260 ms debounce the toggle has fired; the exit
+        // Just past the 500 ms debounce the toggle has fired; the exit
         // fade (120 ms) must still be playing, not an instant unmount.
-        frame(&mut rt, 17);
+        frame(&mut rt, 33);
         assert!(!rt.state.detail.chrome_visible);
         let exiting = rt
             .elements()
