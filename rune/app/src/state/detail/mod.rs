@@ -21,6 +21,15 @@ use super::Shell;
 
 pub(crate) use video::VideoState;
 
+/// Transient double-tap feedback shown over a video post.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DetailFeedback {
+    Back10,
+    Forward10,
+    Pause,
+    Play,
+}
+
 pub(crate) struct DetailState {
     pub(crate) pager: Pager,
     pub(crate) zoom: Zoom,
@@ -67,8 +76,9 @@ pub(crate) struct DetailState {
     /// bounded from here so a stream that never opens goes idle.
     pub(crate) video_wait_started: f64,
     /// Unified detail chrome visibility (back/counter/arrows/tags + video
-    /// controls). Tap toggles it; it auto-hides after a quiet period while an
-    /// image is shown or a video plays. Paused/ended/failed keep it shown.
+    /// controls). Tap toggles it manually; it auto-hides only while a video
+    /// is playing. Visibility persists across pager page changes; opening
+    /// detail fresh starts visible.
     pub(crate) chrome_visible: bool,
     pub(crate) chrome_deadline: Option<f64>,
     /// Set when input revealed/toggled hidden chrome; `poll` must report it.
@@ -88,6 +98,15 @@ pub(crate) struct DetailState {
     /// double-click window) restores this, so the double-tap leaves
     /// chrome untouched.
     pub(crate) chrome_toggle_fired: Option<(f64, bool)>,
+    /// The current press is the second tap of a double-tap (`Drag::clicks`
+    /// >= 2 on Down): its release must not arm a tap-toggle.
+    pub(crate) chrome_tap_suppressed: bool,
+    /// Transient video double-tap feedback: kind and the `Tx::clock` time
+    /// it was shown. Cleared by poll after the feedback window.
+    pub(crate) feedback: Option<(DetailFeedback, f64)>,
+    /// Monotonic counter bumped per feedback show so repeated double-taps
+    /// remount the feedback element and replay its entrance.
+    pub(crate) feedback_seq: u64,
     /// Preformatted 1 Hz video stats line for the debug HUD.
     pub(crate) video_stats: String,
     /// Video fullscreen toggle (Android: orientation lock; desktop: window
@@ -142,6 +161,9 @@ impl Default for DetailState {
             chrome_toggle_at: None,
             chrome_toggle_to: true,
             chrome_toggle_fired: None,
+            chrome_tap_suppressed: false,
+            feedback: None,
+            feedback_seq: 0,
             video_stats: String::new(),
             video_fullscreen: false,
             sheet: false,
@@ -175,6 +197,13 @@ impl Shell {
         self.on_detail_index_changed();
         self.update_zoom_bounds();
         self.ensure_detail_media();
+        // A fresh open always starts with chrome shown, whatever the last
+        // detail session left behind; page changes within detail preserve
+        // visibility instead (see `sync_detail`).
+        self.detail.chrome_visible = true;
+        self.detail.chrome_deadline = None;
+        self.detail.chrome_tap_suppressed = false;
+        self.detail.feedback = None;
         self.refresh_detail_ambient();
         crate::detail::video::set_system_immersive(true);
     }
@@ -227,6 +256,10 @@ impl Shell {
             .current()
             .min(self.post_count().saturating_sub(1));
         if index != self.detail.index {
+            // Chrome visibility persists across page changes: the per-post
+            // reset in `on_detail_index_changed` re-reveals chrome as video
+            // activity, so restore the pre-swipe state afterwards.
+            let chrome_visible = self.detail.chrome_visible;
             self.detail.index = index;
             if self.detail.reset_zoom_on_page_change {
                 self.detail.reset_zoom_on_page_change = false;
@@ -234,6 +267,10 @@ impl Shell {
             }
             self.on_detail_index_changed();
             self.ensure_detail_media();
+            if !chrome_visible {
+                self.detail.chrome_visible = false;
+                self.detail.chrome_deadline = None;
+            }
         } else if !self.detail.pager.is_animating() {
             // A drag that snapped back never changed page; drop the request.
             self.detail.reset_zoom_on_page_change = false;
