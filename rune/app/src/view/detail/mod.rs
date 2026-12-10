@@ -26,13 +26,20 @@ pub(crate) fn detail_view(shell: &Shell, cx: &mut Cx<Shell>, theme: &tok::Theme)
         .on_magnify(input::magnify)
         .on_wheel(input::wheel)
         .on_double_press(input::double_press);
+    // Desktop-only hover reveal for playing videos (see input::pointer_move).
+    if !cfg!(target_os = "android") {
+        area = area.on_pointer_move_local(input::pointer_move);
+    }
     // The page-level background is fixed; only the current post's media moves
     // for swipe-dismiss. Chrome is outside this subtree as well.
-    // While a swipe-dismiss drag/spring/out is running, neighbours are
-    // offstage and the ambient (a full-screen upscale) is pointless under
-    // the sliding media: skip both paints for the duration.
-    let dismissing =
-        shell.detail.dismiss.phase() != crate::detail::dismiss::DismissPhase::Idle;
+    // While a swipe-dismiss is actually displacing the media, neighbours
+    // are offstage and the ambient (a full-screen upscale) is pointless
+    // under the sliding media: skip both paints for the duration. Keyed on
+    // travelled offset, not phase alone: a mere press (mouse held) or a
+    // horizontal pager drag must keep ambient + neighbours mounted.
+    let dismissing = shell.detail.dismiss.phase()
+        != crate::detail::dismiss::DismissPhase::Idle
+        && shell.detail.dismiss.offset().abs() > 0.5;
     let mut media = col().key("detail-media-layer").w_full().h_full();
     if !dismissing
         && let Some(ambient) = detail_ambient(shell)

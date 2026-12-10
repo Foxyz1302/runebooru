@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use rune::{Drag, MagnifyEvent, Phase, Tx, WheelEvent};
+use rune::{Drag, MagnifyEvent, Phase, PointerEvent, Tx, WheelEvent};
 
 use crate::detail::dismiss::DismissPhase;
 use crate::detail::pager::{DragAxis, Point};
@@ -52,6 +52,27 @@ pub(crate) fn on_layout(s: &mut Shell, rect: [f32; 4]) {
         if s.page == crate::state::Page::Detail {
             s.ensure_detail_media();
         }
+    }
+}
+
+/// Desktop hover reveal: moving the mouse shows chrome while a video is
+/// playing. Gated on real movement (the synthetic post-release hover
+/// refresh has ~zero delta and must not reveal, which is what killed the
+/// previous unconditional move handler) and on no button being held.
+pub(crate) fn pointer_move(s: &mut Shell, p: PointerEvent, tx: &mut Tx) {
+    let last = s.detail.hover_last;
+    s.detail.hover_last = [p.x, p.y];
+    if p.pressing || s.detail.chrome_visible {
+        return;
+    }
+    if (p.x - last[0]).hypot(p.y - last[1]) < 3.0 {
+        return;
+    }
+    if s.current_video_id().is_some()
+        && matches!(s.detail.video_state, crate::state::VideoState::Playing)
+    {
+        s.set_detail_chrome_visible(true);
+        tx.request_poll();
     }
 }
 
@@ -986,6 +1007,44 @@ mod tests {
         assert!(
             rt.find("detail-root").is_none(),
             "detail unmounts once the exit completes"
+        );
+    }
+
+    #[test]
+    fn mouse_move_reveals_chrome_only_for_a_playing_video() {
+        let env = TestEnv::new("hover-reveal");
+        let mut rt = video_detail_runtime(&env, crate::state::VideoState::Playing);
+        // Establish the pointer position while chrome is visible.
+        rt.pointer_move(300.0, 300.0);
+        rt.frame(0.0);
+        hide_chrome_with_a_tap(&mut rt);
+        // A zero-delta move (the synthetic post-release hover refresh at
+        // the tap point) must not reveal.
+        rt.pointer_move(640.0, 400.0);
+        rt.frame(0.0);
+        assert!(
+            !rt.state.detail.chrome_visible,
+            "a zero-delta move stays hidden"
+        );
+        // Real movement reveals (and re-arms the auto-hide deadline).
+        rt.pointer_move(700.0, 430.0);
+        rt.frame(0.0);
+        assert!(
+            rt.state.detail.chrome_visible,
+            "mouse movement reveals chrome over a playing video"
+        );
+
+        // Image posts: hover never reveals.
+        let env = TestEnv::new("hover-image");
+        let mut rt = detail_runtime(&env);
+        rt.pointer_move(300.0, 300.0);
+        rt.frame(0.0);
+        hide_chrome_with_a_tap(&mut rt);
+        rt.pointer_move(500.0, 350.0);
+        rt.frame(0.0);
+        assert!(
+            !rt.state.detail.chrome_visible,
+            "hover does not reveal chrome on images"
         );
     }
 

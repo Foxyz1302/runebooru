@@ -114,6 +114,8 @@ pub(crate) struct DetailState {
     /// The current press is the second tap of a double-tap (`Drag::clicks`
     /// >= 2 on Down): its release must not arm a tap-toggle.
     pub(crate) chrome_tap_suppressed: bool,
+    /// Last pointer position seen by hover tracking (desktop chrome reveal).
+    pub(crate) hover_last: [f32; 2],
     /// Transient video double-tap feedback: kind and the `Tx::clock` time
     /// it was shown. Cleared by poll after the feedback window.
     pub(crate) feedback: Option<(DetailFeedback, f64)>,
@@ -178,6 +180,7 @@ impl Default for DetailState {
             chrome_toggle_fired: None,
             last_tap_up: None,
             chrome_tap_suppressed: false,
+            hover_last: [-1.0e9, -1.0e9],
             feedback: None,
             feedback_seq: 0,
             video_stats: String::new(),
@@ -255,8 +258,20 @@ impl Shell {
         if count == 0 {
             return;
         }
-        let next = (self.detail.pager.current() as i32 + delta).clamp(0, count as i32 - 1);
-        self.jump_detail(next as usize);
+        // Chain from the in-flight target when settling, so rapid repeats
+        // keep stepping instead of re-targeting the same page.
+        let base = if self.detail.pager.is_animating() {
+            self.detail.pager.target_page().round() as i32
+        } else {
+            self.detail.pager.current() as i32
+        };
+        let next = (base + delta).clamp(0, count as i32 - 1);
+        // Animate: the pager settles over ~0.3 s and the ambient blend
+        // follows the fractional page (sync_detail flips the index at the
+        // midpoint, poll ticks the settle).
+        let reduced = self.ui.reduced_motion.get();
+        self.detail.pager.animate_to(next as f32, reduced);
+        self.sync_detail();
     }
 
     pub(crate) fn jump_detail(&mut self, index: usize) {

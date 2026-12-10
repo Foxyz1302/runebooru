@@ -245,14 +245,14 @@ fn pager_page_keys_move_pages() {
         mods: rune::Mods::default(),
     };
     rt.key(key(rune::Key::PageDown));
-    rt.frame(1.0 / 60.0);
+    frame(&mut rt, 40);
     assert_eq!(rt.state.detail.index, 1, "PageDown moves one page");
     assert_eq!(rt.state.detail.pager.current(), 1);
     rt.key(key(rune::Key::PageDown));
-    rt.frame(1.0 / 60.0);
+    frame(&mut rt, 40);
     assert_eq!(rt.state.detail.index, 2);
     rt.key(key(rune::Key::PageUp));
-    rt.frame(1.0 / 60.0);
+    frame(&mut rt, 40);
     assert_eq!(rt.state.detail.index, 1, "PageUp moves back one page");
     rt.key(key(rune::Key::End));
     rt.frame(1.0 / 60.0);

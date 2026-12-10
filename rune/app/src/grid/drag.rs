@@ -66,7 +66,10 @@ impl DragScroll {
                 self.owner.set(Some(owner));
                 self.start.set(self.offset.get());
                 self.last_dy.set(drag.dy);
-                self.last_t.set(self.now.get());
+                // Event timestamps, not the poll clock: several moves can
+                // land between polls sharing one poll `now`, which made
+                // segment velocities garbage (spiky or ~0).
+                self.last_t.set(drag.time());
                 self.velocity.set(0.0);
                 self.momentum.set(0.0);
             }
@@ -76,10 +79,13 @@ impl DragScroll {
                 }
                 let dy = drag.dy;
                 let delta = dy - self.last_dy.get();
-                let dt = (self.now.get() - self.last_t.get()).clamp(0.001, 0.05);
-                self.velocity.set(-delta / dt as f32);
+                let t = drag.time();
+                let dt = (t - self.last_t.get()).clamp(0.001, 0.05);
+                let instant = -delta / dt as f32;
+                // Smooth mouse-segment jitter; a fling reads the trend.
+                self.velocity.set(self.velocity.get() * 0.65 + instant * 0.35);
                 self.last_dy.set(dy);
-                self.last_t.set(self.now.get());
+                self.last_t.set(t);
                 self.momentum.set(0.0);
                 let target = (self.start.get() - dy).max(0.0);
                 // Direct tracking: an animated scroll_to would lag and replace the drag physics.
@@ -92,7 +98,7 @@ impl DragScroll {
                 self.owner.set(None);
                 let v = self.velocity.get();
                 self.momentum.set(if v.abs() > 60.0 { v } else { 0.0 });
-                self.last_t.set(self.now.get());
+                self.last_t.set(drag.time());
             }
         }
     }
@@ -112,7 +118,7 @@ impl DragScroll {
         if (next - current).abs() < 0.01 || next <= 0.0 || next >= max_offset.max(0.0) {
             momentum = 0.0;
         } else {
-            momentum *= (-4.0 * dt as f32).exp();
+            momentum *= (-2.5 * dt as f32).exp();
         }
         self.momentum.set(momentum);
         Some(next)

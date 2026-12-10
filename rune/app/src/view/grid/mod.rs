@@ -75,7 +75,6 @@ pub(crate) fn grid_view(shell: &Shell, theme: &tok::Theme) -> El {
         .role("grid")
         .label("Posts")
         .focusable(true)
-        .focus_within_ring(2.0, -2.0, tok::accent(0, true).alpha(0.6))
         .active_descendant(active_key)
         .on_key(|s: &mut Shell, key: &rune::KeyEvent, tx: &mut Tx| s.grid_key(key, tx))
         .on_press(|s: &mut Shell, _tx: &mut Tx| {

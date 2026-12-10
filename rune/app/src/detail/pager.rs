@@ -340,6 +340,14 @@ impl Pager {
         }
     }
 
+    /// Animate to `page` with the settle spring (chevron/keyboard steps):
+    /// the background blend follows the fractional page 1:1 instead of
+    /// switching instantly at the jump.
+    pub fn animate_to(&mut self, page: f32, reduced_motion: bool) -> bool {
+        self.axis = DragAxis::Undecided;
+        self.begin_settle(page, 0.0, reduced_motion)
+    }
+
     pub fn jump_to(&mut self, page: f32) {
         self.page = self.clamp_page(page);
         self.target = self.page;
@@ -623,6 +631,18 @@ mod tests {
         assert!(!p.end_drag(-500.0, true));
         close(p.page(), 1.0);
         assert_eq!(p.phase(), PagerPhase::Idle);
+    }
+
+    #[test]
+    fn animate_to_settles_on_the_target_page() {
+        let mut p = ready(5);
+        assert!(p.animate_to(2.0, false), "a distant page animates");
+        assert!(p.is_animating());
+        settle(&mut p);
+        close(p.page(), 2.0);
+        assert!(!p.animate_to(2.0, false), "already there: no animation");
+        assert!(!p.animate_to(4.0, true), "reduced motion jumps");
+        close(p.page(), 4.0);
     }
 
     #[test]
