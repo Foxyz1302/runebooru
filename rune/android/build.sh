@@ -17,7 +17,7 @@ REPO="$(cd "$ROOT/.." && pwd)"            # repository root
 # #4993 outline-free Vulkan glyphs, #4986/#4979/#4971). Fallback 2b3fcfdaa lacks the AHB path;
 # c12eb7d0e is merged #4879 (re-add ImageFilter::Nearest if reverting that far).
 # `RUNE_SRC` must be a checkout at this rev, not the old ~/sources/rune default.
-PIN="1ecebea04b36840966795535db76f77587939445"
+PIN="53432e17f1d8f8187cfb8d4f9cc91f516a66c175"
 RUNE_SRC="${RUNE_SRC:-$HOME/sources/rune}"
 MANIFEST="$HERE/AndroidManifest.xml"
 

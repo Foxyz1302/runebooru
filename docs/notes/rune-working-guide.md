@@ -2,7 +2,7 @@
 
 Everything below was learned building `rune-leafbooru` against Rune `dev`
 `e20578a28d752f3be798407dde910335f85d5177`, then re-checked against the current pin
-`1ecebea04b36840966795535db76f77587939445` (dev after #5022 AHB and #5006, on top of
+`53432e17f1d8f8187cfb8d4f9cc91f516a66c175` (dev after #5022 AHB and #5006, on top of
 #5028/#5027/#5024 and the `2b3fcfdaa` set; fallback `2b3fcfdaa` lacks AHB, older
 `985e6868e`/`c12eb7d0e`).
 It is about Rune's real behaviour, not its README. The Android 120 Hz findings are in
@@ -13,8 +13,8 @@ It is about Rune's real behaviour, not its README. The Android 120 Hz findings a
 the Rune app worktree is on `rune-rework` (local only, no upstream); the third worktree is
 `gpui-kit-rebuild`. `origin/main` is the earlier GPUI app and has no `rune/` directory.
 Worktrees are independent checkouts, not branches; don't check the same branch out twice.
-For the pinned Rune checkout, use a separate Rune worktree (`/tmp/opencode/rune-5022`) as
-`RUNE_SRC`; the app's `Cargo.toml`/`build.sh` pin is `1ecebea`.
+For the pinned Rune checkout, use a separate Rune worktree (`/tmp/opencode/rune-5300`) as
+`RUNE_SRC`; the app's `Cargo.toml`/`build.sh` pin is `53432e1`.
 
 ## Layout (Taffy under the hood)
 
@@ -424,8 +424,8 @@ NSTableView-style container Rune documents on `El::on_key`:
 
 ## Rune Android 120 Hz (2026-12-09)
 
-The app is a 2-column image grid at 1220×2712, current 384 dpi (2.4×). Pin `1ecebea` is dev
-after #4995 (pinned-shader preservation + damage behind static overlays), #4997 (live
+The app is a 2-column image grid at 1220×2712, current 384 dpi (2.4×). Pin `53432e1` is dev
+after #5300 (direct-sampled AHB import), on top of `1ecebea` (#5022) and #4995 (pinned-shader preservation + damage behind static overlays), #4997 (live
 `image_fast.wgsl`), #4991 (idle font eviction + shared atlas), #4993 (outline-free Vulkan
 glyphs, overlay span splitting, ADPF hints), #4990/#4992, on top of #4986/#4979/#4971;
 `985e6868e`/`c12eb7d0e` are the merged fallbacks.
@@ -493,10 +493,11 @@ repeated_timestamps_do_not_explode_the_velocity}` and the three
 AHB into `NativeSurface`; `libmpv.so` is packaged by `rune/android/build.sh` and
 `hwdec=mediacodec` keeps frames on the GPU. Pager, zoom, dismiss and clip work on video; the
 window is opaque and the old SurfaceView/z-order/gates are gone. Fixture 640×360 plays;
-1080p60 vertical is smooth (p50 17.1/p95 25.8 ms, 0 drops). 4K60 H.264 is interactive but
-UI-bound (p50 25.2/p95 75-92 ms at 1220×686, 4-6 VO drops) because #5022's Android contract
-is a GPU copy and 4K decode contends on the Adreno 710; the 1920×1080 render cap and bilinear
-scaling are deliberate. A direct/zero-copy AHB sample is the next upstream lever. Audio,
+On the pinned rev (#5300 direct-sampled import) 4K60 landscape at 1220×686 measures
+p50 17.6 / p95 34.0 ms and capped vertical 4K60 p50 16.7 / p95 25.3 ms (was 25.2 / 75-92 ms
+on `1ecebea`); 1080p60 capped vertical stays smooth. Full-height portrait rendering
+(1080×1920 / 1220×2170, p50 ~41-42 ms) is still GPU-bound in mpv's render + final composite,
+so the 1920×1080 render cap and bilinear scaling stay deliberate. Audio,
 HEVC/AV1 and background/rotation lifecycle still need tests. See
 `docs/21-MPV-ANDROID-EXPERIMENT.md` and the video plan in `RUNE-PORT-PLAN.md`.
 

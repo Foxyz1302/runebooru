@@ -12,9 +12,9 @@ and clipping all work on video posts.
 
 Status: source-only for now; no releases yet. Android is the primary target
 (device-verified on a Xiaomi 2312DRA50G, Adreno 710, 1220×2712 @ 120 Hz);
-desktop runs the same app shell. 1080p60 video is smooth; 4K60 is interactive
-but currently UI-bound by an upstream AHB copy
-([anomalyco/rune#5254](https://github.com/anomalyco/rune/issues/5254)).
+desktop runs the same app shell. 1080p60 and 4K60 landscape video are smooth
+on the pinned Rune rev (direct-sampled AHB import, upstream #5300);
+full-height portrait rendering stays capped at 1080p (see `AGENTS.md`).
 
 ## Building
 
@@ -30,8 +30,8 @@ Android (arm64 APK; needs the Android SDK/NDK, kotlinc, and an arm64
 
 ```sh
 git -C ~/sources/rune fetch origin dev
-git -C ~/sources/rune worktree add --detach /tmp/rune-1ecebea 1ecebea04b36840966795535db76f77587939445
-RUNE_SRC=/tmp/rune-1ecebea MPV_LIBRARY_DIR=/path/to/dir-with-libmpv \
+git -C ~/sources/rune worktree add --detach /tmp/rune-53432e1 53432e17f1d8f8187cfb8d4f9cc91f516a66c175
+RUNE_SRC=/tmp/rune-53432e1 MPV_LIBRARY_DIR=/path/to/dir-with-libmpv \
   bash rune/android/build.sh --build-only --release --abi arm64-v8a
 # APK: rune/android/build/arm64-v8a/rune-leafbooru-arm64-v8a.apk
 ```

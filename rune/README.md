@@ -5,7 +5,7 @@ decodes AVIF itself. This workspace needs its own `[patch.crates-io]` block
 (same URL/rev as the `rune` dependency) because Cargo does not inherit patches
 from a git dependency.
 
-Pinned Rune rev: `1ecebea04b36840966795535db76f77587939445` (**dev**, 2026-12-10: #5022 Android `AHardwareBuffer` external-texture import, #5006 isolated-layer reuse + pinned Vulkan composites; on top of #5028/#5027/#5024 and the `2b3fcfdaa` set #4995/#4997/#4991/#4993/#4986/#4979/#4971). Fallback `2b3fcfdaa` lacks AHB; `985e6868e` (#4979) and `c12eb7d0e` (#4879) are older. Bump to a newer `dev` only after re-testing the phone numbers.
+Pinned Rune rev: `53432e17f1d8f8187cfb8d4f9cc91f516a66c175` (**dev**, 2026-12-10: #5300 direct-sampled Android `AHardwareBuffer` import + allocation cache, on top of `1ecebea` #5022 AHB import and #5006 layer reuse). Fallback `1ecebea` uses the copy/blit importer. Bump to a newer `dev` only after re-testing the phone numbers.
 Parity gate: [`../docs/RUNE-PORT-PLAN.md`](../docs/RUNE-PORT-PLAN.md). Rework status and deviations:
 [`../docs/RUNE-REWORK-PLAN.md`](../docs/RUNE-REWORK-PLAN.md) and
 [`../docs/notes/2026-12-07-rune-port.md`](../docs/notes/2026-12-07-rune-port.md).
@@ -90,8 +90,8 @@ script, not the main repository and not `CARGO_TARGET_DIR`.
 
 ```sh
 git -C ~/sources/rune fetch origin dev
-git -C ~/sources/rune worktree add --detach /tmp/opencode/rune-5022 1ecebea04b36840966795535db76f77587939445
-RUNE_SRC=/tmp/opencode/rune-5022 bash rune/android/build.sh --release --abi arm64-v8a
+git -C ~/sources/rune worktree add --detach /tmp/opencode/rune-5300 53432e17f1d8f8187cfb8d4f9cc91f516a66c175
+RUNE_SRC=/tmp/opencode/rune-5300 bash rune/android/build.sh --release --abi arm64-v8a
 ```
 
 The manifest uses `applicationId dev.foxyz.leafbooru.rune`, minSdk 26. The release APK contains
@@ -110,19 +110,19 @@ defaults apps to 60 Hz if neither vote lands. Debug intent extras: `fixtures`, `
 
 ## Status
 
-- Rework stages 0–7 implemented; 176 tests pass on `1ecebea`. Every app source file is under
+- Rework stages 0–7 implemented; 176 tests pass on `53432e1`. Every app source file is under
   the ~600 non-test-line target.
 - Desktop: model/search/paging, virtualized waterfall + justified grid, AVIF thumbnails, animated
   media in detail, pager/zoom/media tiers, facts sheet, settings/credentials/cache, mpv software
   video, frame-time HUD.
-- Android: shared shell + Kotlin host; release APK 29.75 MB on the `1ecebea` build
+- Android: shared shell + Kotlin host; release APK 30.2 MB on the `53432e1` build
   (the fixture clip is an asset). Phone smoke: grid loads from app-private storage, swipes pan
   the grid, the search capsule and detail chrome sit inside the system insets, and detail
   opens/closes from the grid. Video opens from `ImageReader` → AHB → `NativeSurface`, so the
   pager, pinch/double-tap zoom, vertical dismiss and page clipping work on video. Fixture
-  640×360 plays; 1080p60 vertical is smooth (p50 17.1 ms, p95 25.8 ms, no decoder/VO drops).
-  4K60 H.264 is interactive but UI-bound by decode/copy contention (p50 25.2 ms, p95 75-92 ms
-  at 1220×686; 4-6 VO drops). Audio, HEVC/AV1 and background lifecycle remain unverified.
+  640×360 plays; 1080p60 vertical and 4K60 landscape are smooth on the direct-sampled
+  importer (4K60 at 1220×686: p50 17.6 ms, p95 34.0 ms; was 25.2 / 75-92 ms on `1ecebea`).
+  Audio, HEVC/AV1 and background lifecycle remain unverified.
   Emulator smoke: a Sankaku search returns posts through the webpki TLS client; with Vulkan
   disabled the app falls back to GLES.
 - Final verification (2026-12-08): 240-post wheel gate (12 pages, 240 unique tiles, no blank
@@ -130,32 +130,33 @@ defaults apps to 60 Hz if neither vote lands. Debug intent extras: `fixtures`, `
   GPUI regression check, Android release build — all pass. Only the first video run showed a 9 ms
   main-thread poll warning; it did not recur. See
   [`../docs/notes/2026-12-07-rune-port.md`](../docs/notes/2026-12-07-rune-port.md).
-- Android phone (2026-12-10, Xiaomi 2312DRA50G, 1220x2712, 120 Hz, dev `1ecebea`):
-  fixture grid 8.38 ms mean, p50 8.35, p95 8.63 (~119 fps, 1/300 2-vsync). The first-gesture
+- Android phone (2026-12-10, Xiaomi 2312DRA50G, 1220x2712, 120 Hz, dev `53432e1`):
+  fixture grid 8.38 ms mean, p50 8.35, p95 8.56 (~119 fps). The first-gesture
   ramp is gone; #5006 removed the old sheet-open burst. `no_images` remains diagnostic only.
-  Video: 1080p60 vertical p50 17.1 / p95 25.8 ms with no drops; 4K60 H.264 p50 25.2 /
-  p95 75-92 ms at 1220×686 (4-6 VO drops); 4K60 at 640×360 p50 16.9 / p95 44; 4K60 at
-  608×1080 p50 25; full-screen vertical 1220×2170 p50 50.3; 4K30 p50 33.2. A 1080p60
-  vertical source at 1080×1920 is p50 34.3, while the same source at 608×1080 is p50 17.1.
-  The AHB import is a GPU copy, so 4K decode and Rune's copy contend on the Adreno 710; the
-  1920×1080 render cap and bilinear scaling are deliberate. Measurements and history are in
+  Video on the direct-sampled importer (#5300): 4K60 landscape at 1220×686 p50 17.6 /
+  p95 34.0 ms (was 25.2 / 75-92 on `1ecebea`); 4K60 capped vertical at 608×1080
+  p50 16.7 / p95 25.3 ms; 1080p60 capped vertical unchanged smooth. Full-height portrait
+  rendering is still GPU-bound (1080×1920 p50 ~41 ms; 1220×2170 p50 ~42 ms), so the
+  1920×1080 render cap and bilinear scaling stay deliberate. Measurements and history are in
   [`../docs/notes/2026-12-08-android-120.md`](../docs/notes/2026-12-08-android-120.md).
 
 ## Deviations
 
 - Android uses the display media tier only; animated media shows frame 0. Video is drawn in
   Rune’s scene through mpv → `ImageReader` → AHB → `NativeSurface`; pager, zoom, dismiss and
-  clipping work on it. The import is a GPU copy, so 1080p60 is smooth but 4K60 is UI-bound
-  (~30-40 fps on this phone); the render cap is 1920×1080. Audio, HEVC/AV1 and background
+  clipping work on it. On the pinned rev the AHB import is direct-sampled (no pooled copy):
+  4K60 landscape and capped vertical are smooth (see Status). The 1920×1080 render cap stays
+  because full-height portrait rendering is still GPU-bound. Audio, HEVC/AV1 and background
   lifecycle remain unverified.
 - Android TLS pins Mozilla roots (`webpki-root-certs`) instead of Android's platform verifier: Rune's host never initializes `rustls-platform-verifier`, and the Gradle-free APK has no Kotlin component for it.
 - Smooth wheel is Rune's native glide; `StoredSettings.smooth_scroll` is retained but hidden.
-- The shared `crates/mpv-session` extraction is deferred; `detail/video` is the app-local boundary. Desktop uses `render_sw` into `Pixels`; Android uses `detail/video/surface.rs` + `rune/video-android` with Kotlin's `ImageReader` Surface as mpv `wid`, `hwdec=mediacodec`, and `NativeSurface::push_hardware_buffer`. A direct/zero-copy AHB sample remains upstream work; #5022’s Android contract copies into Rune’s pooled texture.
+- The shared `crates/mpv-session` extraction is deferred; `detail/video` is the app-local boundary. Desktop uses `render_sw` into `Pixels`; Android uses `detail/video/surface.rs` + `rune/video-android` with Kotlin's `ImageReader` Surface as mpv `wid`, `hwdec=mediacodec`, and `NativeSurface::push_hardware_buffer`. The pinned rev direct-samples standard RGB AHBs
+(#5300) with the pooled copy/blit as fallback for other formats.
 - Video chrome has the standard set plus a buffered-extent track and a speed chip (0.5/1/1.5/2×); frame-step, media-key handling, uosc-style band/hover tips and double-tap-thirds seek are not implemented.
 - HUD reports `update_ms + encode_ms`, refresh and skipped frames, not scanout latency. It has no
   Android samples: Rune's Android host still does not wire `App::on_frame_encoded`. Use
   `LEAFBOORU_FRAME_LOG=1` (or `RUNE_COMMIT_BUDGET_MS=8`) on Android.
-- Android uses `1ecebea` with default `Linear` (~119 fps). Reverting to `c12eb7d0e` needs
+- Android uses `53432e1` with default `Linear` (~119 fps). Reverting to `c12eb7d0e` needs
   `ImageFilter::Nearest` on grid tiles (~80.6 fps vs 58.7 with Linear). The grid draws under both
   system bars (`safe_top` joins `spec.top_inset`, `safe_bottom` joins `content_height`); tile
   hover is desktop-only; detail paging/zoom use the 2-D 100 ms tracker and prefetch neighbour

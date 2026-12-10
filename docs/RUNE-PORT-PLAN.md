@@ -128,9 +128,9 @@ Everything below must work before the comparison. "Same" means same behavior, no
 - [x] Safe-area insets (status/nav/IME). Phone smoke.
 - [~] Back navigation. Code + emulator only; not in the final phone smoke.
 - [~] Pinch zoom in detail. Code-only; double-tap zoom was phone-tested on video. Pinch still needs a real two-finger run.
-- [x] 120 Hz pacing; no idle redraw. Fixture grid 8.38 ms mean, p50 8.35, p95 8.63, ~119 fps, 1/300 2-vsync on `1ecebea`; the first-gesture ramp and #4999 sheet burst are fixed. The remaining tail is present/pacing. See `docs/notes/2026-12-08-android-120.md`.
-- [x] APK with a distinct `applicationId` (`dev.foxyz.leafbooru.rune`) so both apps coexist. Release APK 20.6 MB at the rework pin, 23.3 MB on the #4979 build, 29.75 MB on `1ecebea`.
-- [x] `libmpv.so` for arm64 is packaged (12.4 MB). Android video is the `ImageReader` → AHB → `NativeSurface` path; 1080p60 is smooth, 4K60 is UI-bound by decode + #5022's copy.
+- [x] 120 Hz pacing; no idle redraw. Fixture grid 8.38 ms mean, p50 8.35, p95 8.56, ~119 fps on `53432e1` (same as `1ecebea`); the first-gesture ramp and #4999 sheet burst are fixed. The remaining tail is present/pacing. See `docs/notes/2026-12-08-android-120.md`.
+- [x] APK with a distinct `applicationId` (`dev.foxyz.leafbooru.rune`) so both apps coexist. Release APK 20.6 MB at the rework pin, 23.3 MB on the #4979 build, 30.2 MB on `53432e1`.
+- [x] `libmpv.so` for arm64 is packaged (12.4 MB). Android video is the `ImageReader` → AHB → `NativeSurface` path on the direct-sampled importer (#5300); 1080p60 and 4K60 landscape are smooth, full-height portrait rendering stays capped.
 
 ### Accessibility and quality
 - [x] Labels/roles for tiles, buttons, inputs, pager. A11y tests in `view/controls.rs`, `view/grid`, `view/settings`, `view/detail`.
@@ -196,15 +196,16 @@ Order of attempts:
    Rune `Pixels::replace`; 30-60 fps, capped at 1920x1080, no per-frame allocation.
 2. **Android AHB video (done, current).** #5022 provides
    `GpuFrameHandle::HardwareBuffer` / `VK_ANDROID_external_memory_android_hardware_buffer` on
-   `1ecebea`. Kotlin `ImageReader` → AHB + sync fence → `NativeSurface`; video is a normal Rune
+   `53432e1` (#5300 direct-sampled import, on top of `1ecebea`). Kotlin `ImageReader` → AHB + sync fence → `NativeSurface`; video is a normal Rune
    element, so pager/zoom/dismiss/clip work. `libmpv.so` is packaged by
-   `rune/android/build.sh`, `hwdec=mediacodec`, bilinear scaling. Fixture 640×360 and 1080p60 are
-   smooth; 4K60 is interactive but UI-bound by decode + the copy (p50 25.2/p95 75-92 ms at
-   1220×686, 4-6 VO drops); the 1920×1080 render cap is deliberate. Audio, HEVC/AV1 and
+   `rune/android/build.sh`, `hwdec=mediacodec`, bilinear scaling. Fixture 640×360, 1080p60 and
+   4K60 landscape are smooth (4K60 at 1220×686: p50 17.6/p95 34.0 ms; was 25.2/75-92 on
+   `1ecebea`); the 1920×1080 render cap stays deliberate because full-height portrait
+   rendering (1080×1920 / 1220×2170, p50 ~41-42 ms) is still GPU-bound. Audio, HEVC/AV1 and
    background/rotation lifecycle remain unverified.
-3. **Zero-copy AHB (optional, upstream).** #5022's Android contract copies into a pooled
-   texture (`zero_copy=false`). A direct external-texture sample is the lever for 4K60 pacing;
-   otherwise use a lower-resolution source for 4K posts. See `docs/25-VIDEO-ZERO-COPY.md`.
+3. **Direct-sampled AHB (done).** #5300 landed `ImportMode::DirectSample` for standard RGB
+   AHBs plus an allocation cache; the pooled copy/blit remains the fallback for other
+   formats. Remaining cost is portrait full-height render pixels. See `docs/25-VIDEO-ZERO-COPY.md`.
 4. **Linux native surface (optional).** `NativeSurface`/`gpu_view` with mpv's DMA-BUF export;
    not required for parity.
 5. **Windows/macOS.** Use whichever is less work: the same mpv path, or Rune's native player.
@@ -260,6 +261,6 @@ GPUI build green.
 
 - **Windows:** compile/run in M0, measure after the Linux+Android gate. Default: not a blocker.
 - **Titlebar:** use Rune's window chrome; if client-side decorations are unavailable, ship the default frame and record the deviation. Not a comparison blocker.
-- **Android video:** in scope; `ImageReader` → AHB → `NativeSurface` on `1ecebea` is current. 1080p60 smooth; 4K60 UI-bound by decode + copy. Zero-copy is the next lever.
+- **Android video:** in scope; `ImageReader` → AHB → `NativeSurface` on `53432e1` is current (direct-sampled). 1080p60 and 4K60 landscape smooth; full-height portrait rendering capped.
 - **Config isolation:** separate `XDG_CONFIG_HOME`/`XDG_CACHE_HOME`; no `core` change unless an env override is cleaner.
 - **Shirei:** fallback, triggered only by a Rune parity/measurement failure; no parallel full port.

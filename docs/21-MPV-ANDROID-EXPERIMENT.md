@@ -829,7 +829,7 @@ seek were deliberately not copied.
 
 ### 10.6 Android video state (2026-12-10)
 
-- **Current (pin `1ecebea`):** Kotlin creates an `ImageReader` (RGBX_8888, 4
+- **Current (pin `53432e1`):** Kotlin creates an `ImageReader` (RGBX_8888, 4
   buffers, `GPU_SAMPLED_IMAGE|GPU_COLOR_OUTPUT`) at the contained media size and
   passes its Surface to mpv as `wid` (`hwdec=mediacodec`, `vo=gpu`,
   `gpu-context=android`, bilinear scaling). Each `Image`/AHB/sync fence goes
@@ -840,16 +840,14 @@ seek were deliberately not copied.
   are gone. The fixture clip is packaged/copied; `LEAFBOORU_FIXTURES` is set before
   Rune starts. Generation numbers drop stale readers. `ImageReader` must be RGBX
   (not RGBA): mpv's EGL output format 0x2 must match the reader's 0x2.
-- **Measured:** fixture 640×360 plays; 1080p60 vertical is smooth (p50 17.1 /
-  p95 25.8 ms, 0 drops). 4K60 H.264 is interactive but UI-bound: p50 25.2 /
-  p95 75-92 ms at 1220×686 with 4-6 VO drops; 640×360 p50 16.9/p95 44; 608×1080
-  p50 25; full-screen vertical 1220×2170 p50 50.3; 4K30 p50 33.2. A 1080p60 vertical
-  source at 1080×1920 is p50 34.3, while the same source at 608×1080 is p50 17.1. #5022's
-  Android contract copies (`zero_copy=false`), so 4K decode + Rune's copy contend on the
-  Adreno 710, and the copy stops fitting above ~0.7M pixels. The 1920×1080 render cap is
-  deliberate.
-- **Next lever:** direct/zero-copy AHB sampling (no pooled copy), filed upstream as
-  [#5254](https://github.com/anomalyco/rune/issues/5254). Otherwise use a lower-resolution
-  source for 4K posts. `vo=mediacodec_embed` was tested: it emits native-size vendor YUV
-  AHBs, so with today’s importer it blits full 4K before scaling and is worse. Audio,
-  HEVC/AV1 and background lifecycle still need device tests.
+- **Measured on `53432e1` (#5300 direct-sampled):** fixture 640×360 plays; 4K60 landscape
+  at 1220×686 p50 17.6 / p95 34.0 ms (was 25.2 / 75-92 on `1ecebea`); 4K60 capped vertical
+  at 608×1080 p50 16.7 / p95 25.3 ms; 1080p60 capped vertical unchanged smooth.
+  Full-height portrait rendering is still GPU-bound (1080×1920 p50 ~41 ms; 1220×2170
+  p50 ~42 ms) — that cost is mpv's render + the final composite at >2M px, not an importer
+  copy. The 1920×1080 render cap stays deliberate.
+- **Next lever:** portrait full-height render cost (mpv upscale/render + composite), not
+  the importer. Direct sampling landed via
+  [#5254](https://github.com/anomalyco/rune/issues/5254) / #5300. `vo=mediacodec_embed`
+  was tested and rejected (native-size vendor YUV AHBs). Audio, HEVC/AV1 and background
+  lifecycle still need device tests.

@@ -7,9 +7,11 @@ Source-only repo for now; no releases yet.
 
 ## Stack
 
-- Rune pinned at `1ecebea04b36840966795535db76f77587939445` (dev: #5022 Android
-  AHB import, #5006 layer reuse). `rune/Cargo.toml` is the pin; `build.sh`
-  fails on a `RUNE_SRC` mismatch. Fallback `2b3fcfdaa` lacks the AHB path.
+- Rune pinned at `53432e17f1d8f8187cfb8d4f9cc91f516a66c175` (dev: #5300
+  direct-sampled Android AHB import + allocation cache, on top of `1ecebea`
+  #5022 AHB import and #5006 layer reuse). `rune/Cargo.toml` is the pin;
+  `build.sh` fails on a `RUNE_SRC` mismatch. Fallback `1ecebea` uses the
+  copy/blit importer.
 - `core/` — models, sources, cache, fixtures, waterfall layout. UI-agnostic,
   reused with `default-features = false`.
 - `rune/` — separate workspace: `app/` (state/view/grid/detail/video),
@@ -33,11 +35,13 @@ Source-only repo for now; no releases yet.
 - Android video is in Rune's scene (`push_hardware_buffer`): the `ImageReader`
   must stay RGBX_8888 (mpv EGL output format 0x2; RGBA mismatches). The Java
   image closes in Rune's `on_release`; generation numbers guard stale readers.
-- Keep the 1920×1080 render cap and bilinear mpv scaling until a direct-sampled
-  AHB path lands upstream ([anomalyco/rune#5254](https://github.com/anomalyco/rune/issues/5254)):
-  #5022 copies/blits every frame, so 4K60 is interactive but UI-bound while
-  1080p60 is smooth. `vo=mediacodec_embed` was tested and rejected (native-size
-  AHBs make the importer blit full 4K; see `docs/21-MPV-ANDROID-EXPERIMENT.md`).
+- Direct-sampled AHB import landed in #5300 (pin `53432e1`): 4K60 landscape at
+  1220×686 measures p50 17.6 / p95 34.0 ms (was 25.2 / 75-92 on `1ecebea`), and
+  capped vertical 4K60 p50 16.7 / p95 25.3 ms. Keep the 1920×1080 render cap
+  anyway: full-height portrait rendering is still GPU-bound in mpv's render +
+  final composite (1080×1920 p50 ~41 ms; 1220×2170 p50 ~42 ms), while
+  landscape and capped sizes fit. `vo=mediacodec_embed` was tested and rejected
+  (native-size AHBs; see `docs/21-MPV-ANDROID-EXPERIMENT.md`).
 - `ensure_detail_media` waits for a real detail size on Android; `on_layout`
   retries. Opening a video before layout creates a 2×2 reader.
 - Detail: page changes keep zoom; neighbour previews use the retained zoom

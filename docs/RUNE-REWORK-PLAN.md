@@ -3,9 +3,9 @@
 **Status:** implemented and verified, 2026-12-08; phone-checked 2026-12-10. Stages 0–7 are in the
 code on `rune-rework`; 176 tests pass, all functional headless gates pass, Windows/GPUI/Android
 builds pass, and every app file is under the ~600 non-test-line target. Real-display checks remain
-user-owned. Current Rune pin is `1ecebea` (dev after #5022 AHB and #5006, on top of
-#5028/#5027/#5024 and `2b3fcfdaa`; fallback `2b3fcfdaa` lacks AHB). Android full-grid is ~119 fps;
-video uses ImageReader → AHB → NativeSurface, smooth at 1080p60 and UI-bound at 4K60. See
+user-owned. Current Rune pin is `53432e1` (dev after #5300 direct-sampled AHB, on top of
+`1ecebea` #5022 and `2b3fcfdaa`; fallback `1ecebea`). Android full-grid is ~119 fps;
+video uses ImageReader → AHB → NativeSurface, smooth at 1080p60 and 4K60 landscape. See
 `docs/notes/2026-12-08-android-120.md`.
 **Scope:** `rune/app` and additive `core/` changes named below. No Rune pin bump at plan start
 (the pin has since moved for Android 120; see status), no GPUI shell edits, no new Android video.
