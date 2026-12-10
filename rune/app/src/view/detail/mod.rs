@@ -76,10 +76,11 @@ pub(crate) fn detail_view(shell: &Shell, cx: &mut Cx<Shell>, theme: &tok::Theme)
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
-        // No page transition: crossfading two full-screen trees cost
-        // 35-45 ms/frame on Adreno even fade-only. Pages swap instantly;
-        // the media itself fades in on open (see media_enter_transition).
-        .transition(rune::Transition::none())
+        // Scale+fade enter/exit. Affordable again since anomalyco/rune#5594
+        // (merged at our pin fdfcc0b): presence scale composites on the GPU
+        // layer instead of re-encoding subtrees per frame (was 35-48 ms
+        // frames on Adreno, upstream #5572).
+        .transition(rune::Transition::scale(0.97))
         .fill(root_fill(theme.bg));
     if !cfg!(target_os = "android") {
         root = root.radius(12.0).clip_rounded(12.0);

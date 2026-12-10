@@ -7,11 +7,15 @@ Source-only repo for now; no releases yet.
 
 ## Stack
 
-- Rune pinned at `53432e17f1d8f8187cfb8d4f9cc91f516a66c175` (dev: #5300
-  direct-sampled Android AHB import + allocation cache, on top of `1ecebea`
-  #5022 AHB import and #5006 layer reuse). `rune/Cargo.toml` is the pin;
-  `build.sh` fails on a `RUNE_SRC` mismatch. Fallback `1ecebea` uses the
-  copy/blit importer.
+- Rune pinned at `fdfcc0b21db9a108533f60e89ed9603e8d095084` (dev: #5594
+  isolated-layer reuse across presence scale/pipelined submits/per-page
+  uploads, on top of `53432e17f` #5300 direct-sampled Android AHB import +
+  allocation cache, on top of `1ecebea` #5022 AHB import and #5006 layer
+  reuse). `rune/Cargo.toml` is the pin; `build.sh` fails on a `RUNE_SRC`
+  mismatch. Fallback `53432e17f` predates the layer-reuse fixes.
+  Downstream patch table: accesskit vendor packages were renamed
+  `rune-accesskit-*` upstream and are reached via path deps inside rune —
+  no crates-io patches for them; the remaining vendor patches stay git-rev.
 - `core/` — models, sources, cache, fixtures, waterfall layout. UI-agnostic,
   reused with `default-features = false`.
 - `rune/` — separate workspace: `app/` (state/view/grid/detail/video),
@@ -113,14 +117,13 @@ Source-only repo for now; no releases yet.
   (native-size AHBs; see `docs/21-MPV-ANDROID-EXPERIMENT.md`).
 - `ensure_detail_media` waits for a real detail size on Android; `on_layout`
   retries. Opening a video before layout creates a 2×2 reader.
-- Page swaps are instant under one stable `app-root` (grid XOR detail
-  child); only the detail *media* fades in on open (`media_fade_pending`
-  consumed by the first media element). Full-window crossfades were tried
-  three ways (root swap, overlay-over-mounted-grid, scale) and all cost
-  35-48 ms/frame on Adreno: an opacity/scale transition invalidates the
-  whole isolated layer every frame (Flutter transforms cached layers;
-  Rune re-encodes). Tracked upstream as anomalyco/rune#5572. Dismiss
-  keeps its travelled offset into the close so the slide continues
+- Detail page enters/exits with `Transition::scale(0.97)` under one stable
+  `app-root` (grid XOR detail child; the media quad also fades in via
+  `media_fade_pending`). Affordable again since #5594 (our pin): presence
+  scale composites on the GPU layer instead of re-encoding subtrees per
+  frame — measured enter frames drop to the ~8 ms idle baseline after the
+  first few (was 35-48 ms sustained on `53432e17f`, upstream #5572).
+  Dismiss keeps its travelled offset into the close so the slide continues
   off-screen. Do not put `.modal()` on the detail root: it shrinks its
   presented rect.
 - Detail preloads full media for neighbours within `preload_neighbors`

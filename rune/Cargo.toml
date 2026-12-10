@@ -17,7 +17,7 @@ publish = false
 # #4991 idle font eviction, #4993 outline-free Vulkan glyphs, #4986/#4979/#4971).
 # Fallback 2b3fcfdaa lacks the AHB path; c12eb7d0e is merged #4879 (re-add
 # ImageFilter::Nearest on grid tiles if reverting that far).
-rune = { git = "https://github.com/anomalyco/rune", rev = "53432e17f1d8f8187cfb8d4f9cc91f516a66c175", features = ["avif"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "fdfcc0b21db9a108533f60e89ed9603e8d095084", features = ["avif"] }
 # Reused unchanged. `avif-native` (dav1d) is off: Rune decodes AVIF itself.
 leafbooru-core = { path = "../core", default-features = false }
 
@@ -30,12 +30,10 @@ debug = false
 # Cargo does not inherit `[patch.crates-io]` from a git dependency. Every entry below must use the
 # same URL and rev as the `rune` dependency or Cargo builds a second copy / skips a patch.
 [patch.crates-io]
-winit = { git = "https://github.com/anomalyco/rune", rev = "53432e17f1d8f8187cfb8d4f9cc91f516a66c175" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "53432e17f1d8f8187cfb8d4f9cc91f516a66c175" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "53432e17f1d8f8187cfb8d4f9cc91f516a66c175" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "53432e17f1d8f8187cfb8d4f9cc91f516a66c175" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "53432e17f1d8f8187cfb8d4f9cc91f516a66c175" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "53432e17f1d8f8187cfb8d4f9cc91f516a66c175" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "53432e17f1d8f8187cfb8d4f9cc91f516a66c175" }
-accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "53432e17f1d8f8187cfb8d4f9cc91f516a66c175" }
-accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "53432e17f1d8f8187cfb8d4f9cc91f516a66c175" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "fdfcc0b21db9a108533f60e89ed9603e8d095084" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "fdfcc0b21db9a108533f60e89ed9603e8d095084" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "fdfcc0b21db9a108533f60e89ed9603e8d095084" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "fdfcc0b21db9a108533f60e89ed9603e8d095084" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "fdfcc0b21db9a108533f60e89ed9603e8d095084" }
+# accesskit vendor packages were renamed rune-accesskit-* upstream and are
+# reached via path deps inside rune itself; no crates-io patch needed.
