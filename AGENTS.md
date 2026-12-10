@@ -46,8 +46,9 @@ Source-only repo for now; no releases yet.
   arms ONLY while a video is playing (3 s); images and paused video never
   auto-hide. Visibility persists across page changes; a fresh open starts
   shown; ended/failed/open-timeout force it shown. The tap toggle is debounced
-  500 ms (Rune's default double-click interval, so a paired tap can never fire
-  it mid-gesture) and suppressed for paired taps by three signals: `Drag.clicks`
+  300 ms (Android's single-tap confirmation delay; slower Rune pairs up to
+  500 ms are covered by the restore below) and suppressed for paired taps by
+  three signals: `Drag.clicks`
   >= 2 (Rune queues `Drag::Up` before `DoublePress` and decides pairing at
   Down), a press that cancelled a pending toggle at Down (within the window
   by construction), and our own last-tap pairing (550 ms / 100 pt backstop for

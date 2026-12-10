@@ -12,6 +12,10 @@ use crate::util::env;
 use crate::util::format::{compact_duration, format_bytes, human_resolution};
 use crate::view::controls::{badge_color, chip, rgba};
 
+/// Tile corner radius: matches the capsule/chip radius language and softens
+/// the grid against the square detail media.
+const TILE_RADIUS: f32 = 10.0;
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn tile_el(
     tile: &Tile,
@@ -30,6 +34,8 @@ pub(crate) fn tile_el(
         .key(format!("tile-{}", tile.id))
         .absolute(rect.x + gutter, rect.y)
         .size(rect.width, rect.height)
+        .radius(TILE_RADIUS)
+        .clip_rounded(TILE_RADIUS)
         .border(2.0, rune::Color::TRANSPARENT)
         .enter_in_instant()
         .role("button")
@@ -37,6 +43,9 @@ pub(crate) fn tile_el(
         .focus_selected(selected)
         .position_in_set(position + 1, total)
         .on_press(move |shell: &mut Shell, tx: &mut Tx| {
+            // Pointer opens are not keyboard navigation: no focus ring on
+            // return from detail.
+            shell.grid.keyboard_focus.set(false);
             // The second press of a double click still targets this stale tree
             // until the next commit; the page guard in `open_grid_index` no-ops.
             if shell.page == Page::Grid {
@@ -59,7 +68,7 @@ pub(crate) fn tile_el(
             el().key("active-ring")
                 .absolute(0.0, 0.0)
                 .size(rect.width, rect.height)
-                .radius(6.0)
+                .radius(TILE_RADIUS)
                 .outline(2.0, -2.0, tok::accent(0, true))
                 .a11y_hidden(),
         );
@@ -73,8 +82,8 @@ pub(crate) fn tile_el(
             TileState::Loading | TileState::Ready => "…",
         };
         card = card
-            .radius(6.0)
-            .clip_rounded(6.0)
+            .radius(TILE_RADIUS)
+            .clip_rounded(TILE_RADIUS)
             .fill(theme.card)
             .center()
             .child(
@@ -88,7 +97,7 @@ pub(crate) fn tile_el(
         card = card.child(overlay);
     }
     if env::tile_clip() {
-        card = card.radius(6.0).clip_rounded(6.0);
+        card = card.radius(TILE_RADIUS).clip_rounded(TILE_RADIUS);
     }
     // Touch screens have no hover; on desktop the ring must paint above the
     // thumbnail, which the card's own border cannot do.
@@ -97,7 +106,7 @@ pub(crate) fn tile_el(
             el().key("hover-ring")
                 .absolute(0.0, 0.0)
                 .size(rect.width, rect.height)
-                .radius(6.0)
+                .radius(TILE_RADIUS)
                 .border(2.0, rune::Color::TRANSPARENT)
                 .hover_border(theme.text.alpha(0.7))
                 .a11y_hidden(),
@@ -110,7 +119,7 @@ pub(crate) fn tile_el(
 /// Solid fills: frosted tags are out of scope for the Rune shell. Decorative, so
 /// the whole overlay is hidden from assistive technology; the tile's label names it.
 fn overlay(tile: &Tile, width: f32, height: f32) -> Option<El> {
-    let content = (width - 8.0).max(0.0);
+    let content = (width - 12.0).max(0.0);
     if content <= 0.0 || height <= 0.0 {
         return None;
     }
@@ -150,7 +159,7 @@ fn overlay(tile: &Tile, width: f32, height: f32) -> Option<El> {
     });
     let any = info.is_some() || duration.is_some();
     let mut areas = el()
-        .absolute(4.0, 4.0)
+        .absolute(6.0, 6.0)
         .w(content)
         .h(18.0)
         .a11y_hidden()
@@ -178,7 +187,7 @@ fn overlay(tile: &Tile, width: f32, height: f32) -> Option<El> {
         let fill = rgba(0x000000, 0.45).mix(text_color, 0.25);
         areas = areas.child(
             row()
-                .absolute(0.0, (height - 26.0).max(0.0))
+                .absolute(0.0, (height - 32.0).max(0.0))
                 .w(content)
                 .child(
                     el().px(5.0)

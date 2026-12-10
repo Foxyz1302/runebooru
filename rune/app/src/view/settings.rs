@@ -23,7 +23,6 @@ pub(crate) fn settings_panel(
         return Some(
             col().key("settings-panel")
                 .w(380.0)
-                .h_full()
                 .padding(16.0)
                 .radius(12.0)
                 .fill(theme.card),
@@ -37,10 +36,13 @@ pub(crate) fn settings_panel(
         .clone();
     let choice = model.choice();
     let spec = shell.grid.spec;
+    // Size to content (capped by the padded modal row): a full-height panel
+    // left a large empty area below the last setting on tall screens.
+    let max_panel_h = (shell.grid.viewport_height.get() - safe[0] - safe[2] - 24.0).max(160.0);
     let mut panel = col()
         .key("settings-panel")
         .w(380.0)
-        .h_full()
+        .max_h(max_panel_h)
         .padding(16.0)
         .gap(8.0)
         .radius(12.0)
@@ -298,20 +300,31 @@ pub(crate) fn settings_panel(
             1.0,
             theme,
             |s, value| s.set_row_height(value),
-        ))
-        .child(toggle(
+        ));
+    // Drag-to-scroll is a desktop mouse affordance; on Android it would
+    // claim the touch pan instead of scrolling, so don't offer it there.
+    if !cfg!(target_os = "android") {
+        panel = panel.child(toggle(
             "drag-toggle",
             "drag to scroll",
             shell.grid.drag.enabled.get(),
             theme,
             |s| s.toggle_drag_scroll(),
-        ))
-        .child(toggle(
+        ));
+    }
+    panel = panel.child(toggle(
             "edge-paging-toggle",
             "page at zoom edge",
             settings.edge_paging,
             theme,
             |s| s.toggle_edge_paging(),
+        ))
+        .child(toggle(
+            "bottom-ui-toggle",
+            "controls at bottom",
+            settings.bottom_ui,
+            theme,
+            |s| s.toggle_bottom_ui(),
         ))
         .child(text("video").font(type_::LABEL).color(theme.text_secondary))
         .child(slider_row(
@@ -560,6 +573,7 @@ mod tests {
             "row-slider",
             "drag-toggle",
             "edge-paging-toggle",
+            "bottom-ui-toggle",
             "volume-slider",
             "video-mute",
             "video-loop",

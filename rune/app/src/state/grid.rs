@@ -54,6 +54,10 @@ pub(crate) struct GridState {
     /// Index of the keyboard/AT active tile, shared with the virtual item
     /// builder. `None` before the first move or press.
     pub(crate) active: Rc<Cell<Option<usize>>>,
+    /// Whether keyboard navigation drove `active` last: the focus ring
+    /// only paints then, so touch/mouse users don't see a stale outline
+    /// on the last-opened tile (or after tapping the background).
+    pub(crate) keyboard_focus: Rc<Cell<bool>>,
     pub(crate) open_request: Rc<Cell<Option<usize>>>,
     pub(crate) drag: Rc<DragScroll>,
     pub(crate) searching: bool,
@@ -98,6 +102,7 @@ impl GridState {
             cache: Some(Rc::new(ImageCache::new(std::sync::Arc::new(|| {})))),
             items: RefCell::new(None),
             active: Rc::new(Cell::new(None)),
+            keyboard_focus: Rc::new(Cell::new(false)),
             open_request: Rc::new(Cell::new(None)),
             drag,
             searching: false,
@@ -387,10 +392,16 @@ impl Shell {
         let content_height = layout::layout_tiles(&mut tiles, mode, width, &spec);
         drop(tiles);
         // The grid draws under the nav bar; the inset becomes scrollable
-        // space so the last row can still clear it.
+        // space so the last row can still clear it. With the search capsule
+        // at the bottom, reserve its bar space here instead of at the top.
+        let bottom_bar = if self.bottom_ui() {
+            layout::BAR_SPACE + layout::TOP_MARGIN
+        } else {
+            0.0
+        };
         self.grid
             .content_height
-            .set(content_height + self.ui.safe_bottom.get());
+            .set(content_height + self.ui.safe_bottom.get() + bottom_bar);
     }
 
     pub(crate) fn request_band(&self) {
@@ -534,6 +545,7 @@ impl Shell {
             Rc::clone(&self.ui.scale),
             Rc::clone(&self.grid.grid_version),
             Rc::clone(&self.grid.active),
+            Rc::clone(&self.grid.keyboard_focus),
             Rc::clone(&self.grid.drag),
             self.grid.no_overlays,
             gutter,

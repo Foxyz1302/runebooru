@@ -57,6 +57,9 @@ pub struct StoredSettings {
     /// Detail: a horizontal pan that reaches the zoom edge continues into the
     /// pager and changes the post. Off means the pan clamps at the edge.
     pub edge_paging: bool,
+    /// Reachable layout: the search capsule anchors to the bottom and the
+    /// detail back/tags buttons mirror to the bottom for thumb use.
+    pub bottom_ui: bool,
     /// Justified layout target row height in logical px (140-360).
     pub justified_row_height: u32,
     /// Waterfall maximum tile width in logical px (160-420).
@@ -80,6 +83,7 @@ impl Default for StoredSettings {
             smooth_scroll: true,
             drag_scroll: false,
             edge_paging: true,
+            bottom_ui: false,
             justified_row_height: 220,
             waterfall_tile_width: 280,
             frosted_tags: true,

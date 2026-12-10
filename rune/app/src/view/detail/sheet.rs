@@ -12,28 +12,50 @@ pub(crate) fn detail_sheet(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) ->
     let [safe_top, safe_right, safe_bottom, safe_left] = safe;
     let content_width = (shell.detail.width - safe_left - safe_right).max(1.0);
     let content_height = (shell.detail.height - safe_top - safe_bottom).max(1.0);
-    let width = 360.0_f32.min((content_width - 24.0).max(120.0));
+    let width = (content_width - 24.0).max(120.0);
+    let height = (content_height * 0.62).min((content_height - 24.0).max(160.0));
     let mut sheet = col()
         .key("detail-sheet")
-        .absolute(
-            safe_left + (content_width - width - 12.0).max(12.0),
-            safe_top + 56.0,
-        )
+        .absolute(safe_left + 12.0, safe_top + content_height - height - 12.0)
         .w(width)
-        .h((content_height - 112.0).max(120.0))
-        .padding(14.0)
-        .gap(6.0)
-        .radius(10.0)
+        .h(height)
+        .padding(16.0)
+        .gap(8.0)
+        .radius(16.0)
         .fill(theme.card)
+        .shadow(-2.0, 16.0, rune::Color::BLACK.alpha(0.35))
+        .transition(rune::Transition::opacity())
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
+        .child(
+            row()
+                .w_full()
+                .justify_center()
+                .child(
+                    el().key("sheet-handle")
+                        .w(36.0)
+                        .h(4.0)
+                        .radius(2.0)
+                        .fill(theme.separator),
+                ),
+        )
         .child(text("facts").font(type_::LABEL).color(theme.text_secondary));
-    let mut facts = col().key("detail-facts").w_full().gap(2.0);
-    for (id, label, value) in fact_rows(&post) {
-        facts = facts.child(fact_row(id, label, value, theme));
+    let rows = fact_rows(&post);
+    let mut facts = col().key("detail-facts").w_full().gap(10.0);
+    for pair in rows.chunks(2) {
+        let mut cells = row().w_full().gap(16.0);
+        for (id, label, value) in pair {
+            cells = cells.child(fact_row(id, label, value.clone(), theme));
+        }
+        facts = facts.child(cells);
     }
-    sheet = sheet.child(facts);
+    sheet = sheet.child(facts).child(
+        el().key("sheet-divider")
+            .w_full()
+            .h(1.0)
+            .fill(theme.separator),
+    );
     if let Some(url) = post.post_url.clone() {
         sheet = sheet.child(
             el().key("detail-source")
@@ -64,14 +86,27 @@ pub(crate) fn detail_sheet(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) ->
                     .color(theme.text_secondary),
             ),
     );
+    let mut last_kind: Option<TagKind> = None;
     for tag in ordered_tags(&post).into_iter().take(60) {
+        if last_kind != Some(tag.kind) {
+            last_kind = Some(tag.kind);
+            sheet = sheet.child(
+                text(kind_label(tag.kind))
+                    .font(type_::MONO_CAPTION)
+                    .color(theme.text_secondary)
+                    .pt(6.0),
+            );
+        }
         let name = tag.name.clone();
         sheet = sheet.child(
             row()
                 .w_full()
-                .h(26.0)
+                .h(30.0)
+                .px(8.0)
+                .gap(8.0)
                 .justify_between()
                 .items_center()
+                .radius(8.0)
                 .role("button")
                 .label(format!("search {}", name))
                 .on_press(move |s: &mut Shell| {
@@ -80,9 +115,16 @@ pub(crate) fn detail_sheet(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) ->
                     s.start_search(name.clone());
                 })
                 .child(
+                    el().size(7.0, 7.0)
+                        .radius(2.0)
+                        .fill(kind_color(tag.kind))
+                        .a11y_hidden(),
+                )
+                .child(
                     text(tag.name.clone())
                         .font(type_::LABEL)
                         .color(theme.text)
+                        .grow(1.0)
                         .truncate(),
                 )
                 .child(
@@ -92,7 +134,50 @@ pub(crate) fn detail_sheet(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) ->
                 ),
         );
     }
-    Some(sheet)
+    // Dimmed scrim behind the card: tap closes the sheet, and its empty
+    // drag handler keeps sheet-area drags from paging/dismissing behind.
+    let scrim = el()
+        .key("detail-sheet-scrim")
+        .role("button")
+        .label("Close details")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(rune::Color::BLACK.alpha(0.45))
+        .on_press(|s: &mut Shell| s.detail.sheet = false)
+        .on_drag(|_: &mut Shell, _: &mut rune::Drag, _: &mut Tx| {});
+    Some(
+        el().key("detail-sheet-root")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .child(scrim)
+            .child(sheet),
+    )
+}
+
+fn kind_label(kind: TagKind) -> &'static str {
+    match kind {
+        TagKind::Artist => "ARTIST",
+        TagKind::Copyright => "COPYRIGHT",
+        TagKind::Character => "CHARACTER",
+        TagKind::General => "GENERAL",
+        TagKind::Meta => "META",
+    }
+}
+
+fn kind_color(kind: TagKind) -> rune::Color {
+    use crate::view::controls::rgba;
+    rgba(
+        match kind {
+            TagKind::Artist => 0xffb4ab,
+            TagKind::Copyright => 0x8e24aa,
+            TagKind::Character => 0x43a047,
+            TagKind::General => 0x1e88e5,
+            TagKind::Meta => 0xffa000,
+        },
+        1.0,
+    )
 }
 
 fn fact_rows(post: &Post) -> Vec<(&'static str, &'static str, String)> {
@@ -129,15 +214,12 @@ fn fact_rows(post: &Post) -> Vec<(&'static str, &'static str, String)> {
 }
 
 fn fact_row(id: &str, label: &str, value: String, theme: &tok::Theme) -> El {
-    row()
+    col()
         .key(format!("fact-{id}"))
         .role("group")
         .label(format!("{label} {value}"))
-        .w_full()
-        .h(20.0)
-        .justify_between()
-        .items_center()
-        .gap(10.0)
+        .grow(1.0)
+        .gap(1.0)
         .child(
             text(label.to_owned())
                 .font(type_::MONO_CAPTION)

@@ -59,12 +59,29 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
     let mut chrome = Vec::new();
     let leading = shell.ui.chrome_leading.get();
     let trailing = shell.ui.chrome_trailing.get();
+    // Reversed (thumb-reach) layout: back/tags anchor to the bottom strip
+    // instead of the top; the counter stays top-right as information.
+    let reversed = shell.bottom_ui();
+    // On video posts the bottom bar owns the lowest strip; tags floats above
+    // the seek track instead of overlapping the play chip.
+    let tags_bottom = if shell.current_video_id().is_some() {
+        114.0
+    } else {
+        46.0
+    };
     let back = el()
         .key("detail-back")
         .role("button")
         .label("Back to grid")
         .focusable(true)
-        .absolute(safe_left + leading_x(leading), safe_top + EDGE)
+        .absolute(
+            safe_left + leading_x(leading),
+            if reversed {
+                safe_top + (content_height - tags_bottom).max(EDGE)
+            } else {
+                safe_top + EDGE
+            },
+        )
         .h(34.0)
         .px(12.0)
         .center()
@@ -133,20 +150,17 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
                 .child(icon_text(icons::CHEVRON_RIGHT, 22.0, theme.text)),
         );
     }
-    // On video posts the bottom bar owns the lowest strip; tags floats above
-    // the seek track instead of overlapping the play chip.
-    let tags_bottom = if shell.current_video_id().is_some() {
-        114.0
-    } else {
-        46.0
-    };
     chrome.push(
         el().key("detail-tags")
             .role("button")
             .label("Tags")
             .focusable(true)
             .absolute(
-                safe_left + leading_x(leading),
+                if reversed {
+                    safe_left + trailing_x(content_width, trailing, 72.0)
+                } else {
+                    safe_left + leading_x(leading)
+                },
                 safe_top + (content_height - tags_bottom).max(EDGE),
             )
             .h(34.0)

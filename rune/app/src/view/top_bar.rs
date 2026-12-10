@@ -39,12 +39,15 @@ pub(crate) fn top_bar(
     safe: [f32; 4],
     trailing: f32,
 ) -> El {
-    let [safe_top, safe_right, _, safe_left] = safe;
+    let [safe_top, safe_right, safe_bottom, safe_left] = safe;
+    let bottom_ui = shell.bottom_ui();
     let available = (window_width - safe_left - safe_right - trailing).max(1.0);
     let compact = available < 760.0;
     let medium = !compact && available < 1400.0;
     let capsule_w = if compact {
-        (available - 24.0).max(200.0).min(available)
+        // Inset wider than the grid gutter (12 pt) so the capsule reads as
+        // floating above the grid instead of flush with its edges.
+        (available - 40.0).max(200.0).min(available)
     } else if medium {
         (available * 0.86).clamp(560.0, 1100.0).min(available)
     } else {
@@ -72,6 +75,7 @@ pub(crate) fn top_bar(
         .items_center()
         .radius(22.0)
         .fill(theme.card)
+        .shadow(2.0, 14.0, rune::Color::BLACK.alpha(0.35))
         .window_drag();
     if compact {
         capsule = capsule
@@ -201,11 +205,15 @@ pub(crate) fn top_bar(
                 .focus_on_press(),
             );
     }
-    row()
+    let bar = row()
         .key("topbar")
-        .pin(Some(safe_left), Some(safe_top), Some(safe_right + trailing), None)
         .h(68.0)
         .items_center()
         .justify_center()
-        .child(capsule)
+        .child(capsule);
+    if bottom_ui {
+        bar.pin(Some(safe_left), None, Some(safe_right + trailing), Some(safe_bottom))
+    } else {
+        bar.pin(Some(safe_left), Some(safe_top), Some(safe_right + trailing), None)
+    }
 }

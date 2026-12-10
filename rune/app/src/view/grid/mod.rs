@@ -78,6 +78,10 @@ pub(crate) fn grid_view(shell: &Shell, theme: &tok::Theme) -> El {
         .focus_within_ring(2.0, -2.0, tok::accent(0, true).alpha(0.6))
         .active_descendant(active_key)
         .on_key(|s: &mut Shell, key: &rune::KeyEvent, tx: &mut Tx| s.grid_key(key, tx))
+        .on_press(|s: &mut Shell, _tx: &mut Tx| {
+            // Background tap: pointer modality (hides any keyboard ring).
+            s.grid.keyboard_focus.set(false);
+        })
         .on_layout(move |s: &mut Shell, rect: [f32; 4]| {
             let width = rect[2];
             let mut relayout = false;
@@ -86,8 +90,13 @@ pub(crate) fn grid_view(shell: &Shell, theme: &tok::Theme) -> El {
                 relayout = true;
             }
             // The root starts at the window top; the status-bar inset lives in the
-            // tile layout so scrolled content draws under it.
-            let top_inset = layout::BAR_SPACE + layout::TOP_MARGIN + s.ui.safe_top.get();
+            // tile layout so scrolled content draws under it. With the search
+            // capsule anchored to the bottom, only the status inset remains.
+            let top_inset = if s.bottom_ui() {
+                layout::TOP_MARGIN + s.ui.safe_top.get()
+            } else {
+                layout::BAR_SPACE + layout::TOP_MARGIN + s.ui.safe_top.get()
+            };
             if (s.grid.spec.top_inset - top_inset).abs() > 0.5 {
                 s.grid.spec.top_inset = top_inset;
                 relayout = true;

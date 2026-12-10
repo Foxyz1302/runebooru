@@ -201,6 +201,25 @@ impl Shell {
         self.update_settings(|settings| settings.edge_paging = enabled);
     }
 
+    /// Whether chrome anchors to the bottom (thumb-reach layout).
+    pub(crate) fn bottom_ui(&self) -> bool {
+        self.model()
+            .map(|model| {
+                model
+                    .settings
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .bottom_ui
+            })
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn toggle_bottom_ui(&mut self) {
+        let enabled = !self.bottom_ui();
+        self.update_settings(|settings| settings.bottom_ui = enabled);
+        self.relayout();
+    }
+
     pub(crate) fn paste_account(&mut self) {
         let Some(model) = self.model() else {
             return;

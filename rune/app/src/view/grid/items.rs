@@ -25,6 +25,7 @@ pub(crate) struct GridItems {
     scale: Rc<Cell<f32>>,
     version: Rc<Cell<u64>>,
     active: Rc<Cell<Option<usize>>>,
+    keyboard_focus: Rc<Cell<bool>>,
     drag: Rc<DragScroll>,
     no_overlays: bool,
     band: Cell<Band>,
@@ -45,6 +46,7 @@ impl GridItems {
         scale: Rc<Cell<f32>>,
         version: Rc<Cell<u64>>,
         active: Rc<Cell<Option<usize>>>,
+        keyboard_focus: Rc<Cell<bool>>,
         drag: Rc<DragScroll>,
         no_overlays: bool,
         gutter: f32,
@@ -60,6 +62,7 @@ impl GridItems {
             scale,
             version,
             active,
+            keyboard_focus,
             drag,
             no_overlays,
             band: Cell::new(Band::default()),
@@ -178,7 +181,7 @@ impl VirtualItems for GridItems {
             let image = self.image_for(&tile);
             (position, tiles.len(), tile, image)
         };
-        let selected = self.active.get() == Some(position);
+        let selected = self.keyboard_focus.get() && self.active.get() == Some(position);
         tile_el(
             &tile,
             position,
