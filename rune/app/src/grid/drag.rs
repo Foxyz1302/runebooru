@@ -98,7 +98,9 @@ impl DragScroll {
                 self.owner.set(None);
                 let v = self.velocity.get();
                 self.momentum.set(if v.abs() > 60.0 { v } else { 0.0 });
-                self.last_t.set(drag.time());
+                // Momentum ticks run on the poll clock: rebase last_t to it
+                // (the in-gesture timestamps above are event-clock based).
+                self.last_t.set(self.now.get());
             }
         }
     }

@@ -139,7 +139,9 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
                 .label("Next post")
                 .focusable(true)
                 .absolute(
-                    safe_left + trailing_x(content_width, trailing, 40.0),
+                    // Mid-height chrome hugs the right edge; the titlebar
+                    // trailing reserve only applies to the top counter.
+                    safe_left + trailing_x(content_width, 0.0, 40.0),
                     safe_top + (content_height * 0.5 - 22.0).max(EDGE),
                 )
                 .size(40.0, 44.0)
@@ -157,7 +159,7 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
             .focusable(true)
             .absolute(
                 if reversed {
-                    safe_left + trailing_x(content_width, trailing, 72.0)
+                    safe_left + trailing_x(content_width, 0.0, 72.0)
                 } else {
                     safe_left + leading_x(leading)
                 },
@@ -583,8 +585,8 @@ mod tests {
         );
         let (next, _) = rt.presented("detail-next").expect("next is mounted");
         assert!(
-            next[0] + next[2] <= 1280.0 - 80.0 + 0.5,
-            "next ends clear of the trailing buttons: {next:?}"
+            (next[0] + next[2] - (1280.0 - EDGE)).abs() <= 0.5,
+            "next hugs the right edge (the trailing reserve is top-only): {next:?}"
         );
     }
 

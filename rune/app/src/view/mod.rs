@@ -105,6 +105,7 @@ pub fn view(shell: &Shell, cx: &mut Cx<Shell>) -> El {
     let view_start = std::time::Instant::now();
     let theme = tok::theme(true);
     let reduced_motion = env::reduce_motion_override().unwrap_or_else(|| cx.is_reduced_motion());
+    cx.press_cursor(rune::Cursor::Pointer);
     shell.ui.reduced_motion.set(reduced_motion);
     cx.reduced_motion(reduced_motion);
     let insets = cx.chrome_insets();
@@ -294,9 +295,6 @@ pub fn view(shell: &Shell, cx: &mut Cx<Shell>) -> El {
         .pb(root_bottom)
         .pl(left)
         .fill(root_fill(theme.bg));
-    if !cfg!(target_os = "android") {
-        root = root.radius(12.0).clip_rounded(12.0);
-    }
     root = root.child(body).child(top_bar(
         shell,
         &theme,

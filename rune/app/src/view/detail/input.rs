@@ -127,13 +127,9 @@ pub(crate) fn drag(s: &mut Shell, drag: &mut Drag, tx: &mut Tx) {
             s.detail.drag_tracker.push(drag.start_x, drag.start_y, now);
             s.detail.pager_handoff = false;
             s.detail.zoom.stop_pan();
-            // A tap mid-settle finishes the transition first; beginning a
-            // drag from a fractional page would freeze the pager between
-            // posts (cancel settles back to the fractional start page).
-            if s.detail.pager.is_animating() {
-                let target = s.detail.pager.target_page();
-                s.detail.pager.jump_to(target);
-            }
+            // No settle snap here: a drag that grabs mid-transition must
+            // catch the fractional page (begin_drag below does). The tap
+            // path snaps at release instead (see Phase::Up).
             let dismissible = !s.detail.sheet && !s.detail.zoom.is_zoomed();
             s.detail.dismiss.begin(height, dismissible);
             if !s.detail.zoom.is_zoomed() {
@@ -186,6 +182,13 @@ pub(crate) fn drag(s: &mut Shell, drag: &mut Drag, tx: &mut Tx) {
                 && travel_x.hypot(travel_y) < 14.0
                 && drag.start_y < height - 110.0;
             if is_tap {
+                // A tap mid-settle finishes the transition first: the tap
+                // path below cancels the pager to its drag-start page,
+                // which would strand it at a fractional position.
+                if s.detail.pager.is_animating() {
+                    let target = s.detail.pager.target_page();
+                    s.detail.pager.jump_to(target);
+                }
                 if s.large_image_gated_current() {
                     // Tap-to-load: a gated large image approves on tap
                     // instead of toggling chrome.

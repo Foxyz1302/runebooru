@@ -12,9 +12,9 @@ use crate::util::env;
 use crate::util::format::{compact_duration, format_bytes, human_resolution};
 use crate::view::controls::{badge_color, chip, rgba};
 
-/// Tile corner radius: matches the capsule/chip radius language and softens
-/// the grid against the square detail media.
-const TILE_RADIUS: f32 = 10.0;
+/// Tile corner radius: square (0). Rounded corners only revealed the dark
+/// page behind them, which read as fake black notches.
+const TILE_RADIUS: f32 = 0.0;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn tile_el(
