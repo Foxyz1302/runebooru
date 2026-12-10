@@ -72,15 +72,19 @@ pub fn poll(shell: &mut Shell, now: f64, tx: &mut Tx) -> bool {
     let poll_start = std::time::Instant::now();
     let frame_dt = now - shell.ui.last_now;
     shell.ui.now = now;
-    #[cfg(target_os = "android")]
-    if shell.model().is_some_and(|model| {
+    let perf_hud = shell.model().is_some_and(|model| {
         model
             .settings
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .perf_hud
-    }) {
-        crate::state::hud::note_poll_frame(&mut shell.ui.frame_stats, now);
+    });
+    #[cfg(target_os = "android")]
+    if perf_hud
+        && crate::state::hud::note_poll_frame(&mut shell.ui.frame_stats, now)
+        && crate::state::hud::take_poll_publish(&mut shell.ui.frame_stats, now)
+    {
+        changed = true;
     }
 
     if let Some(answer) = shell.tasks.search.take() {
@@ -356,6 +360,11 @@ pub fn poll(shell: &mut Shell, now: f64, tx: &mut Tx) -> bool {
             poll_start.elapsed().as_secs_f64() * 1000.0,
             shell.grid.offset.get()
         );
+    }
+    let spinner_visible = crate::view::detail::media::detail_spinner_visible(shell);
+    let animated_visible = crate::view::detail::media::animated_image_visible(shell);
+    if hud::wants_frame_pump(perf_hud, spinner_visible, animated_visible) {
+        tx.wake_after(std::time::Duration::ZERO);
     }
     changed
 }
