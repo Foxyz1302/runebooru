@@ -10,7 +10,6 @@ use rune::{Cx, El, col, el, text};
 
 use crate::state::Shell;
 
-use super::root_fill;
 use chrome::{detail_chrome, detail_feedback};
 use media::{detail_ambient, detail_media, detail_neighbor};
 use sheet::detail_sheet;
@@ -29,12 +28,22 @@ pub(crate) fn detail_view(shell: &Shell, cx: &mut Cx<Shell>, theme: &tok::Theme)
         .on_double_press(input::double_press);
     // The page-level background is fixed; only the current post's media moves
     // for swipe-dismiss. Chrome is outside this subtree as well.
+    // While a swipe-dismiss drag/spring/out is running, neighbours are
+    // offstage and the ambient (a full-screen upscale) is pointless under
+    // the sliding media: skip both paints for the duration.
+    let dismissing =
+        shell.detail.dismiss.phase() != crate::detail::dismiss::DismissPhase::Idle;
     let mut media = col().key("detail-media-layer").w_full().h_full();
-    if let Some(ambient) = detail_ambient(shell) {
+    if !dismissing
+        && let Some(ambient) = detail_ambient(shell)
+    {
         media = media.child(ambient);
     }
     if let Some(model) = shell.model() {
         for slot in shell.detail.pager.slots() {
+            if dismissing && slot.index != shell.detail.index {
+                continue;
+            }
             let left_offset = slot.left * shell.detail.width;
             let Some(post) = model.post_at(slot.index) else {
                 continue;
@@ -46,8 +55,10 @@ pub(crate) fn detail_view(shell: &Shell, cx: &mut Cx<Shell>, theme: &tok::Theme)
                 .absolute(left_offset, 0.0)
                 .w(shell.detail.width.max(1.0))
                 .h_full()
-                .clip_soft(0.0)
                 .center();
+            if !dismissing {
+                slot_el = slot_el.clip_soft(0.0);
+            }
             if slot.index == shell.detail.index {
                 slot_el = slot_el.child(detail_media(shell, theme, &post));
             } else {
@@ -81,7 +92,9 @@ pub(crate) fn detail_view(shell: &Shell, cx: &mut Cx<Shell>, theme: &tok::Theme)
         // layer instead of re-encoding subtrees per frame (was 35-48 ms
         // frames on Adreno, upstream #5572).
         .transition(rune::Transition::scale(0.97))
-        .fill(root_fill(theme.bg));
+        // Opaque fill (not the transparent clear color): the enter fade must
+        // blend over page background, not black.
+        .fill(theme.bg);
     if !cfg!(target_os = "android") {
         root = root.radius(12.0).clip_rounded(12.0);
     }

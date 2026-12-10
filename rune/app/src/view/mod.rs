@@ -283,7 +283,10 @@ pub fn view(shell: &Shell, cx: &mut Cx<Shell>) -> El {
     };
     let mut root = col()
         .key("root")
-        .transition(rune::Transition::none())
+        // Exit fade only matters: on open the grid crossfades out under the
+        // entering detail (now cheap with layer reuse, #5594) instead of
+        // vanishing instantly to black clear color.
+        .transition(rune::Transition::opacity())
         .w_full()
         .h_full()
         .pt(root_top)

@@ -928,10 +928,12 @@ mod tests {
         rt.pointer_up(cx, cy);
         rt.frame(0.0);
 
-        assert!(
-            rt.find("root").is_none(),
-            "the page swaps instantly (no crossfade paint cost)"
-        );
+        let grid = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("root"))
+            .expect("grid stays present while detail enters");
+        assert!(grid.exiting, "the grid crossfades out under the entering detail");
         let image_key = format!("detail-image-{}", post0.id);
         let entering = rt
             .elements()
@@ -953,10 +955,9 @@ mod tests {
     }
 
     #[test]
-    fn closing_a_post_unmounts_immediately() {
-        // No page exit transition: crossfading two full trees re-encodes an
-        // isolated layer per frame (35-45 ms frames on device). The swap
-        // is instant; the dismiss swipe still animates out by sliding.
+    fn closing_a_post_animates_the_detail_page_out() {
+        // Exit scale+fade over the entering grid (cheap since #5594 layer
+        // reuse); the dismiss swipe separately slides out by offset.
         let env = TestEnv::new("navigator-close");
         let mut rt = detail_runtime(&env);
         frame(&mut rt, 40);
@@ -975,9 +976,16 @@ mod tests {
         rt.frame(0.0);
 
         assert!(rt.find("root").is_some(), "the grid mounts on close");
+        let leaving = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("detail-root"))
+            .expect("detail stays mounted while its exit plays");
+        assert!(leaving.exiting, "detail is exiting, not popped");
+        frame(&mut rt, 40);
         assert!(
             rt.find("detail-root").is_none(),
-            "detail unmounts at once (no exit transition)"
+            "detail unmounts once the exit completes"
         );
     }
 
@@ -1491,15 +1499,14 @@ mod tests {
         let offset = rt.state.detail.dismiss.offset();
         assert!(offset > 0.0, "the media follows the drag");
         let (media, _) = rt.presented(&media_key).expect("current media");
-        let (ambient, _) = rt.presented("detail-ambient").expect("ambient");
         let (chrome, _) = rt.presented("detail-counter").expect("chrome");
         assert!(
             (media[1] - offset).abs() < 1.5,
             "the current media is offset by the live drag: media {media:?}, offset {offset}"
         );
         assert!(
-            ambient[1].abs() < 0.01 && (ambient[3] - 800.0).abs() < 1.0,
-            "the background must stay fixed while the media slides: {ambient:?}"
+            rt.find("detail-ambient").is_none(),
+            "the ambient unmounts during a dismiss drag (paint trim)"
         );
         assert!(
             (chrome[0] - chrome_before[0]).abs() < 0.01,

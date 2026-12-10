@@ -253,17 +253,17 @@ fn detail_media_content(shell: &Shell, theme: &tok::Theme, post: &Post) -> El {
 /// per-post layer. Fixed: swipe-dismiss moves the media content only.
 pub(crate) fn detail_ambient(shell: &Shell) -> Option<El> {
     let pixels = shell.detail.ambient.pixels()?;
-    // The backdrop fades as the media slides out on a swipe-dismiss, so the
-    // exit reads as the whole page leaving rather than media over a fixed bg.
-    let dismiss_progress =
-        (shell.detail.dismiss.offset().abs() / shell.detail.height.max(1.0)).clamp(0.0, 1.0);
+    // No per-frame opacity fade during dismiss drags: changing opacity on a
+    // full-window quad re-encodes its isolated layer every move event
+    // (measured 12-13 ms sustained drag frames vs ~8 ms baseline). The
+    // media slides over the static ambient; the page exit transition
+    // handles the rest.
     Some(
         el().key("detail-ambient")
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()
             .a11y_hidden()
-            .opacity(1.0 - 0.75 * dismiss_progress)
             .transition(rune::Transition::none())
             .image_filter(rune::ImageFilter::Linear)
             .pixels_fit(pixels, SurfaceFit::Fill),
