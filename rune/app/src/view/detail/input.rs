@@ -1563,9 +1563,10 @@ mod tests {
             (media[1] - offset).abs() < 1.5,
             "the current media is offset by the live drag: media {media:?}, offset {offset}"
         );
+        let (ambient, _) = rt.presented("detail-ambient").expect("ambient");
         assert!(
-            rt.find("detail-ambient").is_none(),
-            "the ambient unmounts during a dismiss drag (paint trim)"
+            ambient[1].abs() < 0.01 && (ambient[3] - 800.0).abs() < 1.0,
+            "the background stays mounted and fixed while the media slides: {ambient:?}"
         );
         assert!(
             (chrome[0] - chrome_before[0]).abs() < 0.01,

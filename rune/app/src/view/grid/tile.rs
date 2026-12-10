@@ -36,6 +36,7 @@ pub(crate) fn tile_el(
         .size(rect.width, rect.height)
         .radius(TILE_RADIUS)
         .clip_rounded(TILE_RADIUS)
+        .fill(theme.card)
         .border(2.0, rune::Color::TRANSPARENT)
         .enter_in_instant()
         .role("button")

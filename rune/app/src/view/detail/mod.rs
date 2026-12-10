@@ -33,17 +33,16 @@ pub(crate) fn detail_view(shell: &Shell, cx: &mut Cx<Shell>, theme: &tok::Theme)
     // The page-level background is fixed; only the current post's media moves
     // for swipe-dismiss. Chrome is outside this subtree as well.
     // While a swipe-dismiss is actually displacing the media, neighbours
-    // are offstage and the ambient (a full-screen upscale) is pointless
-    // under the sliding media: skip both paints for the duration. Keyed on
-    // travelled offset, not phase alone: a mere press (mouse held) or a
-    // horizontal pager drag must keep ambient + neighbours mounted.
+    // are offstage: skip their slot paints (and the slot clip) for the
+    // duration. The ambient stays mounted — unmounting it on drag start
+    // reads as the background vanishing/darkening. Keyed on travelled
+    // offset, not phase alone: a mere press (mouse held) or a horizontal
+    // pager drag must keep neighbours mounted.
     let dismissing = shell.detail.dismiss.phase()
         != crate::detail::dismiss::DismissPhase::Idle
         && shell.detail.dismiss.offset().abs() > 0.5;
     let mut media = col().key("detail-media-layer").w_full().h_full();
-    if !dismissing
-        && let Some(ambient) = detail_ambient(shell)
-    {
+    if let Some(ambient) = detail_ambient(shell) {
         media = media.child(ambient);
     }
     if let Some(model) = shell.model() {
