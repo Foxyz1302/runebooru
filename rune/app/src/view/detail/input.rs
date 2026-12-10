@@ -49,6 +49,7 @@ pub(crate) fn drag(s: &mut Shell, drag: &mut Drag, tx: &mut Tx) {
     match drag.phase {
         Phase::Down => {
             s.detail.chrome_was_visible_at_drag_start = s.detail.chrome_visible;
+            s.detail.reset_zoom_on_page_change = false;
             s.detail.drag_last = [drag.x, drag.y];
             s.detail.drag_tracker.reset();
             s.detail.drag_tracker.push(drag.start_x, drag.start_y, now);
@@ -129,6 +130,7 @@ pub(crate) fn drag(s: &mut Shell, drag: &mut Drag, tx: &mut Tx) {
                 }
             } else if s.detail.pager_handoff {
                 s.detail.dismiss.reset();
+                s.detail.reset_zoom_on_page_change = true;
                 s.detail
                     .pager
                     .end_drag(s.detail.drag_tracker.velocity_x(), reduced_motion);
@@ -158,6 +160,7 @@ pub(crate) fn drag(s: &mut Shell, drag: &mut Drag, tx: &mut Tx) {
                         .dismiss
                         .release(false, velocity[1], height, reduced_motion);
                 }
+                s.detail.reset_zoom_on_page_change = true;
                 s.detail
                     .pager
                     .end_drag(s.detail.drag_tracker.velocity_x(), reduced_motion);
@@ -196,10 +199,13 @@ pub(crate) fn magnify(s: &mut Shell, ev: MagnifyEvent, tx: &mut Tx) -> bool {
         rune::GesturePhase::Began => {
             s.detail.dismiss.reset();
             s.detail.zoom.begin_pinch(center);
+            tx.instant();
         }
         rune::GesturePhase::Moved => {
             s.detail.zoom.pinch(center, 1.0 + ev.delta);
-            tx.request_poll();
+            // Direct manipulation: snap layout instead of animating toward
+            // it, so the image tracks the fingers 1:1 like drag pans do.
+            tx.instant();
         }
         rune::GesturePhase::Ended => {
             s.detail.zoom.end_pinch();
@@ -507,6 +513,40 @@ mod tests {
         );
     }
 
+    #[test]
+    fn swipe_page_change_resets_zoom_but_step_keeps_it() {
+        // Swipe (edge handoff) into the next post arrives unzoomed.
+        let env = TestEnv::new("swipe-reset-zoom");
+        let mut rt = zoomed_runtime(&env);
+        assert!(rt.state.detail.zoom.pan(Point::new(-10_000.0, 0.0)));
+        rt.pointer_down(640.0, 400.0);
+        rt.pointer_move(500.0, 400.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.detail.pager_handoff);
+        rt.pointer_move(300.0, 400.0);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(300.0, 400.0);
+        frame(&mut rt, 60);
+        assert_eq!(rt.state.detail.index, 1, "the release commits the next page");
+        assert!(
+            (rt.state.detail.zoom.scale() - 1.0).abs() < 1e-3,
+            "a swipe page change resets zoom, got {}",
+            rt.state.detail.zoom.scale()
+        );
+
+        // An explicit step (chevron/keyboard) keeps the zoom.
+        let env = TestEnv::new("step-keeps-zoom");
+        let mut rt = zoomed_runtime(&env);
+        rt.update(|shell, _| shell.step_detail(1));
+        frame(&mut rt, 10);
+        assert_eq!(rt.state.detail.index, 1);
+        assert!(
+            (rt.state.detail.zoom.scale() - 2.5).abs() < 1e-3,
+            "a step page change keeps zoom, got {}",
+            rt.state.detail.zoom.scale()
+        );
+    }
+
     fn assert_bounds_clamped(bounds: crate::detail::zoom::Rect, viewport: (f32, f32)) {
         let eps = 0.5;
         let clamp_axis = |start: f32, size: f32, extent: f32, axis: &str| {
@@ -688,8 +728,8 @@ mod tests {
         frame(&mut rt, 60);
         assert_eq!(rt.state.detail.index, 1);
         assert!(
-            (rt.state.detail.zoom.scale() - 2.5).abs() < 1e-3,
-            "the handed-off page change keeps the zoom"
+            (rt.state.detail.zoom.scale() - 1.0).abs() < 1e-3,
+            "a handed-off swipe page change resets the zoom"
         );
     }
 

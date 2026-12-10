@@ -75,6 +75,7 @@ pub(crate) fn detail_view(shell: &Shell, cx: &mut Cx<Shell>, theme: &tok::Theme)
         .key("detail-root")
         .w_full()
         .h_full()
+        .transition(rune::Transition::blur(1.5))
         .fill(root_fill(theme.bg));
     if !cfg!(target_os = "android") {
         root = root.radius(12.0).clip_rounded(12.0);

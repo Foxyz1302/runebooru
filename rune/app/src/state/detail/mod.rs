@@ -76,6 +76,9 @@ pub(crate) struct DetailState {
     /// Chrome visibility captured on drag Down, before pointer-move reveals;
     /// a clean tap restores the opposite of this.
     pub(crate) chrome_was_visible_at_drag_start: bool,
+    /// Set when a drag release hands off to the pager; the resulting swipe
+    /// page change resets zoom (chevron/keyboard steps keep it).
+    pub(crate) reset_zoom_on_page_change: bool,
     /// Video fullscreen toggle (Android: orientation lock; desktop: window
     /// fullscreen). Reset with the video session.
     pub(crate) video_fullscreen: bool,
@@ -124,6 +127,7 @@ impl Default for DetailState {
             chrome_deadline: None,
             chrome_dirty: false,
             chrome_was_visible_at_drag_start: true,
+            reset_zoom_on_page_change: false,
             video_fullscreen: false,
             sheet: false,
             pager_handoff: false,
@@ -207,8 +211,15 @@ impl Shell {
             .min(self.post_count().saturating_sub(1));
         if index != self.detail.index {
             self.detail.index = index;
+            if self.detail.reset_zoom_on_page_change {
+                self.detail.reset_zoom_on_page_change = false;
+                self.detail.zoom.reset();
+            }
             self.on_detail_index_changed();
             self.ensure_detail_media();
+        } else if !self.detail.pager.is_animating() {
+            // A drag that snapped back never changed page; drop the request.
+            self.detail.reset_zoom_on_page_change = false;
         }
         self.update_zoom_bounds();
     }

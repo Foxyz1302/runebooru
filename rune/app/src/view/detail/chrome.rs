@@ -97,7 +97,9 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
             .fill(theme.card)
             .child(counter),
     );
-    if count > 1 {
+    // Prev/next chevrons are desktop affordances; on mobile the swipe pager
+    // is strictly better and the buttons just cover the media.
+    if count > 1 && !cfg!(target_os = "android") {
         chrome.push(
             el().key("detail-prev")
                 .role("button")
