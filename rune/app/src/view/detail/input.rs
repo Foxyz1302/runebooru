@@ -165,6 +165,27 @@ pub(crate) fn drag(s: &mut Shell, drag: &mut Drag, tx: &mut Tx) {
                 && travel_x.hypot(travel_y) < 14.0
                 && drag.start_y < height - 110.0;
             if is_tap {
+                if s.large_image_gated_current() {
+                    // Tap-to-load: a gated large image approves on tap
+                    // instead of toggling chrome.
+                    s.detail.dismiss.reset();
+                    if s.detail.pager_handoff || !s.detail.zoom.is_zoomed() {
+                        s.detail.pager.cancel(reduced_motion);
+                    } else {
+                        s.detail.zoom.stop_pan();
+                    }
+                    if let Some(id) = s.current_detail_id() {
+                        s.approve_large_image(id);
+                    }
+                    s.detail.chrome_toggle_at = None;
+                    s.detail.chrome_toggle_fired = None;
+                    s.detail.chrome_tap_suppressed = false;
+                    s.detail.last_tap_up = None;
+                    s.detail.pager_handoff = false;
+                    s.ensure_detail_media();
+                    tx.request_poll();
+                    return;
+                }
                 s.detail.dismiss.reset();
                 if s.detail.pager_handoff || !s.detail.zoom.is_zoomed() {
                     s.detail.pager.cancel(reduced_motion);
@@ -870,6 +891,97 @@ mod tests {
         assert!(
             rt.find("detail-back").is_none(),
             "chrome unmounts once the fade completes"
+        );
+    }
+
+    #[test]
+    fn opening_a_post_animates_the_detail_page_in() {
+        let env = TestEnv::new("navigator-open");
+        let mut shell = env.shell_with_posts(20);
+        shell.grid.viewport_width = 1280.0;
+        shell.relayout();
+        let mut rt = Runtime::new(shell, view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.poll = Some(crate::app::poll);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        frame(&mut rt, 10);
+        assert!(rt.find("detail-root").is_none(), "starts on the grid");
+
+        let tile_id = rt.state.grid.tiles.borrow()[0].id;
+        let tile_prefix = format!("tile-{tile_id}-");
+        let tile = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref().is_some_and(|key| key.starts_with(&tile_prefix)))
+            .expect("first tile is mounted");
+        let (cx, cy) = (
+            tile.visible[0] + tile.visible[2] / 2.0,
+            tile.visible[1] + tile.visible[3] / 2.0,
+        );
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(0.0);
+
+        let entering = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("detail-root"))
+            .expect("detail mounts on open");
+        assert!(
+            entering.opacity < 0.99,
+            "the detail page fades in instead of popping, opacity {}",
+            entering.opacity
+        );
+        frame(&mut rt, 40);
+        let settled = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("detail-root"))
+            .expect("detail stays mounted");
+        assert!(settled.opacity > 0.99, "the entrance completes");
+    }
+
+    #[test]
+    fn closing_a_post_animates_the_detail_page_out() {
+        let env = TestEnv::new("navigator-close");
+        let mut rt = detail_runtime(&env);
+        frame(&mut rt, 40);
+
+        let back = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("detail-back"))
+            .expect("back chip is mounted");
+        let (cx, cy) = (
+            back.visible[0] + back.visible[2] / 2.0,
+            back.visible[1] + back.visible[3] / 2.0,
+        );
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(0.0);
+
+        assert!(rt.find("root").is_some(), "the grid mounts on close");
+        let leaving = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("detail-root"))
+            .expect("detail stays mounted while its exit plays");
+        assert!(leaving.exiting, "detail is exiting, not popped");
+        frame(&mut rt, 3);
+        let leaving = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("detail-root"))
+            .expect("detail is still exiting a few frames in");
+        assert!(
+            leaving.opacity < 0.99,
+            "the exit fade is under way, opacity {}",
+            leaving.opacity
+        );
+        frame(&mut rt, 40);
+        assert!(
+            rt.find("detail-root").is_none(),
+            "detail unmounts once the exit completes"
         );
     }
 

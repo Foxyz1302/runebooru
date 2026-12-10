@@ -80,7 +80,7 @@ impl DetailDownload {
         }
     }
 
-    fn result(&self) -> Option<Result<PathBuf, String>> {
+    pub(crate) fn result(&self) -> Option<Result<PathBuf, String>> {
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -477,7 +477,6 @@ impl AppModel {
         (entry, true)
     }
 
-    #[cfg(test)]
     pub(crate) fn detail_download(&self, id: PostId) -> Option<Arc<DetailDownload>> {
         self.detail_downloads
             .lock()

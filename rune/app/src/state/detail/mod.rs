@@ -4,7 +4,7 @@ mod ambient;
 mod media;
 mod video;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 
 use leafbooru_core::contain_size;
@@ -51,6 +51,9 @@ pub(crate) struct DetailState {
     /// Native pixels for the current static post while zoomed.
     pub(crate) full_image: Option<(PostId, Image)>,
     pub(crate) full_ready_seen: bool,
+    /// Large non-video posts the user tapped to load past the size gate,
+    /// for this detail session.
+    pub(crate) large_approved: HashSet<PostId>,
     pub(crate) requests: HashMap<PostId, u64>,
     pub(crate) next_request: u64,
     /// The attached session; only the UI thread owns it.
@@ -144,6 +147,7 @@ impl Default for DetailState {
             image_order: VecDeque::new(),
             full_image: None,
             full_ready_seen: false,
+            large_approved: HashSet::new(),
             requests: HashMap::new(),
             next_request: 1,
             video: None,
@@ -197,6 +201,7 @@ impl Shell {
         self.detail.last_tap_up = None;
         self.detail.dismiss.reset();
         self.detail.ambient.clear();
+        self.detail.large_approved.clear();
         self.detail.zoom.reset();
         self.detail.pager.set_count(count);
         self.detail.pager.set_scale_factor(self.ui.scale.get());
@@ -231,6 +236,7 @@ impl Shell {
         self.detail.paths.clear();
         self.detail.path_order.clear();
         self.detail.sheet = false;
+        self.detail.large_approved.clear();
         self.detail.pager_handoff = false;
         self.detail.dismiss.reset();
         self.detail.ambient.clear();

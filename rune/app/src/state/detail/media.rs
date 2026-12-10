@@ -5,14 +5,14 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use leafbooru_core::models::{MediaVariant, PostId};
+use leafbooru_core::models::{MediaVariant, Post, PostId};
 use rune::Image;
 
 use crate::detail::media::{
     DETAIL_IMAGE_BYTES, DETAIL_IMAGE_LIMIT, DETAIL_PATH_LIMIT, DetailTier, detail_image,
     detail_tier, retain_detail_images, retain_detail_paths, video_source_for,
 };
-use crate::model::AppModel;
+use crate::model::{AppModel, DetailDownload};
 use crate::util::env::detail_log;
 
 use super::Shell;
@@ -70,6 +70,7 @@ impl Shell {
         self.retain_detail_media();
         self.drop_stale_detail_progress();
         self.request_detail_previews();
+        self.request_neighbor_preload();
     }
 
     /// Keep the pager neighbours' grid previews warm so a drag shows them
@@ -85,13 +86,12 @@ impl Shell {
         let generation = model.search_gen();
         let epoch = self.grid.cache_epoch.get();
         let count = model.post_count();
-        let mut candidates = Vec::new();
-        if let Some(prev) = self.detail.index.checked_sub(1) {
-            candidates.push(prev);
-        }
-        if self.detail.index + 1 < count {
-            candidates.push(self.detail.index + 1);
-        }
+        let radius = self.preload_neighbors().max(1);
+        let low = self.detail.index.saturating_sub(radius);
+        let high = (self.detail.index + radius).min(count.saturating_sub(1));
+        let candidates: Vec<usize> = (low..=high)
+            .filter(|&index| index != self.detail.index)
+            .collect();
         for index in candidates {
             let Some(post) = model.post_at(index) else {
                 continue;
@@ -147,7 +147,7 @@ impl Shell {
         let Some(current) = self.current_detail_id() else {
             return;
         };
-        let near = self.detail_ids(1);
+        let near = self.detail_ids(self.preload_neighbors().max(1));
         retain_detail_images(
             &mut self.detail.images,
             &mut self.detail.image_order,
@@ -160,7 +160,7 @@ impl Shell {
     }
 
     fn retain_detail_paths(&mut self) {
-        let keep = self.detail_ids(2);
+        let keep = self.detail_ids(self.preload_neighbors().max(2));
         retain_detail_paths(
             &mut self.detail.paths,
             &mut self.detail.path_order,
@@ -275,6 +275,130 @@ impl Shell {
         true
     }
 
+    /// Whether this non-video post must wait for a tap before its full
+    /// download starts: over the size gate, not approved this session,
+    /// not already cached, and no download entry yet (a running or
+    /// finished entry — preload, an earlier approval — proceeds).
+    pub(crate) fn large_image_gated(&self, post: &Post) -> bool {
+        if post.is_video() {
+            return false;
+        }
+        let threshold = self.large_image_gate_bytes();
+        if threshold == 0 {
+            return false;
+        }
+        if !post.file_size.is_some_and(|size| size > threshold) {
+            return false;
+        }
+        if self.detail.large_approved.contains(&post.id) {
+            return false;
+        }
+        if matches!(self.detail.paths.get(&post.id), Some(Ok(_))) {
+            return false;
+        }
+        if let Some(model) = self.model()
+            && model.detail_download(post.id).is_some()
+        {
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn large_image_gated_current(&self) -> bool {
+        self.model()
+            .and_then(|model| model.post_at(self.detail.index))
+            .is_some_and(|post| self.large_image_gated(&post))
+    }
+
+    pub(crate) fn approve_large_image(&mut self, id: PostId) {
+        self.detail.large_approved.insert(id);
+    }
+
+    /// Start (or join) the registry download for `id` on its own worker
+    /// thread, without a `Latest` waiter. The worker always runs to
+    /// completion into the registry entry; a later visit submits a cheap
+    /// waiter that replays the finished path.
+    fn start_detail_download(
+        model: &Arc<AppModel>,
+        id: PostId,
+        is_video: bool,
+    ) -> Arc<DetailDownload> {
+        let (download, started) = model.begin_detail_download(id, model.search_gen());
+        if started {
+            let worker_model = Arc::clone(model);
+            let worker_download = Arc::clone(&download);
+            let spawned = std::thread::Builder::new()
+                .name("leafbooru-detail-download".to_owned())
+                .spawn(move || {
+                    let _permit = worker_model.acquire_detail_download_slot();
+                    let progress_model = Arc::clone(&worker_model);
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        worker_model.media_path_with_progress(
+                            id,
+                            MediaVariant::Full,
+                            is_video,
+                            &mut |done, total| {
+                                progress_model.note_detail_progress(id, done, total);
+                            },
+                        )
+                    }))
+                    .unwrap_or_else(|_| Err("detail download worker panicked".to_owned()));
+                    worker_download.finish(result);
+                });
+            if spawned.is_err() {
+                download.finish(Err("detail download worker spawn failed".to_owned()));
+            }
+        }
+        download
+    }
+
+    /// Warm full-media downloads for neighbours within the configured
+    /// radius, so swiping lands on ready media. No `Latest` waiter is
+    /// submitted (the single slot belongs to the current post); becoming
+    /// current joins the registry entry instead. Gated large images are
+    /// skipped — preloading them would defeat the gate.
+    fn request_neighbor_preload(&mut self) {
+        let radius = self.preload_neighbors();
+        if radius == 0 {
+            return;
+        }
+        let Some(model) = self.model().cloned() else {
+            return;
+        };
+        let count = model.post_count();
+        if count == 0 {
+            return;
+        }
+        let current = self.detail.index.min(count - 1);
+        let low = current.saturating_sub(radius);
+        let high = (current + radius).min(count - 1);
+        for index in low..=high {
+            if index == current {
+                continue;
+            }
+            let Some(post) = model.post_at(index) else {
+                continue;
+            };
+            let id = post.id;
+            if matches!(self.detail.paths.get(&id), Some(Ok(_)) | Some(Err(_))) {
+                continue;
+            }
+            if post.is_video() && self.detail.video_paths.contains_key(&id) {
+                continue;
+            }
+            if model.detail_download(id).is_some() {
+                continue;
+            }
+            if self.large_image_gated(&post) {
+                continue;
+            }
+            if detail_log() {
+                eprintln!("detail preload post {id}");
+            }
+            Self::start_detail_download(&model, id, post.is_video());
+        }
+    }
+
     pub(crate) fn ensure_detail_media(&mut self) {
         let Some(model) = self.model().cloned() else {
             return;
@@ -317,6 +441,9 @@ impl Shell {
             }
             return;
         }
+        if self.large_image_gated(&post) {
+            return;
+        }
         if self.detail.requests.contains_key(&id) {
             return;
         }
@@ -329,32 +456,7 @@ impl Shell {
         // `Latest` waiter below but cannot orphan or duplicate the download,
         // and swiping back re-attaches to the same entry (or replays its
         // finished path) instead of starting a second download from byte 0.
-        let (download, started) = model.begin_detail_download(id, model.search_gen());
-        if started {
-            let worker_model = Arc::clone(&model);
-            let worker_download = Arc::clone(&download);
-            let spawned = std::thread::Builder::new()
-                .name("leafbooru-detail-download".to_owned())
-                .spawn(move || {
-                    let _permit = worker_model.acquire_detail_download_slot();
-                    let progress_model = Arc::clone(&worker_model);
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        worker_model.media_path_with_progress(
-                            id,
-                            MediaVariant::Full,
-                            is_video,
-                            &mut |done, total| {
-                                progress_model.note_detail_progress(id, done, total);
-                            },
-                        )
-                    }))
-                    .unwrap_or_else(|_| Err("detail download worker panicked".to_owned()));
-                    worker_download.finish(result);
-                });
-            if spawned.is_err() {
-                download.finish(Err("detail download worker spawn failed".to_owned()));
-            }
-        }
+        let download = Self::start_detail_download(&model, id, is_video);
         // `Latest` has one answer slot; every new waiter supersedes the old
         // one, so only the newest id may stay in the map or a revisit could
         // wait forever on an answer that will never arrive. Superseding a
@@ -537,5 +639,92 @@ mod tests {
         assert_eq!(answer.id, id_a);
         assert_eq!(answer.result, Ok(path));
         assert_eq!(model.detail_download_starts(id_a), 1);
+    }
+
+    #[test]
+    fn neighbor_preload_starts_downloads_within_radius() {
+        let env = TestEnv::new("detail-preload");
+        let mut shell = env.shell_with_posts(20);
+        let model = shell.model().expect("fixture model").clone();
+        model
+            .settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .preload_neighbors = 2;
+
+        shell.open_detail(5);
+
+        for index in [3usize, 4, 6, 7] {
+            let post = model.post_at(index).expect("post");
+            assert!(
+                model.detail_download_starts(post.id) >= 1,
+                "index {index} is within the preload radius"
+            );
+        }
+        for index in [2usize, 8] {
+            let post = model.post_at(index).expect("post");
+            assert_eq!(
+                model.detail_download_starts(post.id),
+                0,
+                "index {index} is outside the preload radius"
+            );
+        }
+        let current = model.post_at(5).expect("post");
+        assert_eq!(
+            shell.detail.requests.len(),
+            1,
+            "preload submits no Latest waiters"
+        );
+        assert!(
+            shell.detail.requests.contains_key(&current.id),
+            "the only waiter is the current post's"
+        );
+    }
+
+    #[test]
+    fn large_image_gate_blocks_until_approved_cached_or_running() {
+        let env = TestEnv::new("detail-large-gate");
+        let mut shell = env.shell_with_posts(20);
+        let model = shell.model().expect("fixture model").clone();
+        let mut large = model.post_at(0).expect("post");
+        large.file_size = Some(30 * 1024 * 1024);
+        assert!(shell.large_image_gated(&large), "30 MB over the 20 MB default gate");
+
+        shell.approve_large_image(large.id);
+        assert!(!shell.large_image_gated(&large), "approval lifts the gate");
+        shell.detail.large_approved.clear();
+
+        shell
+            .detail
+            .paths
+            .insert(large.id, Ok(PathBuf::from("/cache/big.jpg")));
+        assert!(!shell.large_image_gated(&large), "a cached path bypasses the gate");
+        shell.detail.paths.clear();
+
+        let (entry, started) = model.begin_detail_download(large.id, model.search_gen());
+        assert!(started);
+        assert!(!shell.large_image_gated(&large), "a running download bypasses the gate");
+        entry.finish(Err("test done".to_owned()));
+
+        let mut large2 = model.post_at(1).expect("post");
+        large2.file_size = Some(30 * 1024 * 1024);
+        model
+            .settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .large_image_mb = 0;
+        assert!(!shell.large_image_gated(&large2), "0 MB disables the gate");
+
+        model
+            .settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .large_image_mb = 20;
+        let video = (0..20)
+            .find_map(|index| model.post_at(index).filter(|post| post.is_video()))
+            .expect("fixture video");
+        let mut big_video = video;
+        big_video.file_size = Some(500 * 1024 * 1024);
+        assert!(!shell.large_image_gated(&big_video), "videos are never gated");
     }
 }

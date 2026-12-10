@@ -21,7 +21,7 @@ Source-only repo for now; no releases yet.
 
 ## Commands
 
-- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (202).
+- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (206).
 - Desktop: `cargo run --manifest-path rune/Cargo.toml --release -p rune-leafbooru`
   (needs system libmpv).
 - Android APK: fetch a Rune worktree at the pin, then
@@ -113,6 +113,18 @@ Source-only repo for now; no releases yet.
   (native-size AHBs; see `docs/21-MPV-ANDROID-EXPERIMENT.md`).
 - `ensure_detail_media` waits for a real detail size on Android; `on_layout`
   retries. Opening a video before layout creates a 2×2 reader.
+- Detail page open/close animates: both pages mount under one stable root
+  (`app-root`) so presence transitions crossfade (swapping the root itself
+  popped instantly), and the tile thumbnail flies into the detail media via
+  a shared `matched` id (`post-hero-{id}` on tile image, detail image,
+  poster preview and video surface). Pointer opens must not `tx.instant()`
+  or the flight is skipped; the poll `open_request` path calls
+  `tx.animated()` instead.
+- Detail preloads full media for neighbours within `preload_neighbors`
+  (Settings slider, default 1, 0-5) through the download registry without
+  Latest waiters. Non-video posts over `large_image_mb` (default 20 MB,
+  0 = off) do not download until tapped; approval lasts the detail session
+  and cached/running downloads bypass the gate.
 - Detail: swipe page changes reset zoom; chevron/keyboard steps keep it.
   Neighbour previews use the retained zoom transform; unzoomed vertical
   release dismisses (media only; ambient fades with the dismiss offset).

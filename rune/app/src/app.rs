@@ -200,7 +200,9 @@ pub fn poll(shell: &mut Shell, now: f64, tx: &mut Tx) -> bool {
 
     if let Some(index) = shell.grid.open_request.take() {
         shell.open_detail(index);
-        tx.instant();
+        // Poll commits are unprompted (would unmount/mount at once); mark
+        // this one animated so the detail enter transition plays.
+        tx.animated();
         changed = true;
     }
 

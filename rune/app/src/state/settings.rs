@@ -220,6 +220,45 @@ impl Shell {
         self.relayout();
     }
 
+    /// Neighbours on each side whose full media preloads in detail.
+    pub(crate) fn preload_neighbors(&self) -> usize {
+        self.model()
+            .map(|model| {
+                model
+                    .settings
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .preload_neighbors
+                    .min(5) as usize
+            })
+            .unwrap_or(1)
+    }
+
+    pub(crate) fn set_preload_neighbors(&mut self, value: f32) {
+        let count = value.round().clamp(0.0, 5.0) as u8;
+        self.update_settings(|settings| settings.preload_neighbors = count);
+    }
+
+    /// Size gate for non-video detail posts, in bytes (0 = disabled).
+    pub(crate) fn large_image_gate_bytes(&self) -> u64 {
+        self.model()
+            .map(|model| {
+                model
+                    .settings
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .large_image_mb as u64
+                    * 1024
+                    * 1024
+            })
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn set_large_image_mb(&mut self, value: f32) {
+        let mb = value.round().clamp(0.0, 100.0) as u32;
+        self.update_settings(|settings| settings.large_image_mb = mb);
+    }
+
     pub(crate) fn paste_account(&mut self) {
         let Some(model) = self.model() else {
             return;

@@ -326,6 +326,32 @@ pub(crate) fn settings_panel(
             theme,
             |s| s.toggle_bottom_ui(),
         ))
+        .child(slider_row(
+            "neighbor preload",
+            format!("{} posts", settings.preload_neighbors),
+            "preload-slider",
+            settings.preload_neighbors as f32,
+            0.0,
+            5.0,
+            1.0,
+            theme,
+            |s, value| s.set_preload_neighbors(value),
+        ))
+        .child(slider_row(
+            "large image gate",
+            if settings.large_image_mb == 0 {
+                "off".to_owned()
+            } else {
+                format!("{} MB", settings.large_image_mb)
+            },
+            "large-gate-slider",
+            settings.large_image_mb as f32,
+            0.0,
+            100.0,
+            5.0,
+            theme,
+            |s, value| s.set_large_image_mb(value),
+        ))
         .child(text("video").font(type_::LABEL).color(theme.text_secondary))
         .child(slider_row(
             "volume",
@@ -574,6 +600,8 @@ mod tests {
             "drag-toggle",
             "edge-paging-toggle",
             "bottom-ui-toggle",
+            "preload-slider",
+            "large-gate-slider",
             "volume-slider",
             "video-mute",
             "video-loop",

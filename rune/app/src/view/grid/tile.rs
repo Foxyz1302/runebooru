@@ -42,15 +42,16 @@ pub(crate) fn tile_el(
         .label(format!("post {}", tile.post.source_id))
         .focus_selected(selected)
         .position_in_set(position + 1, total)
-        .on_press(move |shell: &mut Shell, tx: &mut Tx| {
+        .on_press(move |shell: &mut Shell, _tx: &mut Tx| {
             // Pointer opens are not keyboard navigation: no focus ring on
             // return from detail.
             shell.grid.keyboard_focus.set(false);
             // The second press of a double click still targets this stale tree
             // until the next commit; the page guard in `open_grid_index` no-ops.
+            // No tx.instant(): the open commit must animate (matched hero
+            // flight from this tile + detail enter transition).
             if shell.page == Page::Grid {
                 shell.open_grid_index(position);
-                tx.instant();
             }
         });
     if env::empty_tiles() {
@@ -74,7 +75,13 @@ pub(crate) fn tile_el(
         );
     }
     if let Some(image) = image {
-        card = card.pixels_fit(image.pixels(), SurfaceFit::Fill);
+        card = card.child(
+            el().key(format!("tile-image-{}", tile.id))
+                .matched(format!("post-hero-{}", tile.id))
+                .w_full()
+                .h_full()
+                .pixels_fit(image.pixels(), SurfaceFit::Fill),
+        );
     } else {
         let label = match tile.state {
             TileState::Failed => "unavailable",

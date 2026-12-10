@@ -3,7 +3,7 @@
 use leafbooru_core::Post;
 use leafbooru_core::models::PostId;
 use rune::tok::{self, type_};
-use rune::{El, Icon, Image, SurfaceFit, col, el, icon, row, text};
+use rune::{El, Icon, Image, SurfaceFit, Tx, col, el, icon, row, text};
 
 use crate::detail::zoom::{Rect, Size};
 use crate::model::DownloadProgress;
@@ -72,6 +72,9 @@ pub(crate) fn detail_spinner_visible(shell: &Shell) -> bool {
         }
         return true;
     }
+    if shell.large_image_gated(&post) {
+        return false;
+    }
     if let Some((id, image)) = &shell.detail.full_image
         && *id == post.id
         && image.is_ready()
@@ -124,6 +127,7 @@ pub(crate) fn animated_image_visible(shell: &Shell) -> bool {
 
 fn detail_image_el(post_id: PostId, bounds: Rect, image: &Image) -> El {
     el().key(format!("detail-image-{post_id}"))
+        .matched(format!("post-hero-{post_id}"))
         .absolute(bounds.x, bounds.y)
         .size(bounds.width, bounds.height)
         .enter_in_instant()
@@ -170,6 +174,7 @@ fn detail_media_content(shell: &Shell, theme: &tok::Theme, post: &Post) -> El {
                     let bounds = shell.detail.zoom.image_bounds();
                     return el()
                         .key(format!("detail-video-{}", post.id))
+                        .matched(format!("post-hero-{}", post.id))
                         .absolute(bounds.x, bounds.y)
                         .size(bounds.width, bounds.height)
                         .enter_in_instant()
@@ -180,6 +185,7 @@ fn detail_media_content(shell: &Shell, theme: &tok::Theme, post: &Post) -> El {
                 let bounds = shell.detail.zoom.image_bounds();
                 return el()
                     .key(format!("detail-video-{}", post.id))
+                    .matched(format!("post-hero-{}", post.id))
                     .absolute(bounds.x, bounds.y)
                     .size(bounds.width, bounds.height)
                     .enter_in_instant()
@@ -282,7 +288,8 @@ pub(crate) fn loading_slot(
         .items_center();
     if let Some(preview) = detail_preview(shell, post) {
         view = view.child(
-            el().absolute(bounds.x, bounds.y)
+            el().matched(format!("post-hero-{}", post.id))
+                .absolute(bounds.x, bounds.y)
                 .size(bounds.width, bounds.height)
                 .transition(rune::Transition::none())
                 .pixels_fit(preview.pixels(), SurfaceFit::Fill),
@@ -296,19 +303,30 @@ pub(crate) fn loading_slot(
                 .map(|p| (p.done as f32 / total as f32).clamp(0.0, 1.0))
                 .unwrap_or(0.0)
         });
-    let show_loader = label.contains("loading")
-        || label.contains("buffering")
-        || label.contains("decoding");
+    let gated = shell.large_image_gated(post);
+    let show_loader = !gated
+        && (label.contains("loading") || label.contains("buffering") || label.contains("decoding"));
     // Unobtrusive loading UI: a small status chip at the image's bottom-left
     // and (for downloads) a hairline progress bar along the image's bottom
-    // edge, instead of a centered dialog over the poster.
-    let chip_text = match (fraction, progress) {
-        (Some(fraction), Some(progress)) => format!(
-            "{} · {:.0}%",
-            crate::util::format::format_bytes(progress.done),
-            fraction * 100.0
-        ),
-        _ => label.to_owned(),
+    // edge, instead of a centered dialog over the poster. A size-gated
+    // large image replaces the spinner with a tap-to-load chip.
+    let chip_text = if gated {
+        match post.file_size {
+            Some(size) => format!(
+                "large · {} — tap to load",
+                crate::util::format::format_bytes(size)
+            ),
+            None => "large image — tap to load".to_owned(),
+        }
+    } else {
+        match (fraction, progress) {
+            (Some(fraction), Some(progress)) => format!(
+                "{} · {:.0}%",
+                crate::util::format::format_bytes(progress.done),
+                fraction * 100.0
+            ),
+            _ => label.to_owned(),
+        }
     };
     let mut chip = row()
         .gap(8.0)
@@ -317,6 +335,18 @@ pub(crate) fn loading_slot(
         .py(6.0)
         .radius(8.0)
         .fill(theme.card.alpha(0.88));
+    if gated {
+        let post_id = post.id;
+        chip = chip
+            .key("detail-large-load")
+            .role("button")
+            .label("Load large image")
+            .on_press(move |s: &mut Shell, tx: &mut Tx| {
+                s.approve_large_image(post_id);
+                s.ensure_detail_media();
+                tx.request_poll();
+            });
+    }
     if show_loader {
         chip = chip.child(loading_spinner(theme.text_secondary));
     }

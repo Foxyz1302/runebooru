@@ -60,6 +60,12 @@ pub struct StoredSettings {
     /// Reachable layout: the search capsule anchors to the bottom and the
     /// detail back/tags buttons mirror to the bottom for thumb use.
     pub bottom_ui: bool,
+    /// Detail: how many neighbours on each side preload their full media
+    /// in the background while a post is open (0 = current post only).
+    pub preload_neighbors: u8,
+    /// Detail: non-video posts larger than this (MiB) do not download
+    /// until tapped. 0 disables the gate.
+    pub large_image_mb: u32,
     /// Justified layout target row height in logical px (140-360).
     pub justified_row_height: u32,
     /// Waterfall maximum tile width in logical px (160-420).
@@ -84,6 +90,8 @@ impl Default for StoredSettings {
             drag_scroll: false,
             edge_paging: true,
             bottom_ui: false,
+            preload_neighbors: 1,
+            large_image_mb: 20,
             justified_row_height: 220,
             waterfall_tile_width: 280,
             frosted_tags: true,
@@ -307,6 +315,21 @@ mod tests {
         assert!(loaded.video_muted);
         assert!(loaded.video_loop);
         assert!(loaded.perf_hud);
+    }
+
+    #[test]
+    fn preload_and_large_gate_round_trip() {
+        let path = temp_path();
+        let mut settings = StoredSettings::default();
+        assert_eq!(settings.preload_neighbors, 1);
+        assert_eq!(settings.large_image_mb, 20);
+        settings.preload_neighbors = 3;
+        settings.large_image_mb = 50;
+        save_settings_to(&path, &settings).unwrap();
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded, settings);
+        assert_eq!(loaded.preload_neighbors, 3);
+        assert_eq!(loaded.large_image_mb, 50);
     }
 
     #[test]

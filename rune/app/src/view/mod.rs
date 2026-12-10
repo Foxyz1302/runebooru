@@ -129,7 +129,10 @@ pub fn view(shell: &Shell, cx: &mut Cx<Shell>) -> El {
                 view_start.elapsed().as_secs_f64() * 1000.0
             );
         }
-        return detail;
+        // One stable root identity across pages: presence transitions only
+        // engage when the leaving/entering pages are children of the same
+        // parent (swapping the root itself mounted instantly).
+        return el().key("app-root").w_full().h_full().child(detail);
     }
     let [top, right, bottom, left] = cx.safe_area();
     let keyboard = cx.keyboard_inset();
@@ -311,5 +314,5 @@ pub fn view(shell: &Shell, cx: &mut Cx<Shell>) -> El {
             view_start.elapsed().as_secs_f64() * 1000.0
         );
     }
-    root
+    el().key("app-root").w_full().h_full().child(root)
 }
