@@ -591,6 +591,12 @@ impl Shell {
             self.detail.chrome_toggle_fired = Some((now, before));
             self.set_detail_chrome_visible(to);
             changed = true;
+            if crate::util::env::detail_log() {
+                eprintln!(
+                    "chrome-decision poll-fire now={now:.3} before={before} to={to} visible={}",
+                    self.detail.chrome_visible
+                );
+            }
         }
         // Expire the double-tap feedback pill on the poll clock; the
         // clearing commit is marked animated below so its exit fade plays.

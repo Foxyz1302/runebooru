@@ -46,10 +46,15 @@ Source-only repo for now; no releases yet.
   arms ONLY while a video is playing (3 s); images and paused video never
   auto-hide. Visibility persists across page changes; a fresh open starts
   shown; ended/failed/open-timeout force it shown. The tap toggle is debounced
-  260 ms keyed off `Drag.clicks` (Rune queues `Drag::Up` before `DoublePress`
-  and decides pairing at Down): clicks>=2 never arms a toggle, and a slow
-  double-tap whose first tap already fired restores the pre-toggle visibility
-  (`chrome_toggle_fired`). Stamp deadlines from `Tx::clock()` — Android touch
+  500 ms (Rune's default double-click interval, so a paired tap can never fire
+  it mid-gesture) and suppressed for paired taps by three signals: `Drag.clicks`
+  >= 2 (Rune queues `Drag::Up` before `DoublePress` and decides pairing at
+  Down), a press that cancelled a pending toggle at Down (within the window
+  by construction), and our own last-tap pairing (550 ms / 100 pt backstop for
+  Rune slop misses, which otherwise flip chrome with no zoom). A slow pair
+  whose first tap already fired restores the pre-toggle visibility
+  (`chrome_toggle_fired`). Decision points log under `detail_log` as
+  `chrome-decision`. Stamp deadlines from `Tx::clock()` — Android touch
   `Drag::time()` is platform uptime while poll runs on the runtime clock, and
   mixing epochs made Android taps never fire. Only explicit actions (tap, tags
   button, mouse wheel, keys) reveal chrome: pan/pinch (Rune emits touch wheel
@@ -72,7 +77,8 @@ Source-only repo for now; no releases yet.
   playing (`VideoSession::stats_line`: codec · hwdec · sizes · fps · vo/dec
   drops · pushes). Desktop samples come from `App::on_frame_encoded`; the
   Android host never fires it, so poll intervals are sampled instead
-  (`state::hud::note_poll_frame` from `poll`, accepting 1-100 ms). The Android
+  (`state::hud::note_poll_frame` from `poll`, accepting 1-100 ms, publishing
+  per recorded sample so the graph runs at display rate even idle). The Android
   host only polls when the app asks: while the HUD is on, a loading spinner is
   visible, or an animated image is shown, poll ends with
   `tx.wake_after(Duration::ZERO)` (vsync-paced); otherwise the app sleeps.

@@ -30,7 +30,7 @@ const DOUBLE_TAP_WINDOW_SECS: f64 = 0.5;
 /// its pair for toggle suppression. Deliberately wider than Rune's 40 pt
 /// multi-tap slop: finger taps drift, and a missed pairing used to flip
 /// chrome with no zoom.
-const TAP_PAIR_SLOP: f32 = 80.0;
+const TAP_PAIR_SLOP: f32 = 100.0;
 /// How soon after the previous tap a release still counts as paired.
 const TAP_PAIR_WINDOW_SECS: f64 = 0.55;
 
@@ -66,6 +66,11 @@ pub(crate) fn drag(s: &mut Shell, drag: &mut Drag, tx: &mut Tx) {
         Phase::Down => {
             // A new press owns the gesture: cancel a pending tap-toggle so
             // it cannot fire mid-pan, or ahead of this press's double-tap.
+            // Cancelling one also marks this press as the pair's second
+            // tap: a pending toggle only exists within the debounce
+            // window of the previous tap, so this press is within the
+            // pair window by construction — no distance pairing needed.
+            let had_pending = s.detail.chrome_toggle_at.is_some();
             s.detail.chrome_toggle_at = None;
             s.detail.chrome_was_visible_at_drag_start = s.detail.chrome_visible;
             // `clicks` counts this press in its run (Rune: 1, then 2 within
@@ -74,13 +79,24 @@ pub(crate) fn drag(s: &mut Shell, drag: &mut Drag, tx: &mut Tx) {
             // first tap's delayed toggle already fired (slow double-tap),
             // restore the visibility it found right now, at Down, instead
             // of flipping chrome and undoing it a frame later.
-            s.detail.chrome_tap_suppressed = drag.clicks >= 2;
+            s.detail.chrome_tap_suppressed = drag.clicks >= 2 || had_pending;
             if drag.clicks >= 2
                 && let Some((fired_at, before)) = s.detail.chrome_toggle_fired.take()
                 && tx.clock() - fired_at < 0.55
                 && s.detail.chrome_visible != before
             {
                 s.set_detail_chrome_visible(before);
+            }
+            if detail_log() {
+                eprintln!(
+                    "chrome-decision down clicks={} cancelled={} was_visible={} visible={} fired={:?} clock={:.3}",
+                    drag.clicks,
+                    drag.cancelled(),
+                    s.detail.chrome_was_visible_at_drag_start,
+                    s.detail.chrome_visible,
+                    s.detail.chrome_toggle_fired,
+                    tx.clock()
+                );
             }
             s.detail.reset_zoom_on_page_change = false;
             s.detail.drag_last = [drag.x, drag.y];
@@ -170,6 +186,20 @@ pub(crate) fn drag(s: &mut Shell, drag: &mut Drag, tx: &mut Tx) {
                 let suppressed = s.detail.chrome_tap_suppressed || drag.clicks >= 2 || paired;
                 s.detail.chrome_tap_suppressed = false;
                 s.detail.last_tap_up = Some((clock, drag.x, drag.y));
+                if detail_log() {
+                    eprintln!(
+                        "chrome-decision up-tap clicks={} paired={} suppressed={} was_visible={} visible={} fired={:?} clock={:.3} x={:.0} y={:.0}",
+                        drag.clicks,
+                        paired,
+                        suppressed,
+                        s.detail.chrome_was_visible_at_drag_start,
+                        s.detail.chrome_visible,
+                        s.detail.chrome_toggle_fired,
+                        clock,
+                        drag.x,
+                        drag.y
+                    );
+                }
                 if suppressed {
                     s.detail.chrome_toggle_at = None;
                     // The pair's first tap may already have fired its
@@ -199,6 +229,15 @@ pub(crate) fn drag(s: &mut Shell, drag: &mut Drag, tx: &mut Tx) {
             }
             s.detail.chrome_tap_suppressed = false;
             s.detail.last_tap_up = None;
+            if detail_log() {
+                eprintln!(
+                    "chrome-decision up-non-tap clicks={} cancelled={} visible={} clock={:.3}",
+                    drag.clicks,
+                    drag.cancelled(),
+                    s.detail.chrome_visible,
+                    tx.clock()
+                );
+            }
             s.detail.drag_tracker.push(drag.x, drag.y, now);
             let velocity = s.detail.drag_tracker.velocity();
             if drag.cancelled() {
@@ -363,6 +402,13 @@ pub(crate) fn double_press(s: &mut Shell, tx: &mut Tx) {
         && s.detail.chrome_visible != before
     {
         s.set_detail_chrome_visible(before);
+    }
+    if detail_log() {
+        eprintln!(
+            "chrome-decision double-press visible={} clock={:.3}",
+            s.detail.chrome_visible,
+            tx.clock()
+        );
     }
     let point = tx
         .press_point()
@@ -533,8 +579,10 @@ mod tests {
         rt.pointer_up(640.0, 400.0);
         rt.frame(0.0);
         frame(&mut rt, 10);
-        rt.pointer_down(700.0, 430.0);
-        rt.pointer_up(700.0, 430.0);
+        // Far outside even our pairing distance: suppression must come
+        // from the pending toggle this press cancels at Down.
+        rt.pointer_down(1000.0, 600.0);
+        rt.pointer_up(1000.0, 600.0);
         rt.frame(0.0);
         frame(&mut rt, 40);
         assert!(
