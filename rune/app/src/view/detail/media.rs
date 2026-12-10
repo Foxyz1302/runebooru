@@ -3,12 +3,124 @@
 use leafbooru_core::Post;
 use leafbooru_core::models::PostId;
 use rune::tok::{self, type_};
-use rune::{El, Image, SurfaceFit, col, el, row, text};
+use rune::{El, Icon, Image, SurfaceFit, col, el, icon, row, text};
 
 use crate::detail::zoom::{Rect, Size};
 use crate::model::DownloadProgress;
-use crate::state::{Shell, VideoState};
-use crate::view::controls::{icon_text, icons};
+use crate::state::{Page, Shell, VideoState};
+
+static LOADER_RING: Icon = Icon {
+    name: "detail-loader-ring",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="2" fill="none"/>"#,
+};
+
+static LOADER_ARC: Icon = Icon {
+    name: "detail-loader-arc",
+    view: 16.0,
+    body: r#"<path d="M8 2A6 6 0 0 1 13.258 10.89" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none"/>"#,
+};
+
+fn loading_spinner(color: rune::Color) -> El {
+    el().key("detail-loading-spinner")
+        .size(16.0, 16.0)
+        .child(
+            icon(&LOADER_RING, 16.0)
+                .key("spinner-ring")
+                .absolute(0.0, 0.0)
+                .color(color)
+                .opacity(0.2),
+        )
+        .child(
+            icon(&LOADER_ARC, 16.0)
+                .key("spinner-arc")
+                .absolute(0.0, 0.0)
+                .color(color)
+                .looping(rune::LoopSpec::rotation(1.0).fps(24.0)),
+        )
+}
+
+pub(crate) fn detail_spinner_visible(shell: &Shell) -> bool {
+    if shell.page != Page::Detail {
+        return false;
+    }
+    let Some(post) = shell
+        .model()
+        .and_then(|model| model.post_at(shell.detail.index))
+    else {
+        return false;
+    };
+    if matches!(shell.detail.paths.get(&post.id), Some(Err(_))) {
+        return false;
+    }
+    if post.is_video() {
+        if matches!(
+            shell.detail.video_state,
+            VideoState::Failed { .. } | VideoState::Ended | VideoState::Paused
+        ) {
+            return false;
+        }
+        if let Some((id, session)) = &shell.detail.video
+            && *id == post.id
+        {
+            if session.has_frame() {
+                return false;
+            }
+            if session.surface().is_none() && session.size().0 > 0 {
+                return false;
+            }
+        }
+        return true;
+    }
+    if let Some((id, image)) = &shell.detail.full_image
+        && *id == post.id
+        && image.is_ready()
+    {
+        return false;
+    }
+    !shell
+        .detail
+        .images
+        .get(&post.id)
+        .is_some_and(|image| image.is_ready())
+}
+
+pub(crate) fn animated_image_visible(shell: &Shell) -> bool {
+    if shell.page == Page::Detail {
+        let Some(post) = shell
+            .model()
+            .and_then(|model| model.post_at(shell.detail.index))
+        else {
+            return false;
+        };
+        if post.is_video() {
+            return false;
+        }
+        if let Some((id, image)) = &shell.detail.full_image
+            && *id == post.id
+            && image.is_ready()
+            && image.is_animated()
+        {
+            return true;
+        }
+        return shell
+            .detail
+            .images
+            .get(&post.id)
+            .is_some_and(|image| image.is_ready() && image.is_animated());
+    }
+    let band = shell.grid.band.get();
+    let tiles = shell.grid.tiles.borrow();
+    let last = band.last.min(tiles.len());
+    let first = band.first.min(last);
+    let images = shell.grid.images.borrow();
+    tiles[first..last].iter().any(|tile| {
+        tile.animated
+            && images
+                .get(&tile.id)
+                .is_some_and(|image| image.is_ready() && image.is_animated())
+    })
+}
 
 fn detail_image_el(post_id: PostId, bounds: Rect, image: &Image) -> El {
     el().key(format!("detail-image-{post_id}"))
@@ -206,10 +318,7 @@ pub(crate) fn loading_slot(
         .radius(8.0)
         .fill(theme.card.alpha(0.88));
     if show_loader {
-        chip = chip.child(
-            icon_text(icons::LOADER, 16.0, theme.text_secondary)
-                .looping(rune::LoopSpec::rotation(1.0).fps(24.0)),
-        );
+        chip = chip.child(loading_spinner(theme.text_secondary));
     }
     chip = chip.child(
         text(chip_text)
@@ -558,5 +667,99 @@ mod tests {
             "the image is still visible inside its page: {:?}",
             image.visible
         );
+    }
+
+    const THREE_FRAME_GIF: &[u8] = &[
+        0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x91, 0x00, 0x00, 0xFF, 0x00,
+        0x00, 0x00, 0xFF, 0x00, 0x00, 0x00, 0xFF, 0x00, 0x00, 0x00, 0x21, 0xFF, 0x0B, b'N', b'E',
+        b'T', b'S', b'C', b'A', b'P', b'E', b'2', b'.', b'0', 0x03, 0x01, 0x00, 0x00, 0x00, 0x21,
+        0xF9, 0x04, 0x00, 0x0A, 0x00, 0x00, 0x00, 0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01,
+        0x00, 0x00, 0x02, 0x02, 0x44, 0x01, 0x00, 0x21, 0xF9, 0x04, 0x00, 0x0A, 0x00, 0x00, 0x00,
+        0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x02, 0x02, 0x4C, 0x01, 0x00,
+        0x21, 0xF9, 0x04, 0x00, 0x0A, 0x00, 0x00, 0x00, 0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00,
+        0x01, 0x00, 0x00, 0x02, 0x02, 0x54, 0x01, 0x00, 0x3B,
+    ];
+
+    fn animated_gif(shell: &Shell) -> Image {
+        let cache = shell.grid.cache.clone().expect("image cache");
+        let image = cache.load(THREE_FRAME_GIF.to_vec());
+        image.wait().expect("gif decodes");
+        assert!(image.is_animated(), "the fixture gif keeps its motion");
+        image
+    }
+
+    #[test]
+    fn spinner_visible_only_while_detail_media_loads() {
+        let env = TestEnv::new("detail-spinner-visible");
+        let mut shell = env.shell_with_posts(2);
+        assert!(!detail_spinner_visible(&shell), "no spinner on the grid");
+        shell.open_detail(0);
+        assert!(detail_spinner_visible(&shell), "loading detail shows the spinner");
+        solid_detail_image(&mut shell, 0, [90, 120, 60, 255]);
+        assert!(!detail_spinner_visible(&shell), "a ready image stops the spinner");
+    }
+
+    #[test]
+    fn spinner_arms_paced_wake_and_advances() {
+        let env = TestEnv::new("detail-spinner-wake");
+        let mut shell = env.shell_with_posts(2);
+        shell.open_detail(0);
+        let mut rt = rune::Runtime::new(shell, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|element| element.key.as_deref() == Some("spinner-arc")),
+            "the rotating arc leaf is mounted"
+        );
+        let first = rt.wake_deadline().expect("the paced rotation arms a timer wake");
+        rt.frame(1.0 / 24.0);
+        let second = rt.wake_deadline().expect("the rotation re-arms its wake");
+        assert!(second > first, "the wake advances: {first} -> {second}");
+        assert!(
+            (second - first - 1.0 / 24.0).abs() < 1e-3,
+            "the wake cadence is the paced step: {first} -> {second}"
+        );
+    }
+
+    #[test]
+    fn animated_image_visible_tracks_ready_images() {
+        let env = TestEnv::new("detail-animated-visible");
+        let mut shell = env.shell_with_posts(2);
+        assert!(!animated_image_visible(&shell));
+        shell.open_detail(0);
+        let post = shell
+            .model()
+            .and_then(|model| model.post_at(0))
+            .expect("post");
+        assert!(!animated_image_visible(&shell), "nothing decoded yet");
+        let gif = animated_gif(&shell);
+        shell.store_detail_image(post.id, gif);
+        assert!(animated_image_visible(&shell), "the detail gif is playing");
+        solid_detail_image(&mut shell, 0, [90, 120, 60, 255]);
+        assert!(!animated_image_visible(&shell), "a static image needs no pump");
+    }
+
+    #[test]
+    fn animated_image_visible_tracks_grid_band() {
+        let env = TestEnv::new("grid-animated-visible");
+        let shell = env.shell_with_posts(2);
+        let post = shell
+            .model()
+            .and_then(|model| model.post_at(0))
+            .expect("post");
+        let tile = shell.tile_index_of(post.id).expect("tile");
+        shell.grid.tiles.borrow_mut()[tile].animated = true;
+        shell.grid.band.set(crate::grid::layout::Band { first: 0, last: 1 });
+        let gif = animated_gif(&shell);
+        shell
+            .grid
+            .images
+            .borrow_mut()
+            .insert(post.id, gif);
+        assert!(animated_image_visible(&shell), "an animated thumb in the band pumps");
+        shell.grid.band.set(crate::grid::layout::Band { first: 1, last: 2 });
+        assert!(!animated_image_visible(&shell), "scrolled out of the band");
     }
 }

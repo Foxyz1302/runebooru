@@ -32,6 +32,7 @@ pub(crate) struct FrameStats {
     /// (whose host never fires the hook).
     pub(crate) samples: std::collections::VecDeque<f64>,
     pub(crate) last_poll_now: f64,
+    pub(crate) last_publish_now: f64,
 }
 
 impl FrameStats {
@@ -129,6 +130,7 @@ impl HudAccumulator {
             enabled: true,
             samples: self.samples.iter().rev().take(90).rev().copied().collect(),
             last_poll_now: 0.0,
+            last_publish_now: 0.0,
         })
     }
 
@@ -242,11 +244,13 @@ pub(crate) fn set_enabled(enabled: bool) {
 /// records inter-poll intervals into `stats` so the HUD graph/percentiles
 /// work there too. Call once per poll with the runtime clock (`now`, seconds).
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-pub(crate) fn note_poll_frame(stats: &mut FrameStats, now: f64) {
+pub(crate) fn note_poll_frame(stats: &mut FrameStats, now: f64) -> bool {
+    let mut recorded = false;
     if stats.last_poll_now > 0.0 {
         let dt_ms = (now - stats.last_poll_now) * 1000.0;
         // Ignore idle gaps (screen-off, long wake timers): they are not frames.
         if (1.0..100.0).contains(&dt_ms) {
+            recorded = true;
             if stats.samples.len() >= 90 {
                 stats.samples.pop_front();
             }
@@ -266,6 +270,25 @@ pub(crate) fn note_poll_frame(stats: &mut FrameStats, now: f64) {
         }
     }
     stats.last_poll_now = now;
+    recorded
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn take_poll_publish(stats: &mut FrameStats, now: f64) -> bool {
+    if now - stats.last_publish_now >= CADENCE_MS / 1000.0 {
+        stats.last_publish_now = now;
+        true
+    } else {
+        false
+    }
+}
+
+pub(crate) fn wants_frame_pump(
+    hud_on: bool,
+    loading_spinner_visible: bool,
+    animated_image_visible: bool,
+) -> bool {
+    hud_on || loading_spinner_visible || animated_image_visible
 }
 
 /// `AppHandle::update_if` body: publishes only when the HUD is on and the
@@ -283,4 +306,35 @@ pub(crate) fn commit(shell: &mut super::Shell, stats: FrameStats) -> bool {
     }
     shell.ui.frame_stats = stats;
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_pump_only_for_hud_spinner_or_animation() {
+        assert!(!wants_frame_pump(false, false, false));
+        assert!(wants_frame_pump(true, false, false));
+        assert!(wants_frame_pump(false, true, false));
+        assert!(wants_frame_pump(false, false, true));
+        assert!(wants_frame_pump(true, true, true));
+    }
+
+    #[test]
+    fn poll_sampler_records_display_rate_frames_and_throttles_publish() {
+        let mut stats = FrameStats::default();
+        assert!(!note_poll_frame(&mut stats, 1.0), "the first poll only primes");
+        assert!(note_poll_frame(&mut stats, 1.0 + 1.0 / 120.0));
+        assert_eq!(stats.frames, 1);
+        assert!(stats.enabled);
+        assert!(!note_poll_frame(&mut stats, 11.0), "an idle gap is not a frame");
+        assert_eq!(stats.frames, 1);
+
+        let mut stats = FrameStats::default();
+        assert!(!take_poll_publish(&mut stats, 0.1));
+        assert!(take_poll_publish(&mut stats, 0.25));
+        assert!(!take_poll_publish(&mut stats, 0.4));
+        assert!(take_poll_publish(&mut stats, 0.5));
+    }
 }
