@@ -123,8 +123,12 @@ Source-only repo for now; no releases yet.
   scale composites on the GPU layer instead of re-encoding subtrees per
   frame — measured enter frames drop to the ~8 ms idle baseline after the
   first few (was 35-48 ms sustained on `53432e17f`, upstream #5572).
-  Dismiss keeps its travelled offset into the close so the slide continues
-  off-screen. Do not put `.modal()` on the detail root: it shrinks its
+  The grid root carries the matching exit fade and the detail root fill is
+  opaque, so pages blend instead of flashing clear color. Dismiss keeps its
+  travelled offset into the close so the slide continues off-screen; while
+  dismissing, the ambient upscale, neighbour slots and slot clip unmount
+  (drag frames ~10-11 ms vs 15-29 ms with them). Do not put `.modal()` on
+  the detail root: it shrinks its
   presented rect.
 - Detail preloads full media for neighbours within `preload_neighbors`
   (Settings slider, default 1, 0-5) through the download registry without
