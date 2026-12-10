@@ -8,7 +8,7 @@ use rune::{El, Image, SurfaceFit, col, el, row, text};
 use crate::detail::zoom::{Rect, Size};
 use crate::model::DownloadProgress;
 use crate::state::{Shell, VideoState};
-use crate::view::controls::{icon_text, icons, progress_bar};
+use crate::view::controls::{icon_text, icons};
 
 fn detail_image_el(post_id: PostId, bounds: Rect, image: &Image) -> El {
     el().key(format!("detail-image-{post_id}"))
@@ -161,6 +161,7 @@ pub(crate) fn loading_slot(
     label: &str,
     progress: Option<DownloadProgress>,
 ) -> El {
+    let bounds = shell.detail.zoom.image_bounds();
     let mut view = col()
         .key(format!("detail-loading-{}", post.id))
         .w_full()
@@ -168,7 +169,6 @@ pub(crate) fn loading_slot(
         .justify_center()
         .items_center();
     if let Some(preview) = detail_preview(shell, post) {
-        let bounds = shell.detail.zoom.image_bounds();
         view = view.child(
             el().absolute(bounds.x, bounds.y)
                 .size(bounds.width, bounds.height)
@@ -181,37 +181,61 @@ pub(crate) fn loading_slot(
         .filter(|total| *total > 0)
         .map(|total| {
             progress
-                .map(|p| p.done as f32 / total as f32)
+                .map(|p| (p.done as f32 / total as f32).clamp(0.0, 1.0))
                 .unwrap_or(0.0)
         });
     let show_loader = label.contains("loading")
         || label.contains("buffering")
         || label.contains("decoding");
-    let mut card = col()
-        .padding(14.0)
-        .radius(10.0)
+    // Unobtrusive loading UI: a small status chip at the image's bottom-left
+    // and (for downloads) a hairline progress bar along the image's bottom
+    // edge, instead of a centered dialog over the poster.
+    let chip_text = match (fraction, progress) {
+        (Some(fraction), Some(progress)) => format!(
+            "{} · {:.0}%",
+            crate::util::format::format_bytes(progress.done),
+            fraction * 100.0
+        ),
+        _ => label.to_owned(),
+    };
+    let mut chip = row()
         .gap(8.0)
-        .fill(theme.card)
-        .child(
-            row()
-                .gap(8.0)
-                .items_center()
-                .child(if show_loader {
-                    icon_text(icons::LOADER, 16.0, theme.text_secondary)
-                        .looping(rune::LoopSpec::rotation(1.0))
-                } else {
-                    el().size(0.0, 0.0)
-                })
+        .items_center()
+        .px(10.0)
+        .py(6.0)
+        .radius(8.0)
+        .fill(theme.card.alpha(0.88));
+    if show_loader {
+        chip = chip.child(
+            icon_text(icons::LOADER, 16.0, theme.text_secondary)
+                .looping(rune::LoopSpec::rotation(1.0).fps(24.0)),
+        );
+    }
+    chip = chip.child(
+        text(chip_text)
+            .font(type_::LABEL)
+            .color(theme.text_secondary),
+    );
+    view = view.child(
+        chip.absolute(bounds.x + 12.0, bounds.y + bounds.height - 44.0),
+    );
+    if let Some(fraction) = fraction {
+        view = view.child(
+            el().absolute(bounds.x, bounds.y + bounds.height - 4.0)
+                .w(bounds.width)
+                .h(4.0)
+                .radius(2.0)
+                .clip_rounded(2.0)
+                .fill(theme.control_track.alpha(0.6))
+                .a11y_hidden()
                 .child(
-                    text(label.to_owned())
-                        .font(type_::LABEL)
-                        .color(theme.text_secondary),
+                    el().w(bounds.width * fraction)
+                        .h_full()
+                        .fill(tok::accent(0, true)),
                 ),
         );
-    if let Some(fraction) = fraction {
-        card = card.child(el().w(240.0).child(progress_bar(fraction, theme)));
     }
-    view.child(card)
+    view
 }
 
 pub(crate) fn detail_neighbor(shell: &Shell, theme: &tok::Theme, post: &Post) -> El {

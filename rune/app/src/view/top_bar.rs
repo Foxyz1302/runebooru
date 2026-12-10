@@ -1,7 +1,7 @@
 //! Floating search capsule above the grid: compact, medium and wide layouts.
 
 use rune::tok::{self, type_};
-use rune::{El, col, el, row, text, text_input};
+use rune::{El, Tx, col, el, row, text, text_input};
 
 use crate::state::Shell;
 
@@ -90,7 +90,10 @@ pub(crate) fn top_bar(
                     .fill(theme.control_track)
                     .single_line()
                     .on_edit(|s: &mut Shell| &mut s.query)
-                    .on_submit(|s: &mut Shell, _| s.submit()),
+                    .on_submit(|s: &mut Shell, tx: &mut Tx| {
+                        s.submit();
+                        tx.blur();
+                    }),
             )
             .child(icon_chip("search", icons::SEARCH, "Search", false, theme, |s| {
                 s.submit()
@@ -129,7 +132,10 @@ pub(crate) fn top_bar(
                     .fill(theme.control_track)
                     .single_line()
                     .on_edit(|s: &mut Shell| &mut s.query)
-                    .on_submit(|s: &mut Shell, _| s.submit()),
+                    .on_submit(|s: &mut Shell, tx: &mut Tx| {
+                        s.submit();
+                        tx.blur();
+                    }),
             )
             .child(icon_chip("search", icons::SEARCH, "Search", false, theme, |s| {
                 s.submit()
@@ -154,7 +160,10 @@ pub(crate) fn top_bar(
             .fill(theme.control_track)
             .single_line()
             .on_edit(|s: &mut Shell| &mut s.query)
-            .on_submit(|s: &mut Shell, _| s.submit());
+            .on_submit(|s: &mut Shell, tx: &mut Tx| {
+                s.submit();
+                tx.blur();
+            });
         let status_text = if busy.is_empty() { status } else { busy };
         capsule = capsule
             .child(text("leafbooru").font(type_::TITLE).color(theme.text))
@@ -170,10 +179,13 @@ pub(crate) fn top_bar(
         } else {
             capsule = capsule.child(
                 text(status_text.to_owned())
+                    .key("topbar-status")
                     .font(type_::MONO_CAPTION)
                     .color(theme.text_secondary)
-                    .max_w((capsule_w * 0.34).max(120.0))
-                    .truncate(),
+                    .w((capsule_w * 0.34).max(120.0))
+                    .truncate()
+                    .enter_in_instant()
+                    .transition(rune::Transition::none()),
             );
         }
         capsule = capsule

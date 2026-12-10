@@ -35,6 +35,8 @@ pub(crate) fn footer(shell: &Shell, theme: &tok::Theme) -> Option<El> {
     };
     let mut row = row()
         .key("end-footer")
+        .enter_in_instant()
+        .transition(rune::Transition::none())
         .w_full()
         .h(34.0)
         .gap(10.0)

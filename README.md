@@ -15,8 +15,10 @@ Status: source-only for now; no releases yet. Android is the primary target
 desktop runs the same app shell. 1080p60 and 4K60 landscape video are smooth
 on the pinned Rune rev (direct-sampled AHB import, upstream #5300);
 full-height portrait rendering stays capped at 1080p (see `AGENTS.md`).
-Detail uses unified tap-to-hide chrome with Lucide icon controls, a
-fullscreen orientation toggle, and immersive system UI.
+Detail uses unified tap-to-hide chrome (debounced so double-taps don't flicker
+it; video double-tap thirds seek ±10 s / toggle playback) with Lucide icon
+controls, a fullscreen orientation toggle, immersive system UI, and an
+optional in-app perf HUD (frame graph + video stats).
 
 ## Building
 

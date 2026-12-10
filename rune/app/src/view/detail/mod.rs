@@ -84,6 +84,9 @@ pub(crate) fn detail_view(shell: &Shell, cx: &mut Cx<Shell>, theme: &tok::Theme)
     for chrome in detail_chrome(shell, theme, [top, right, bottom, left]) {
         root = root.child(chrome);
     }
+    if let Some(hud) = super::hud_overlay(shell, theme, [top, right, bottom, left], 54.0) {
+        root = root.child(hud);
+    }
     if shell.detail.sheet
         && let Some(sheet) = detail_sheet(shell, theme, [top, right, bottom, left])
     {

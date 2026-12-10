@@ -79,6 +79,17 @@ pub(crate) struct DetailState {
     /// Set when a drag release hands off to the pager; the resulting swipe
     /// page change resets zoom (chevron/keyboard steps keep it).
     pub(crate) reset_zoom_on_page_change: bool,
+    /// Pending tap-to-toggle: fires after the double-tap window unless a
+    /// second tap (double-tap) cancels it.
+    pub(crate) chrome_toggle_at: Option<f64>,
+    pub(crate) chrome_toggle_to: bool,
+    /// When the delayed tap-toggle last fired and the visibility it found:
+    /// a slow double-tap (past the 260 ms debounce, inside Rune's 500 ms
+    /// double-click window) restores this, so the double-tap leaves
+    /// chrome untouched.
+    pub(crate) chrome_toggle_fired: Option<(f64, bool)>,
+    /// Preformatted 1 Hz video stats line for the debug HUD.
+    pub(crate) video_stats: String,
     /// Video fullscreen toggle (Android: orientation lock; desktop: window
     /// fullscreen). Reset with the video session.
     pub(crate) video_fullscreen: bool,
@@ -128,6 +139,10 @@ impl Default for DetailState {
             chrome_dirty: false,
             chrome_was_visible_at_drag_start: true,
             reset_zoom_on_page_change: false,
+            chrome_toggle_at: None,
+            chrome_toggle_to: true,
+            chrome_toggle_fired: None,
+            video_stats: String::new(),
             video_fullscreen: false,
             sheet: false,
             pager_handoff: false,
@@ -148,6 +163,8 @@ impl Shell {
         self.grid.saved_grid_offset = self.grid.offset.get();
         self.detail.index = index.min(count - 1);
         self.detail.pager_handoff = false;
+        self.detail.chrome_toggle_at = None;
+        self.detail.chrome_toggle_fired = None;
         self.detail.dismiss.reset();
         self.detail.ambient.clear();
         self.detail.zoom.reset();

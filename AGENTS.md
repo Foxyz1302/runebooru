@@ -21,7 +21,7 @@ Source-only repo for now; no releases yet.
 
 ## Commands
 
-- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (176).
+- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (182).
 - Desktop: `cargo run --manifest-path rune/Cargo.toml --release -p rune-leafbooru`
   (needs system libmpv).
 - Android APK: fetch a Rune worktree at the pin, then
@@ -44,7 +44,23 @@ Source-only repo for now; no releases yet.
   playing video (paused/ended/failed/opening keep it), and it fades via
   `transition_opacity_motion` on every chrome element. System bars are hidden
   (immersive) only while in detail; the video fullscreen chip locks activity
-  orientation to the video aspect (desktop: window fullscreen via Tx).
+  orientation to the video aspect (desktop: window fullscreen via Tx). The tap
+  toggle is debounced 260 ms (`chrome_toggle_at`, fired in `poll_video`): a
+  second press cancels it on `Down`, `double_press` cancels it too, and a slow
+  double-tap inside Rune's 500 ms window restores the pre-toggle visibility
+  (`chrome_toggle_fired`) — double-taps must not flicker chrome. Pan, paging
+  and pinch never resurrect hidden chrome. On video, double-tap thirds are
+  left −10 s / centre play-pause / right +10 s; on images double-tap zooms.
+- Loading UI in detail is unobtrusive: poster preview at the contained rect, a
+  small bottom-left status chip (spinner `LoopSpec::rotation(1.0).fps(24.0)`,
+  `bytes · %` for downloads) and a hairline progress bar on the image's bottom
+  edge — no centred dialog.
+- Debug HUD (`settings.perf_hud`, `view::hud_overlay` on grid and detail):
+  frame graph + p50/p95 line plus thumb stats, or the video stats line while
+  playing (`VideoSession::stats_line`: codec · hwdec · sizes · fps · vo/dec
+  drops · pushes). Desktop samples come from `App::on_frame_encoded`; the
+  Android host never fires it, so poll intervals are sampled instead
+  (`state::hud::note_poll_frame` from `poll`, accepting 1-100 ms).
 - Icons are Lucide glyphs from the bundled subset font
   (`rune/app/assets/lucide.ttf`, registered via `AppSpec::fonts`, family
   `"lucide"`); glyph constants and `icon_chip`/`icon_text_chip` helpers live in

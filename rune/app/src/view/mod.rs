@@ -25,6 +25,82 @@ pub(super) fn root_fill(bg: rune::Color) -> rune::Color {
     if cfg!(target_os = "android") { bg.alpha(0.0) } else { bg }
 }
 
+/// Debug HUD overlay (graph + frame/thumb/video lines), shown on both pages
+/// while `settings.perf_hud` is on. Frame samples come from
+/// `on_frame_encoded` on desktop and poll timing on Android.
+pub(crate) fn hud_overlay(
+    shell: &Shell,
+    theme: &tok::Theme,
+    safe: [f32; 4],
+    top_pad: f32,
+) -> Option<El> {
+    let perf_hud = shell.model().is_some_and(|model| {
+        model
+            .settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .perf_hud
+    });
+    if !perf_hud {
+        return None;
+    }
+    let [top, _, _, left] = safe;
+    let stats = &shell.ui.frame_stats;
+    let mut overlay = col()
+        .key("hud-overlay")
+        .absolute(left + 12.0, top + top_pad)
+        .w(320.0)
+        .padding(8.0)
+        .gap(4.0)
+        .radius(10.0)
+        .fill(theme.card.alpha(0.92))
+        .child(
+            text(stats.line())
+                .font(type_::MONO_CAPTION)
+                .color(theme.text)
+                .truncate(),
+        );
+    let skip = stats.samples.len().saturating_sub(72);
+    let mut graph = row().h(26.0).gap(1.0).items_end().a11y_hidden();
+    for v in stats.samples.iter().skip(skip) {
+        let h = (v / 33.0 * 26.0).clamp(1.0, 26.0) as f32;
+        graph = graph.child(
+            el().w(3.0)
+                .h(h)
+                .fill(if *v <= 17.0 {
+                    tok::accent(0, true)
+                } else {
+                    tok::accent(2, true)
+                }),
+        );
+    }
+    overlay = overlay.child(graph);
+    let second = if shell.current_video_id().is_some() && !shell.detail.video_stats.is_empty() {
+        shell.detail.video_stats.clone()
+    } else {
+        let thumbs = shell.model().map(|model| model.thumb_stats());
+        match thumbs {
+            Some(stats) => format!(
+                "thumbs {} ready · {} pending · {} · {:.0} ms",
+                stats.completed,
+                stats.pending,
+                format_bytes(stats.bytes),
+                stats.avg_ms
+            ),
+            None => String::new(),
+        }
+    };
+    if !second.is_empty() {
+        overlay = overlay.child(
+            text(second)
+                .font(type_::MONO_CAPTION)
+                .color(theme.text_secondary)
+                .truncate(),
+        );
+    }
+    Some(overlay)
+}
+
 pub fn view(shell: &Shell, cx: &mut Cx<Shell>) -> El {
     let view_start = std::time::Instant::now();
     let theme = tok::theme(true);
@@ -223,6 +299,9 @@ pub fn view(shell: &Shell, cx: &mut Cx<Shell>) -> El {
         [top, right, bottom, left],
         cx.chrome_insets().trailing,
     ));
+    if let Some(hud) = hud_overlay(shell, &theme, [top, right, bottom, left], 84.0) {
+        root = root.child(hud);
+    }
     if let Some(panel) = settings_panel(shell, &theme, [top, right, bottom, left]) {
         root = root.child(panel);
     }

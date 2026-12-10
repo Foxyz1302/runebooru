@@ -31,6 +31,8 @@ pub struct VideoSession {
     /// (and the property read can block the core, so don't do it).
     cached: bool,
     first_frame_logged: bool,
+    codec: String,
+    hwdec: String,
     native_error: Option<String>,
     sampled_at: Instant,
 }
@@ -150,6 +152,8 @@ impl VideoSession {
             error: None,
             cached: is_stream,
             first_frame_logged: false,
+            codec: String::new(),
+            hwdec: String::new(),
             native_error: None,
             sampled_at: Instant::now(),
         })
@@ -220,6 +224,8 @@ impl VideoSession {
                 "video hwdec {hwdec} codec {codec} surface {}x{}",
                 self.surface_size.0, self.surface_size.1
             );
+            self.codec = codec;
+            self.hwdec = hwdec;
             self.first_frame_logged = true;
         }
         if detail_log() && self.sampled_at.elapsed().as_secs() >= 1 {
@@ -244,6 +250,44 @@ impl VideoSession {
             );
         }
         changed
+    }
+
+    /// One-line playback stats for the debug HUD (read at poll cadence).
+    pub fn stats_line(&self) -> String {
+        let fps = self
+            .engine
+            .get_property::<f64>("estimated-vf-fps")
+            .unwrap_or(0.0);
+        let drops = self
+            .engine
+            .get_property::<i64>("frame-drop-count")
+            .unwrap_or(0);
+        let decoder_drops = self
+            .engine
+            .get_property::<i64>("decoder-frame-drop-count")
+            .unwrap_or(0);
+        let codec = if self.codec.is_empty() {
+            "?"
+        } else {
+            self.codec.as_str()
+        };
+        let hwdec = if self.hwdec.is_empty() {
+            "?"
+        } else {
+            self.hwdec.as_str()
+        };
+        let sizes = if self.size == self.surface_size {
+            format!("{}x{}", self.size.0, self.size.1)
+        } else {
+            format!(
+                "{}x{}→{}x{}",
+                self.size.0, self.size.1, self.surface_size.0, self.surface_size.1
+            )
+        };
+        format!(
+            "{codec} {hwdec} {sizes} {fps:.0}fps vo{drops}/dec{decoder_drops} push{}",
+            leafbooru_video_android::pushed_frames()
+        )
     }
 
     pub fn take_error(&mut self) -> Option<String> {

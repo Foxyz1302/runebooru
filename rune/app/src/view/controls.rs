@@ -203,26 +203,6 @@ pub(crate) fn toggle(
         )
 }
 
-pub(crate) fn progress_bar(fraction: f32, theme: &tok::Theme) -> El {
-    let fraction = fraction.clamp(0.0, 1.0);
-    row()
-        .role("progressbar")
-        .label("Progress")
-        .range_value(fraction as f64, 0.0, 1.0)
-        .a11y_value(format!("{:.0}%", fraction * 100.0))
-        .w_full()
-        .h(5.0)
-        .radius(3.0)
-        .clip_rounded(3.0)
-        .fill(theme.control_track)
-        .child(
-            el().grow(fraction.max(0.0001))
-                .h_full()
-                .fill(tok::accent(0, true)),
-        )
-        .child(el().grow((1.0 - fraction).max(0.0001)).h_full())
-}
-
 pub(crate) fn action_chip(
     key: &str,
     label: &str,

@@ -808,8 +808,9 @@ error/retry and auto-hide. A compact speed chip cycles 0.5/1/1.5/2× and is
 session-only (reset to 1.0 on a post change). For local files (`cache=no`) mpv
 has no cached extent, so only the played track shows; the cached extent is read
 for streams. The uosc band/hover tips, playback lab, fullscreen button (the
-detail page is already full-window), mobile volume slider and double-tap-thirds
-seek were deliberately not copied.
+detail page is already full-window) and the mobile volume slider were
+deliberately not copied; double-tap-thirds seek is implemented instead
+(see 10.6).
 
 ### 10.5 Unverified / follow-ups
 
@@ -858,3 +859,18 @@ seek were deliberately not copied.
   [#5254](https://github.com/anomalyco/rune/issues/5254) / #5300. `vo=mediacodec_embed`
   was tested and rejected (native-size vendor YUV AHBs). Audio, HEVC/AV1 and background
   lifecycle still need device tests.
+- **Detail gestures + HUD (2026-12-10):** video double-tap thirds implemented
+  (left −10 s, centre play/pause, right +10 s; images still zoom), device-verified
+  on the fixture clip via its burnt-in timecode and the time labels. The
+  tap-to-toggle chrome debounce (260 ms, pending in `poll_video`) cancels on the
+  next press-down and in `double_press`; a slow double-tap inside Rune's 500 ms
+  window restores the pre-toggle visibility, so double-taps never flicker
+  chrome. Pan/pinch no longer resurrect hidden chrome. A tap mid-settle snaps
+  the pager to its target page instead of freezing between posts. Loading UI is
+  a poster + bottom-left chip (24 fps spinner) + bottom-edge progress hairline.
+  The debug HUD overlay now also renders on Android detail: `stats_line()`
+  shows codec · hwdec · sizes · fps · vo/dec drops · pushes, sampled at poll
+  cadence (`note_poll_frame`, 1-100 ms intervals; the host never fires
+  `on_frame_encoded`). Idle-ramp re-check: after 20 s idle on the grid the
+  first fling frames measure 9.68/12.02 ms p50/p95 with no ramp spike in the
+  graph (idle poll cadence itself drops to ~60 Hz while static).

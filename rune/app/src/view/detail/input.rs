@@ -1,5 +1,7 @@
 //! Detail input handlers: layout, drag, magnify, wheel and double-press.
 
+use std::time::Duration;
+
 use rune::{Drag, MagnifyEvent, Phase, Tx, WheelEvent};
 
 use crate::detail::dismiss::DismissPhase;
@@ -17,6 +19,9 @@ const DISMISS_VELOCITY: f32 = 1200.0;
 /// pager's own axis lock is stricter still, so a drag it treats as horizontal
 /// never dismisses here either.
 const DISMISS_VERTICAL_RATIO: f32 = 1.5;
+/// A single tap toggles chrome only after this window, so a double-tap
+/// (zoom / seek / play-toggle) is not preceded by a chrome flicker.
+const DOUBLE_TAP_WINDOW_SECS: f64 = 0.26;
 
 pub(crate) fn on_layout(s: &mut Shell, rect: [f32; 4]) {
     if detail_log() {
@@ -48,6 +53,9 @@ pub(crate) fn drag(s: &mut Shell, drag: &mut Drag, tx: &mut Tx) {
     let height = s.detail.height.max(1.0);
     match drag.phase {
         Phase::Down => {
+            // A new press owns the gesture: cancel a pending tap-toggle so
+            // it cannot fire mid-pan, or ahead of this press's double-tap.
+            s.detail.chrome_toggle_at = None;
             s.detail.chrome_was_visible_at_drag_start = s.detail.chrome_visible;
             s.detail.reset_zoom_on_page_change = false;
             s.detail.drag_last = [drag.x, drag.y];
@@ -55,6 +63,13 @@ pub(crate) fn drag(s: &mut Shell, drag: &mut Drag, tx: &mut Tx) {
             s.detail.drag_tracker.push(drag.start_x, drag.start_y, now);
             s.detail.pager_handoff = false;
             s.detail.zoom.stop_pan();
+            // A tap mid-settle finishes the transition first; beginning a
+            // drag from a fractional page would freeze the pager between
+            // posts (cancel settles back to the fractional start page).
+            if s.detail.pager.is_animating() {
+                let target = s.detail.pager.target_page();
+                s.detail.pager.jump_to(target);
+            }
             let dismissible = !s.detail.sheet && !s.detail.zoom.is_zoomed();
             s.detail.dismiss.begin(height, dismissible);
             if !s.detail.zoom.is_zoomed() {
@@ -64,7 +79,7 @@ pub(crate) fn drag(s: &mut Shell, drag: &mut Drag, tx: &mut Tx) {
             }
         }
         Phase::Move => {
-            s.note_video_activity();
+            // Panning/paging must not resurrect hidden chrome.
             let dx = drag.x - s.detail.drag_last[0];
             let dy = drag.y - s.detail.drag_last[1];
             s.detail.drag_tracker.push(drag.x, drag.y, now);
@@ -113,12 +128,19 @@ pub(crate) fn drag(s: &mut Shell, drag: &mut Drag, tx: &mut Tx) {
                 } else {
                     s.detail.zoom.stop_pan();
                 }
-                s.set_detail_chrome_visible(!s.detail.chrome_was_visible_at_drag_start);
+                if s.detail.chrome_toggle_at.is_some() {
+                    // Second tap of a double-tap: cancel the pending toggle;
+                    // the double-press handler owns this gesture.
+                    s.detail.chrome_toggle_at = None;
+                } else {
+                    s.detail.chrome_toggle_at = Some(now + DOUBLE_TAP_WINDOW_SECS);
+                    s.detail.chrome_toggle_to = !s.detail.chrome_was_visible_at_drag_start;
+                    tx.wake_after(Duration::from_secs_f64(DOUBLE_TAP_WINDOW_SECS));
+                }
                 s.detail.pager_handoff = false;
                 tx.request_poll();
                 return;
             }
-            s.note_video_activity();
             s.detail.drag_tracker.push(drag.x, drag.y, now);
             let velocity = s.detail.drag_tracker.velocity();
             if drag.cancelled() {
@@ -193,7 +215,7 @@ fn dismisses(s: &Shell, drag: &Drag, velocity_y: f32) -> bool {
 }
 
 pub(crate) fn magnify(s: &mut Shell, ev: MagnifyEvent, tx: &mut Tx) -> bool {
-    s.note_video_activity();
+    // Pinching must not resurrect hidden chrome.
     let center = Point::new(ev.x, ev.y);
     match ev.phase {
         rune::GesturePhase::Began => {
@@ -239,12 +261,52 @@ pub(crate) fn wheel(s: &mut Shell, ev: WheelEvent, tx: &mut Tx) -> bool {
     true
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VideoDoubleTapZone {
+    Left,
+    Middle,
+    Right,
+}
+
+fn video_double_tap_zone(x: f32, width: f32) -> VideoDoubleTapZone {
+    let width = width.max(1.0);
+    if x < width / 3.0 {
+        VideoDoubleTapZone::Left
+    } else if x > width * 2.0 / 3.0 {
+        VideoDoubleTapZone::Right
+    } else {
+        VideoDoubleTapZone::Middle
+    }
+}
+
 pub(crate) fn double_press(s: &mut Shell, tx: &mut Tx) {
-    s.note_video_activity();
+    // A double-tap owns the gesture: cancel any pending tap-to-toggle so
+    // chrome does not flicker around zoom/seek actions.
+    s.detail.chrome_toggle_at = None;
+    // A slow double-tap may land after that toggle already fired (the
+    // 260 ms debounce is shorter than Rune's 500 ms double-click window):
+    // restore the visibility the first tap found, so the double-tap
+    // itself leaves chrome untouched.
+    if let Some((fired_at, before)) = s.detail.chrome_toggle_fired
+        && s.ui.now - fired_at < 0.55
+        && s.detail.chrome_visible != before
+    {
+        s.set_detail_chrome_visible(before);
+    }
+    s.detail.chrome_toggle_fired = None;
     let point = tx
         .press_point()
         .map(|press| Point::new(press.x, press.y))
         .unwrap_or_else(|| Point::new(s.detail.width * 0.5, s.detail.height * 0.5));
+    if s.current_video_id().is_some() {
+        match video_double_tap_zone(point.x, s.detail.width) {
+            VideoDoubleTapZone::Left => s.seek_video(-10.0),
+            VideoDoubleTapZone::Right => s.seek_video(10.0),
+            VideoDoubleTapZone::Middle => s.toggle_video_pause(),
+        }
+        tx.request_poll();
+        return;
+    }
     if s.detail.zoom.double_tap(point, s.ui.reduced_motion.get()) {
         tx.request_poll();
     }
@@ -321,15 +383,64 @@ mod tests {
         rt.pointer_down(640.0, 400.0);
         rt.pointer_up(640.0, 400.0);
         rt.frame(0.0);
-        assert!(!rt.state.detail.chrome_visible, "a clean tap hides chrome");
+        assert!(
+            rt.state.detail.chrome_visible,
+            "a tap arms the toggle but waits out the double-tap window"
+        );
+        frame(&mut rt, 20);
+        assert!(!rt.state.detail.chrome_visible, "the delayed tap hides chrome");
         frame(&mut rt, 30);
         assert!(rt.find("detail-back").is_none(), "chrome unmounts after fade");
 
         rt.pointer_down(640.0, 400.0);
         rt.pointer_up(640.0, 400.0);
         rt.frame(0.0);
+        frame(&mut rt, 20);
         assert!(rt.state.detail.chrome_visible, "a second tap shows chrome again");
         assert!(rt.find("detail-back").is_some());
+    }
+
+    #[test]
+    fn slow_double_tap_restores_chrome_it_toggled() {
+        let env = TestEnv::new("slow-double-tap");
+        let mut shell = env.shell_with_posts(20);
+        shell.open_detail(0);
+        shell.detail.requests.clear();
+        let mut rt = Runtime::new(shell, view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.poll = Some(crate::app::poll);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        // First tap: the delayed toggle fires at 260 ms.
+        rt.pointer_down(640.0, 400.0);
+        rt.pointer_up(640.0, 400.0);
+        rt.frame(0.0);
+        frame(&mut rt, 20);
+        assert!(
+            !rt.state.detail.chrome_visible,
+            "the first tap hid chrome after the debounce"
+        );
+
+        // Second tap lands inside Rune's 500 ms double-click window but
+        // after the debounce: it is a double-tap (zoom), and it must put
+        // chrome back instead of leaving the toggle behind.
+        rt.pointer_down(640.0, 400.0);
+        rt.pointer_up(640.0, 400.0);
+        rt.frame(0.0);
+        assert!(
+            rt.state.detail.chrome_visible,
+            "the double-tap restored the chrome the first tap found"
+        );
+        frame(&mut rt, 20);
+        assert!(
+            rt.state.detail.chrome_visible,
+            "no pending toggle fires after the double-tap"
+        );
+        assert!(
+            rt.state.detail.zoom.scale() > 1.0,
+            "the second tap still counted as a double-tap zoom, got {}",
+            rt.state.detail.zoom.scale()
+        );
     }
 
     #[test]
@@ -731,6 +842,17 @@ mod tests {
             (rt.state.detail.zoom.scale() - 1.0).abs() < 1e-3,
             "a handed-off swipe page change resets the zoom"
         );
+    }
+
+    #[test]
+    fn video_double_tap_zones_split_thirds() {
+        assert_eq!(video_double_tap_zone(0.0, 900.0), VideoDoubleTapZone::Left);
+        assert_eq!(video_double_tap_zone(299.0, 900.0), VideoDoubleTapZone::Left);
+        assert_eq!(video_double_tap_zone(300.0, 900.0), VideoDoubleTapZone::Middle);
+        assert_eq!(video_double_tap_zone(450.0, 900.0), VideoDoubleTapZone::Middle);
+        assert_eq!(video_double_tap_zone(600.0, 900.0), VideoDoubleTapZone::Middle);
+        assert_eq!(video_double_tap_zone(601.0, 900.0), VideoDoubleTapZone::Right);
+        assert_eq!(video_double_tap_zone(900.0, 900.0), VideoDoubleTapZone::Right);
     }
 
     #[test]

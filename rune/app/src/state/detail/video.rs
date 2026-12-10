@@ -65,6 +65,9 @@ impl Shell {
         self.detail.chrome_visible = true;
         self.detail.chrome_deadline = None;
         self.detail.chrome_dirty = false;
+        self.detail.chrome_toggle_at = None;
+        self.detail.chrome_toggle_fired = None;
+        self.detail.video_stats.clear();
         if self.detail.video_fullscreen {
             self.detail.video_fullscreen = false;
             crate::detail::video::set_video_orientation(-1);
@@ -509,6 +512,16 @@ impl Shell {
     /// needs. Paused/ended/failed return without scheduling a wake.
     pub(crate) fn poll_video(&mut self, now: f64, tx: &mut Tx) -> bool {
         let mut changed = std::mem::take(&mut self.detail.chrome_dirty);
+        if let Some(at) = self.detail.chrome_toggle_at
+            && now >= at
+        {
+            self.detail.chrome_toggle_at = None;
+            let to = self.detail.chrome_toggle_to;
+            let before = self.detail.chrome_visible;
+            self.detail.chrome_toggle_fired = Some((now, before));
+            self.set_detail_chrome_visible(to);
+            changed = true;
+        }
         if let VideoState::Opening { request, id } = self.detail.video_state {
             let waited = self.detail.video_wait_started;
             if waited > 0.0 && now - waited >= VIDEO_OPEN_TIMEOUT_SECS {
@@ -542,6 +555,7 @@ impl Shell {
         let mut sample = None;
         let mut ended = None;
         let mut session_error = None;
+        let mut stats_sample = None;
         if let Some((id, session)) = &mut self.detail.video
             && current == Some(*id)
         {
@@ -564,7 +578,15 @@ impl Shell {
                     session.buffered().unwrap_or(last_buffered),
                     session.buffering(),
                 ));
+                stats_sample = Some(session.stats_line());
             }
+        }
+
+        if let Some(stats) = stats_sample
+            && self.detail.video_stats != stats
+        {
+            self.detail.video_stats = stats;
+            changed = true;
         }
 
         if let Some((position, duration, buffered, buffering)) = sample {

@@ -19,7 +19,7 @@ const SAMPLE_CAP: usize = 240;
 
 /// The last published HUD numbers. `enabled` says the sample was taken while
 /// the HUD was on; a disabled HUD never overwrites it.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct FrameStats {
     pub(crate) p50_ms: f64,
     pub(crate) p95_ms: f64,
@@ -27,6 +27,11 @@ pub(crate) struct FrameStats {
     pub(crate) drops: u64,
     pub(crate) frames: u64,
     pub(crate) enabled: bool,
+    /// Recent frame intervals (ms), oldest first, for the HUD graph.
+    /// Fed by `on_frame_encoded` on desktop and by poll timing on Android
+    /// (whose host never fires the hook).
+    pub(crate) samples: std::collections::VecDeque<f64>,
+    pub(crate) last_poll_now: f64,
 }
 
 impl FrameStats {
@@ -122,6 +127,8 @@ impl HudAccumulator {
             drops: self.drops,
             frames: self.frames,
             enabled: true,
+            samples: self.samples.iter().rev().take(90).rev().copied().collect(),
+            last_poll_now: 0.0,
         })
     }
 
@@ -229,6 +236,36 @@ pub(crate) fn set_enabled(enabled: bool) {
     if let Some(hud) = HUD.get() {
         hud.set_enabled(enabled);
     }
+}
+
+/// Poll-timing sampler for hosts without `on_frame_encoded` (Android):
+/// records inter-poll intervals into `stats` so the HUD graph/percentiles
+/// work there too. Call once per poll with the runtime clock (`now`, seconds).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn note_poll_frame(stats: &mut FrameStats, now: f64) {
+    if stats.last_poll_now > 0.0 {
+        let dt_ms = (now - stats.last_poll_now) * 1000.0;
+        // Ignore idle gaps (screen-off, long wake timers): they are not frames.
+        if (1.0..100.0).contains(&dt_ms) {
+            if stats.samples.len() >= 90 {
+                stats.samples.pop_front();
+            }
+            stats.samples.push_back(dt_ms);
+            stats.frames += 1;
+            stats.enabled = true;
+            let mut sorted: Vec<f64> = stats.samples.iter().copied().collect();
+            sorted.sort_by(f64::total_cmp);
+            let at = |p: f64| sorted[((sorted.len() - 1) as f64 * p).round() as usize];
+            stats.p50_ms = at(0.5);
+            stats.p95_ms = at(0.95);
+            stats.refresh_hz = if stats.p50_ms > 0.0 {
+                1000.0 / stats.p50_ms
+            } else {
+                0.0
+            };
+        }
+    }
+    stats.last_poll_now = now;
 }
 
 /// `AppHandle::update_if` body: publishes only when the HUD is on and the

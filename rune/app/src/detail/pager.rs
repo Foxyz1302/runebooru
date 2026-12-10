@@ -105,6 +105,11 @@ impl Pager {
         self.page.round().max(0.0) as usize
     }
 
+    /// The page the current settle is heading to.
+    pub fn target_page(&self) -> f32 {
+        self.target
+    }
+
     pub fn phase(&self) -> PagerPhase {
         self.phase
     }

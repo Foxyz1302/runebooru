@@ -265,6 +265,37 @@ impl VideoSession {
         self.size
     }
 
+    /// One-line playback stats for the debug HUD (read at poll cadence).
+    pub fn stats_line(&self) -> String {
+        let fps = self
+            .engine
+            .get_property::<f64>("estimated-vf-fps")
+            .unwrap_or(0.0);
+        let drops = self
+            .engine
+            .get_property::<i64>("frame-drop-count")
+            .unwrap_or(0);
+        let decoder_drops = self
+            .engine
+            .get_property::<i64>("decoder-frame-drop-count")
+            .unwrap_or(0);
+        let codec = self
+            .engine
+            .get_property::<String>("video-codec")
+            .unwrap_or_default();
+        let hwdec = self
+            .engine
+            .get_property::<String>("hwdec-current")
+            .unwrap_or_default();
+        format!(
+            "{} {} {}x{} {fps:.0}fps vo{drops}/dec{decoder_drops}",
+            if codec.is_empty() { "?" } else { codec.as_str() },
+            if hwdec.is_empty() { "sw" } else { hwdec.as_str() },
+            self.size.0,
+            self.size.1
+        )
+    }
+
     /// True when a newer frame replaced the handle's contents.
     pub fn poll(&mut self) -> bool {
         use std::sync::atomic::Ordering;

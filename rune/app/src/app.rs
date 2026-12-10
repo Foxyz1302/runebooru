@@ -72,6 +72,16 @@ pub fn poll(shell: &mut Shell, now: f64, tx: &mut Tx) -> bool {
     let poll_start = std::time::Instant::now();
     let frame_dt = now - shell.ui.last_now;
     shell.ui.now = now;
+    #[cfg(target_os = "android")]
+    if shell.model().is_some_and(|model| {
+        model
+            .settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .perf_hud
+    }) {
+        crate::state::hud::note_poll_frame(&mut shell.ui.frame_stats, now);
+    }
 
     if let Some(answer) = shell.tasks.search.take() {
         shell.grid.searching = false;

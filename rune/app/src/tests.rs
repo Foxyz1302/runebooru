@@ -1270,6 +1270,7 @@ fn hud_is_idle_when_disabled() {
         refresh_hz: 60.0,
         drops: 3,
         frames: 10,
+        ..Default::default()
     };
     assert!(
         !crate::state::hud::commit(&mut shell, stats),
@@ -1336,14 +1337,15 @@ fn hud_commits_only_on_change() {
         refresh_hz: 60.0,
         drops: 2,
         frames: 42,
+        ..Default::default()
     };
     assert!(
-        crate::state::hud::commit(&mut shell, stats),
+        crate::state::hud::commit(&mut shell, stats.clone()),
         "a changed sample commits"
     );
     assert_eq!(shell.ui.frame_stats, stats);
     assert!(
-        !crate::state::hud::commit(&mut shell, stats),
+        !crate::state::hud::commit(&mut shell, stats.clone()),
         "the same sample does not commit twice"
     );
     let next = FrameStats { drops: 3, ..stats };
