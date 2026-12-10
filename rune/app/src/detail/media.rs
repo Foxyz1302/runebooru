@@ -25,13 +25,12 @@ pub enum DetailTier {
     Native,
 }
 
-/// Animated media needs native pixels for motion; a static post upgrades to
-/// native only while zoomed. Android never decodes the native tier, so its
-/// animations stay on frame 0 (documented deviation).
+/// Animated media needs native pixels for motion on every platform:
+/// `file_scaled` decodes only the first frame, so Android GIFs froze. A
+/// static post upgrades to native only while zoomed, and never on
+/// Android (the downscaled decode is the perf/memory choice for stills).
 pub fn detail_tier(animated: bool, zoomed: bool) -> DetailTier {
-    if cfg!(target_os = "android") {
-        DetailTier::Display
-    } else if animated || zoomed {
+    if animated || (zoomed && !cfg!(target_os = "android")) {
         DetailTier::Native
     } else {
         DetailTier::Display
@@ -46,7 +45,7 @@ pub fn detail_image(
     tier: DetailTier,
 ) -> Image {
     debug_assert!(
-        !animated || cfg!(target_os = "android") || tier == DetailTier::Native,
+        !animated || tier == DetailTier::Native,
         "animated media must use the native tier to keep motion"
     );
     match tier {
@@ -235,10 +234,14 @@ mod tests {
     #[test]
     fn native_tier_only_when_zoomed() {
         assert_eq!(detail_tier(false, false), DetailTier::Display);
+        assert_eq!(
+            detail_tier(true, false),
+            DetailTier::Native,
+            "animated media keeps motion on every platform"
+        );
         if cfg!(target_os = "android") {
             assert_eq!(detail_tier(false, true), DetailTier::Display);
-            assert_eq!(detail_tier(true, false), DetailTier::Display);
-            assert_eq!(detail_tier(true, true), DetailTier::Display);
+            assert_eq!(detail_tier(true, true), DetailTier::Native);
         } else {
             assert_eq!(detail_tier(false, true), DetailTier::Native);
             assert_eq!(detail_tier(true, false), DetailTier::Native);
