@@ -21,7 +21,7 @@ Source-only repo for now; no releases yet.
 
 ## Commands
 
-- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (201).
+- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (202).
 - Desktop: `cargo run --manifest-path rune/Cargo.toml --release -p rune-leafbooru`
   (needs system libmpv).
 - Android APK: fetch a Rune worktree at the pin, then
@@ -78,9 +78,10 @@ Source-only repo for now; no releases yet.
   drops · pushes). Desktop samples come from `App::on_frame_encoded`; the
   Android host never fires it, so poll intervals are sampled instead
   (`state::hud::note_poll_frame` from `poll`, accepting 1-100 ms, publishing
-  per recorded sample so the graph runs at display rate even idle). The Android
-  host only polls when the app asks: while the HUD is on, a loading spinner is
-  visible, or an animated image is shown, poll ends with
+  per recorded sample). Like GPUI's `on_frame_encoded`, the HUD samples only
+  frames the app draws anyway and freezes when idle — it is not a reason to
+  pump. The Android host only polls when the app asks: while a loading spinner
+  is visible or an animated image is shown, poll ends with
   `tx.wake_after(Duration::ZERO)` (vsync-paced); otherwise the app sleeps.
 - Animated detail images decode the Native tier on every platform
   (`ImageCache::file` keeps motion; `file_scaled` decodes frame 0 only — that

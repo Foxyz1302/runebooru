@@ -271,12 +271,13 @@ pub(crate) fn note_poll_frame(stats: &mut FrameStats, now: f64) -> bool {
     recorded
 }
 
-pub(crate) fn wants_frame_pump(
-    hud_on: bool,
-    loading_spinner_visible: bool,
-    animated_image_visible: bool,
-) -> bool {
-    hud_on || loading_spinner_visible || animated_image_visible
+/// Frames are pumped only for content that is actually changing (spinner,
+/// animated image). The HUD is deliberately not a reason: like GPUI's
+/// `on_frame_encoded`, it samples frames the app draws anyway and freezes
+/// when idle, instead of manufacturing vsync ticks that burn battery and
+/// measure poll intervals rather than presented frames.
+pub(crate) fn wants_frame_pump(loading_spinner_visible: bool, animated_image_visible: bool) -> bool {
+    loading_spinner_visible || animated_image_visible
 }
 
 /// `AppHandle::update_if` body: publishes only when the HUD is on and the
@@ -301,12 +302,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn frame_pump_only_for_hud_spinner_or_animation() {
-        assert!(!wants_frame_pump(false, false, false));
-        assert!(wants_frame_pump(true, false, false));
-        assert!(wants_frame_pump(false, true, false));
-        assert!(wants_frame_pump(false, false, true));
-        assert!(wants_frame_pump(true, true, true));
+    fn frame_pump_only_for_spinner_or_animation() {
+        assert!(!wants_frame_pump(false, false));
+        assert!(wants_frame_pump(true, false));
+        assert!(wants_frame_pump(false, true));
+        assert!(wants_frame_pump(true, true));
     }
 
     #[test]
