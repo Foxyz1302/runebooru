@@ -20,6 +20,15 @@ it; video double-tap thirds seek ±10 s / toggle playback) with Lucide icon
 controls, a fullscreen orientation toggle, immersive system UI, and an
 optional in-app perf HUD (frame graph + video stats).
 
+## Screenshots
+
+Captured from the synthetic fixture source (generated checkerboard posts and
+a test-pattern clip — the repo ships no real-post media):
+
+| Grid + HUD | Image detail | Video detail + HUD |
+| --- | --- | --- |
+| ![Fixture grid](docs/screenshots/grid.jpg) | ![Image detail](docs/screenshots/detail-image.jpg) | ![Video detail](docs/screenshots/detail-video.jpg) |
+
 ## Building
 
 Desktop (Linux; needs a system libmpv for video):
