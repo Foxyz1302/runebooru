@@ -1,0 +1,35 @@
+[package]
+name = "leafbooru-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[features]
+default = ["avif-native"]
+# AVIF *decoding* (Sankaku previews) links the system dav1d through
+# pkg-config. Desktop builds want it; cross-compiled Android builds have no
+# dav1d yet, so they depend on this crate with `default-features = false`.
+avif-native = ["image/avif-native"]
+
+[dependencies]
+thiserror = "2"
+# Same feature set as the workspace `image`, minus `avif-native`, which is
+# exposed as the optional feature above.
+image = { version = "0.25.10", default-features = false, features = [
+    "png",
+    "jpeg",
+    "webp",
+    "gif",
+    "avif",
+] }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "query", "rustls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(target_os = "android")'.dependencies]
+# Rune's Android host never initializes rustls-platform-verifier (it would panic
+# on the first HTTPS request), so Android clients pin Mozilla's roots instead.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+webpki-root-certs = "1"

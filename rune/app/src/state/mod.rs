@@ -1,0 +1,137 @@
+//! Shell root: page router, grouped state structs and the shared constructors.
+
+mod detail;
+mod grid;
+mod grid_keys;
+pub(crate) mod hud;
+mod settings;
+pub(crate) mod tasks;
+
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use rune::{TextEdit, Waker};
+
+use crate::grid::layout::{self, GridMode, GridSpec};
+use crate::model::AppModel;
+use hud::FrameStats;
+
+use detail::DetailState;
+pub(crate) use detail::VideoState;
+use grid::GridState;
+pub(crate) use settings::AuthPhase;
+use settings::SettingsState;
+use tasks::Tasks;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Page {
+    Grid,
+    Detail,
+}
+
+pub(crate) struct UiState {
+    pub(crate) waker: Option<Waker>,
+    pub(crate) scale: Rc<Cell<f32>>,
+    /// Set by `view` from the host preference or the explicit env override.
+    pub(crate) reduced_motion: Cell<bool>,
+    /// Own-frame window controls reserved at the top of the detail page.
+    pub(crate) chrome_leading: Cell<f32>,
+    pub(crate) chrome_trailing: Cell<f32>,
+    /// Top system inset; the grid viewport starts at the window top, so this
+    /// joins `BAR_SPACE` in the tile layout instead of padding the root.
+    pub(crate) safe_top: Cell<f32>,
+    /// Bottom system inset kept as scrollable content padding while the grid
+    /// draws under the navigation bar.
+    pub(crate) safe_bottom: Cell<f32>,
+    pub(crate) status: String,
+    /// Last 4 Hz frame sample; drawn only while `settings.perf_hud` is on.
+    pub(crate) frame_stats: FrameStats,
+    pub(crate) now: f64,
+    pub(crate) last_now: f64,
+    /// Set by the first `on_ready`; startup work runs once, after frame 1.
+    pub(crate) started: bool,
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        Self {
+            waker: None,
+            scale: Rc::new(Cell::new(1.0)),
+            reduced_motion: Cell::new(false),
+            chrome_leading: Cell::new(0.0),
+            chrome_trailing: Cell::new(0.0),
+            safe_top: Cell::new(0.0),
+            safe_bottom: Cell::new(0.0),
+            status: String::new(),
+            frame_stats: FrameStats::default(),
+            now: 0.0,
+            last_now: 0.0,
+            started: false,
+        }
+    }
+}
+
+pub struct Shell {
+    pub(crate) model: Result<Arc<AppModel>, String>,
+    pub(crate) page: Page,
+    pub(crate) query: TextEdit,
+    pub(crate) grid: GridState,
+    pub(crate) detail: DetailState,
+    pub(crate) settings: SettingsState,
+    pub(crate) tasks: Tasks,
+    pub(crate) ui: UiState,
+}
+
+impl Shell {
+    pub fn new() -> Self {
+        Self::with_model(AppModel::new().map(Arc::new))
+    }
+
+    pub(crate) fn with_model(model: Result<Arc<AppModel>, String>) -> Self {
+        let (query, mode, spec) = match &model {
+            Ok(model) => {
+                let settings = model
+                    .settings
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let mode = if settings.grid_layout == "justified" {
+                    GridMode::Justified
+                } else {
+                    GridMode::Waterfall
+                };
+                let mut spec = GridSpec::from_settings(
+                    settings.waterfall_tile_width as f32,
+                    settings.justified_row_height as f32,
+                    0.0,
+                );
+                // The grid scrolls under a floating, centred search capsule; the first row
+                // starts below it. `on_layout` adds the top safe inset once it is known.
+                spec.top_inset = layout::BAR_SPACE + layout::TOP_MARGIN;
+                (settings.query, mode, spec)
+            }
+            Err(_) => (String::new(), GridMode::Waterfall, GridSpec::default()),
+        };
+        let drag_scroll = settings::settings_drag_scroll(&model);
+        let query_edit = TextEdit::new(&query);
+        Self {
+            model,
+            page: Page::Grid,
+            query: query_edit,
+            grid: GridState::new(spec, mode, query, drag_scroll),
+            detail: DetailState::default(),
+            settings: SettingsState::default(),
+            tasks: Tasks::default(),
+            ui: UiState::default(),
+        }
+    }
+
+    pub(crate) fn model(&self) -> Option<&Arc<AppModel>> {
+        self.model.as_ref().ok()
+    }
+
+    pub(crate) fn post_count(&self) -> usize {
+        self.model().map(|model| model.post_count()).unwrap_or(0)
+    }
+}

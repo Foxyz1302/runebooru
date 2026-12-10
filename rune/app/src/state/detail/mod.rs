@@ -1,0 +1,222 @@
+//! Detail state: pager/zoom, viewport, media maps, video session and sheet flags.
+
+mod ambient;
+mod media;
+mod video;
+
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+
+use leafbooru_core::contain_size;
+use leafbooru_core::models::PostId;
+use rune::Image;
+
+use crate::detail::dismiss::Dismiss;
+use crate::detail::pager::Pager;
+use crate::detail::video::VideoSession;
+use crate::detail::zoom::{Size as ZoomSize, Zoom};
+use ambient::DetailAmbient;
+
+use super::Shell;
+
+pub(crate) use video::VideoState;
+
+pub(crate) struct DetailState {
+    pub(crate) pager: Pager,
+    pub(crate) zoom: Zoom,
+    /// Swipe-up/down dismiss: live offset, spring-back and slide-out.
+    pub(crate) dismiss: Dismiss,
+    /// The page-level 64 px ambient texture and its per-post blur cache.
+    pub(crate) ambient: DetailAmbient,
+    pub(crate) index: usize,
+    pub(crate) width: f32,
+    pub(crate) height: f32,
+    pub(crate) paths: HashMap<PostId, Result<PathBuf, String>>,
+    /// Least-recently used order for [`Self::paths`]; newest at the back.
+    pub(crate) path_order: VecDeque<PostId>,
+    /// Downloaded video files; never decoded as images.
+    pub(crate) video_paths: HashMap<PostId, PathBuf>,
+    pub(crate) images: HashMap<PostId, Image>,
+    /// Least-recently used order for [`Self::images`]; newest at the back.
+    pub(crate) image_order: VecDeque<PostId>,
+    /// Native pixels for the current static post while zoomed.
+    pub(crate) full_image: Option<(PostId, Image)>,
+    pub(crate) full_ready_seen: bool,
+    pub(crate) requests: HashMap<PostId, u64>,
+    pub(crate) next_request: u64,
+    /// The attached session; only the UI thread owns it.
+    pub(crate) video: Option<(PostId, VideoSession)>,
+    /// Identity of the most recent open attempt, kept on failure so a late
+    /// answer can never attach to a different request or post.
+    pub(crate) video_request: Option<(PostId, u64)>,
+    pub(crate) video_next_request: u64,
+    pub(crate) video_state: VideoState,
+    pub(crate) video_error: Option<String>,
+    pub(crate) buffering: bool,
+    /// Committed position/duration label; a sample commits only on a change.
+    pub(crate) video_ui_text: String,
+    /// Last sampled playhead/duration, in seconds, for the scrub bar.
+    pub(crate) video_position: f64,
+    pub(crate) video_duration: f64,
+    /// Cached extent in seconds (0 when a local file has no cache).
+    pub(crate) video_buffered: f64,
+    /// Playback speed for this session; reset to 1.0 on a post change.
+    pub(crate) video_speed: f64,
+    pub(crate) video_sampled_at: f64,
+    /// `ui.last_now` when the current open request was issued; the wait is
+    /// bounded from here so a stream that never opens goes idle.
+    pub(crate) video_wait_started: f64,
+    /// While playing, hide the scrub/control bar after a quiet period.
+    pub(crate) video_chrome_visible: bool,
+    pub(crate) video_chrome_deadline: Option<f64>,
+    /// Set when input revealed a hidden bar; `poll` must report the change.
+    pub(crate) video_chrome_dirty: bool,
+    pub(crate) sheet: bool,
+    /// The current gesture was handed from a zoom pan to the pager; the pager
+    /// owns the rest of it and the zoom must not pan until the finger lifts.
+    pub(crate) pager_handoff: bool,
+    pub(crate) image_ready_seen: bool,
+    pub(crate) drag_last: [f32; 2],
+    pub(crate) drag_tracker: crate::detail::velocity::VelocityTracker,
+}
+
+impl Default for DetailState {
+    fn default() -> Self {
+        Self {
+            pager: Pager::new(),
+            zoom: Zoom::new(),
+            dismiss: Dismiss::default(),
+            ambient: DetailAmbient::default(),
+            index: 0,
+            width: 0.0,
+            height: 0.0,
+            paths: HashMap::new(),
+            path_order: VecDeque::new(),
+            video_paths: HashMap::new(),
+            images: HashMap::new(),
+            image_order: VecDeque::new(),
+            full_image: None,
+            full_ready_seen: false,
+            requests: HashMap::new(),
+            next_request: 1,
+            video: None,
+            video_request: None,
+            video_next_request: 1,
+            video_state: VideoState::Idle,
+            video_error: None,
+            buffering: false,
+            video_ui_text: String::new(),
+            video_position: 0.0,
+            video_duration: 0.0,
+            video_buffered: 0.0,
+            video_speed: 1.0,
+            video_sampled_at: 0.0,
+            video_wait_started: 0.0,
+            video_chrome_visible: true,
+            video_chrome_deadline: None,
+            video_chrome_dirty: false,
+            sheet: false,
+            pager_handoff: false,
+            image_ready_seen: false,
+            drag_last: [0.0; 2],
+            drag_tracker: Default::default(),
+        }
+    }
+}
+
+impl Shell {
+    pub(crate) fn open_detail(&mut self, index: usize) {
+        let count = self.post_count();
+        if count == 0 {
+            return;
+        }
+        self.page = super::Page::Detail;
+        self.grid.saved_grid_offset = self.grid.offset.get();
+        self.detail.index = index.min(count - 1);
+        self.detail.pager_handoff = false;
+        self.detail.dismiss.reset();
+        self.detail.ambient.clear();
+        self.detail.zoom.reset();
+        self.detail.pager.set_count(count);
+        self.detail.pager.set_scale_factor(self.ui.scale.get());
+        self.detail.pager.set_width(self.detail.width.max(1.0));
+        self.detail.pager.jump_to(self.detail.index as f32);
+        self.on_detail_index_changed();
+        self.update_zoom_bounds();
+        self.ensure_detail_media();
+        self.refresh_detail_ambient();
+    }
+
+    pub(crate) fn close_detail(&mut self) {
+        self.page = super::Page::Grid;
+        self.grid.restore_scroll_frames = 3;
+        self.reset_video();
+        self.detail.zoom.reset();
+        self.detail.pager.set_count(0);
+        self.detail.requests.clear();
+        self.detail.images.clear();
+        self.detail.image_order.clear();
+        self.detail.full_image = None;
+        self.detail.full_ready_seen = false;
+        self.detail.paths.clear();
+        self.detail.path_order.clear();
+        self.detail.sheet = false;
+        self.detail.pager_handoff = false;
+        self.detail.dismiss.reset();
+        self.detail.ambient.clear();
+        self.model()
+            .map(|model| model.retain_detail_progress(|_| false));
+    }
+
+    pub(crate) fn step_detail(&mut self, delta: i32) {
+        let count = self.post_count();
+        if count == 0 {
+            return;
+        }
+        let next = (self.detail.pager.current() as i32 + delta).clamp(0, count as i32 - 1);
+        self.jump_detail(next as usize);
+    }
+
+    pub(crate) fn jump_detail(&mut self, index: usize) {
+        let count = self.post_count();
+        if count == 0 {
+            return;
+        }
+        self.detail.pager.jump_to(index.min(count - 1) as f32);
+        self.sync_detail();
+        self.refresh_detail_ambient();
+    }
+
+    pub(crate) fn sync_detail(&mut self) {
+        let index = self
+            .detail
+            .pager
+            .current()
+            .min(self.post_count().saturating_sub(1));
+        if index != self.detail.index {
+            self.detail.index = index;
+            self.on_detail_index_changed();
+            self.ensure_detail_media();
+        }
+        self.update_zoom_bounds();
+    }
+
+    pub(crate) fn update_zoom_bounds(&mut self) {
+        let viewport = ZoomSize::new(self.detail.width.max(0.0), self.detail.height.max(0.0));
+        let aspect = self
+            .model()
+            .and_then(|model| model.post_at(self.detail.index))
+            .map(|post| {
+                if post.height == 0 {
+                    1.0
+                } else {
+                    post.width as f32 / post.height as f32
+                }
+            })
+            .unwrap_or(1.0);
+        let (width, height) = contain_size(viewport.width, viewport.height, aspect);
+        self.detail
+            .zoom
+            .set_bounds(viewport, ZoomSize::new(width, height));
+    }
+}

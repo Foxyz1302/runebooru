@@ -1,0 +1,425 @@
+//! Shared controls and visual helpers: action chips, sliders, toggles, progress bars,
+//! the modal layer and tag chips.
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use rune::tok::{self, type_};
+use rune::{Color, Drag, El, Phase, TextStyle, Tx, col, el, row, text};
+
+use crate::grid::tile::BadgeKind;
+use crate::state::Shell;
+use crate::util::env;
+
+pub(crate) type OnValue = Rc<dyn Fn(&mut Shell, f32)>;
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn slider_control(
+    key: &str,
+    label: &str,
+    value: f32,
+    min: f32,
+    max: f32,
+    step: f32,
+    readout: &str,
+    theme: &tok::Theme,
+    on_change: OnValue,
+) -> El {
+    let span = (max - min).max(f32::EPSILON);
+    let fraction = ((value - min) / span).clamp(0.0, 1.0);
+    let fill = fraction;
+    let rest = 1.0 - fraction;
+    let live = Rc::new(Cell::new(value));
+    let (live_step, live_limit, live_set, live_drag) =
+        (live.clone(), live.clone(), live.clone(), live);
+    let (f_step, f_limit, f_set, f_drag) = (
+        on_change.clone(),
+        on_change.clone(),
+        on_change.clone(),
+        on_change,
+    );
+    el().key(key)
+        .role("slider")
+        .label(label)
+        .a11y_value(readout.to_owned())
+        .range_value(value as f64, min as f64, max as f64)
+        .range_step(step as f64)
+        .focusable(true)
+        .keyboard_focus_only()
+        .w_full()
+        .h(22.0)
+        .items_center()
+        .on_step(move |s: &mut Shell, delta: i32, _tx: &mut Tx| {
+            let next = (live_step.get() + delta as f32 * step).clamp(min, max);
+            live_step.set(next);
+            f_step(s, next);
+        })
+        .on_step_limit(move |s: &mut Shell, to_max: bool, _tx: &mut Tx| {
+            let next = if to_max { max } else { min };
+            live_limit.set(next);
+            f_limit(s, next);
+        })
+        .on_set_value(move |s: &mut Shell, target: f64, _tx: &mut Tx| {
+            if target.is_finite() {
+                let next = (target as f32).clamp(min, max);
+                live_set.set(next);
+                f_set(s, next);
+            }
+        })
+        .on_drag(move |s: &mut Shell, drag: &mut Drag, tx: &mut Tx| {
+            let width = drag.w;
+            if width <= 0.0 {
+                return;
+            }
+            let to_value = |x: f32| min + (x / width).clamp(0.0, 1.0) * span;
+            match drag.phase {
+                Phase::Down => {
+                    drag.data = live_drag.get();
+                    let next = to_value(drag.x);
+                    live_drag.set(next);
+                    f_drag(s, next);
+                }
+                Phase::Move => {
+                    let next = to_value(drag.x);
+                    live_drag.set(next);
+                    f_drag(s, next);
+                    tx.instant();
+                }
+                Phase::Up => {
+                    if drag.cancelled() {
+                        let previous = drag.data;
+                        live_drag.set(previous);
+                        f_drag(s, previous);
+                    }
+                }
+            }
+        })
+        .child(
+            row()
+                .w_full()
+                .h(5.0)
+                .radius(3.0)
+                .clip_rounded(3.0)
+                .fill(theme.control_track)
+                .child(
+                    el().grow(fill.max(0.0001))
+                        .h_full()
+                        .fill(tok::accent(0, true)),
+                )
+                .child(el().grow(rest.max(0.0001)).h_full()),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn slider_row(
+    label: &str,
+    readout: String,
+    key: &str,
+    value: f32,
+    min: f32,
+    max: f32,
+    step: f32,
+    theme: &tok::Theme,
+    on_change: impl Fn(&mut Shell, f32) + 'static,
+) -> El {
+    col()
+        .w_full()
+        .gap(4.0)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .child(
+                    text(label.to_owned())
+                        .font(type_::LABEL)
+                        .color(theme.text)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(readout.clone())
+                        .font(type_::MONO_CAPTION)
+                        .color(theme.text_secondary)
+                        .a11y_hidden(),
+                ),
+        )
+        .child(slider_control(
+            key,
+            label,
+            value,
+            min,
+            max,
+            step,
+            &readout,
+            theme,
+            Rc::new(on_change),
+        ))
+}
+
+pub(crate) fn toggle(
+    key: &str,
+    label: &str,
+    on: bool,
+    theme: &tok::Theme,
+    flip: impl Fn(&mut Shell) + 'static,
+) -> El {
+    let (track_w, track_h, knob) = (38.0, 22.0, 18.0);
+    let inset = (track_h - knob) / 2.0;
+    let knob_x = if on { track_w - knob - inset } else { inset };
+    row()
+        .key(key)
+        .role("switch")
+        .label(label)
+        .checked(on)
+        .focusable(true)
+        .h(40.0)
+        .w_full()
+        .justify_between()
+        .items_center()
+        .on_press(flip)
+        .child(
+            text(label.to_owned())
+                .font(type_::LABEL)
+                .color(theme.text)
+                .a11y_hidden(),
+        )
+        .child(
+            el().key("track")
+                .size(track_w, track_h)
+                .radius(track_h / 2.0)
+                .fill(if on {
+                    tok::accent(0, true)
+                } else {
+                    theme.control_off
+                })
+                .a11y_hidden()
+                .child(
+                    el().key("knob")
+                        .size(knob, knob)
+                        .absolute(knob_x, inset)
+                        .radius(knob / 2.0)
+                        .fill(theme.knob),
+                ),
+        )
+}
+
+pub(crate) fn progress_bar(fraction: f32, theme: &tok::Theme) -> El {
+    let fraction = fraction.clamp(0.0, 1.0);
+    row()
+        .role("progressbar")
+        .label("Progress")
+        .range_value(fraction as f64, 0.0, 1.0)
+        .a11y_value(format!("{:.0}%", fraction * 100.0))
+        .w_full()
+        .h(5.0)
+        .radius(3.0)
+        .clip_rounded(3.0)
+        .fill(theme.control_track)
+        .child(
+            el().grow(fraction.max(0.0001))
+                .h_full()
+                .fill(tok::accent(0, true)),
+        )
+        .child(el().grow((1.0 - fraction).max(0.0001)).h_full())
+}
+
+pub(crate) fn action_chip(
+    key: &str,
+    label: &str,
+    active: bool,
+    theme: &tok::Theme,
+    on: impl Fn(&mut Shell) + 'static,
+) -> El {
+    el().key(key)
+        .role("button")
+        .label(label)
+        .checked(active)
+        .focusable(true)
+        .keyboard_focus_only()
+        .h(30.0)
+        .px(10.0)
+        .center()
+        .radius(7.0)
+        .fill(if active {
+            tok::accent(0, true)
+        } else {
+            theme.control_track
+        })
+        .on_press(on)
+        .hover(theme.text.alpha(0.10))
+        .child(
+            text(label.to_owned())
+                .font(type_::LABEL)
+                .color(if active { theme.bg } else { theme.text })
+                .a11y_hidden(),
+        )
+}
+
+pub(crate) fn modal_layer(
+    key: &str,
+    scrim_key: &str,
+    label: &str,
+    panel: El,
+    trigger_key: &str,
+    theme: &tok::Theme,
+    safe: [f32; 4],
+    dismiss: fn(&mut Shell),
+) -> El {
+    let [safe_top, safe_right, safe_bottom, safe_left] = safe;
+    let mut layer = row()
+        .key(key)
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .enter_in_instant();
+    if !env::no_scrim() {
+        layer = layer.child(
+            el().key(scrim_key)
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .fill(theme.shadow)
+                .a11y_hidden(),
+        );
+    }
+    layer
+        .child(
+            row()
+                .w_full()
+                .h_full()
+                .pt(safe_top + 12.0)
+                .pr(safe_right + 12.0)
+                .pb(safe_bottom + 12.0)
+                .pl(safe_left + 12.0)
+                .justify_end()
+                .items_start()
+                .child(
+                    panel
+                        .role("dialog")
+                        .label(label)
+                        .modal(true, dismiss)
+                        .modal_wheel_outside(false)
+                        .focus_return(trigger_key),
+                ),
+        )
+}
+
+pub(crate) fn chip(label: &str, fill: Color, text_color: Color, max_w: f32) -> El {
+    let mut chip = el().px(5.0).py(2.0).radius(6.0).fill(fill).max_w(max_w);
+    if env::chip_clip() {
+        chip = chip.clip_rounded(6.0);
+    }
+    let mut label = text(label.to_owned())
+        .font(TextStyle::new(10.0, 500.0))
+        .color(text_color);
+    if env::chip_truncate() {
+        label = label.truncate();
+    }
+    chip.child(label)
+}
+
+pub(crate) fn rgba(hex: u32, alpha: f32) -> Color {
+    let channel = |shift: u32| rune::color::srgb_decode(((hex >> shift) & 0xff) as f32 / 255.0);
+    Color {
+        r: channel(16),
+        g: channel(8),
+        b: channel(0),
+        a: alpha,
+    }
+}
+
+pub(crate) fn badge_color(kind: BadgeKind) -> u32 {
+    match kind {
+        BadgeKind::Artist => 0xffb4ab,
+        BadgeKind::Copyright => 0x8e24aa,
+        BadgeKind::Character => 0x43a047,
+        BadgeKind::General => 0x1e88e5,
+        BadgeKind::Meta => 0xffa000,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use rune::{Env, Key, KeyEvent, Mods, Runtime};
+
+    use crate::state::Shell;
+    use crate::tests::TestEnv;
+    use crate::view::view;
+
+    fn frame(rt: &mut Runtime<Shell>, count: usize) {
+        for _ in 0..count {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    fn find_a11y<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
+        if v["key"] == key {
+            return Some(v);
+        }
+        v["children"]
+            .as_array()?
+            .iter()
+            .find_map(|child| find_a11y(child, key))
+    }
+
+    fn open_settings(rt: &mut Runtime<Shell>) {
+        rt.update(|shell, _| shell.open_settings());
+        frame(rt, 2);
+    }
+
+    #[test]
+    fn sliders_expose_range_value_and_steps() {
+        let env = TestEnv::new("a11y-slider");
+        let mut rt = Runtime::new(env.shell(), view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        open_settings(&mut rt);
+
+        let tile_width = rt.state.grid.spec.tile_width;
+        let tree = rt.accessibility_json();
+        let node = find_a11y(&tree, "tile-slider").expect("tile slider in the a11y tree");
+        assert_eq!(node["role"], "slider");
+        assert_eq!(node["name"], "tile width");
+        assert_eq!(
+            node["range"],
+            json!([f64::from(tile_width), 160.0, 420.0, 1.0])
+        );
+        assert_eq!(node["value"], format!("{} px", tile_width as u32));
+
+        let volume = find_a11y(&tree, "volume-slider").expect("volume slider in the a11y tree");
+        assert_eq!(volume["role"], "slider");
+        assert_eq!(volume["name"], "volume");
+        assert_eq!(volume["range"][1], 0.0);
+        assert_eq!(volume["range"][2], 100.0);
+        assert_eq!(volume["range"][3], 1.0);
+    }
+
+    #[test]
+    fn slider_drag_cancel_restores_value() {
+        let env = TestEnv::new("slider-cancel");
+        let mut rt = Runtime::new(env.shell(), view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        open_settings(&mut rt);
+
+        let before = rt.state.grid.spec.tile_width;
+        let ([x, y, w, h], _) = rt.presented("tile-slider").expect("the tile slider shows");
+        let mid = y + h / 2.0;
+        rt.pointer_down(x + w * 0.8, mid);
+        rt.pointer_move(x + w * 0.2, mid);
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        frame(&mut rt, 2);
+
+        assert_eq!(
+            rt.state.grid.spec.tile_width, before,
+            "a cancelled drag restores the pre-drag width"
+        );
+        assert!(
+            rt.state.settings.open,
+            "Escape cancels the drag before it reaches the modal"
+        );
+    }
+}

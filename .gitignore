@@ -1,0 +1,8 @@
+/target/
+**/target/
+.DS_Store
+
+# Android build outputs
+rune/android/build/
+*.apk
+*.keystore

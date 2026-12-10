@@ -1,0 +1,516 @@
+//! Detail media slot: the current image/video, its loading card, preview and neighbours.
+
+use leafbooru_core::Post;
+use leafbooru_core::models::PostId;
+use rune::tok::{self, type_};
+use rune::{El, Image, SurfaceFit, col, el, text};
+
+use crate::detail::zoom::{Rect, Size};
+use crate::model::DownloadProgress;
+use crate::state::{Shell, VideoState};
+use crate::view::controls::progress_bar;
+
+fn detail_image_el(post_id: PostId, bounds: Rect, image: &Image) -> El {
+    el().key(format!("detail-image-{post_id}"))
+        .absolute(bounds.x, bounds.y)
+        .size(bounds.width, bounds.height)
+        .enter_in_instant()
+        .transition(rune::Transition::none())
+        .pixels_fit(image.pixels(), SurfaceFit::Fill)
+}
+
+/// The current detail post's media card/image. The page-level ambient behind
+/// the slots owns the background, so a slot never paints one of its own. Only
+/// this content follows the swipe-dismiss offset; the background and chrome
+/// stay fixed.
+pub(crate) fn detail_media(shell: &Shell, theme: &tok::Theme, post: &Post) -> El {
+    col()
+        .key(format!("detail-media-{}", post.id))
+        .w_full()
+        .h_full()
+        .center()
+        .offset_motion(rune::Anim::INSTANT)
+        .offset(0.0, shell.detail.dismiss.offset())
+        .child(detail_media_content(shell, theme, post))
+}
+
+fn detail_media_content(shell: &Shell, theme: &tok::Theme, post: &Post) -> El {
+    if let Some(Err(error)) = shell.detail.paths.get(&post.id) {
+        return col()
+            .size(420.0, 160.0)
+            .center()
+            .gap(8.0)
+            .child(text("media failed").font(type_::TITLE).color(theme.text))
+            .child(
+                text(error.clone())
+                    .font(type_::BODY)
+                    .color(theme.text_secondary),
+            );
+    }
+    if post.is_video() {
+        if let Some((id, session)) = &shell.detail.video
+            && *id == post.id
+        {
+            if let Some(surface) = session.surface() {
+                let bounds = shell.detail.zoom.image_bounds();
+                return el()
+                    .key(format!("detail-video-{}", post.id))
+                    .absolute(bounds.x, bounds.y)
+                    .size(bounds.width, bounds.height)
+                    .enter_in_instant()
+                    .transition(rune::Transition::none())
+                    .native_surface(surface, SurfaceFit::Fill);
+            }
+            if session.size().0 > 0 {
+                let bounds = shell.detail.zoom.image_bounds();
+                return el()
+                    .key(format!("detail-video-{}", post.id))
+                    .absolute(bounds.x, bounds.y)
+                    .size(bounds.width, bounds.height)
+                    .enter_in_instant()
+                    .pixels_fit(session.pixels(), SurfaceFit::Fill);
+            }
+        }
+        let label = match &shell.detail.video_state {
+            VideoState::Failed { message } => message.clone(),
+            VideoState::Ended => "video ended".to_owned(),
+            VideoState::Paused => "video paused".to_owned(),
+            _ if shell.detail.video.is_some() => "buffering…".to_owned(),
+            _ => "loading video…".to_owned(),
+        };
+        let progress = shell
+            .model()
+            .and_then(|model| model.detail_progress(post.id));
+        return loading_slot(shell, theme, post, &label, progress);
+    }
+    let bounds = shell.detail.zoom.image_bounds();
+    if let Some((id, image)) = &shell.detail.full_image
+        && *id == post.id
+        && image.is_ready()
+    {
+        return detail_image_el(post.id, bounds, image);
+    }
+    if let Some(image) = shell.detail.images.get(&post.id)
+        && image.is_ready()
+    {
+        return detail_image_el(post.id, bounds, image);
+    }
+    let progress = shell
+        .model()
+        .and_then(|model| model.detail_progress(post.id));
+    if shell
+        .detail
+        .paths
+        .get(&post.id)
+        .is_some_and(|path| path.is_ok())
+    {
+        return loading_slot(shell, theme, post, "decoding…", None);
+    }
+    let label = match progress {
+        Some(progress) => match progress.total {
+            Some(total) if total > 0 => {
+                format!("loading · {}%", progress.done.saturating_mul(100) / total)
+            }
+            _ => format!("loading · {} KiB", progress.done / 1024),
+        },
+        None => "loading…".to_owned(),
+    };
+    loading_slot(shell, theme, post, &label, progress)
+}
+
+/// The page-level backdrop: one full-window quad over the single `Pixels`
+/// texture prepared by [`Shell::refresh_detail_ambient`]. The texture already
+/// contains the crossfade and the dark wash, so there is no second fill and no
+/// per-post layer. Fixed: swipe-dismiss moves the media content only.
+pub(crate) fn detail_ambient(shell: &Shell) -> Option<El> {
+    let pixels = shell.detail.ambient.pixels()?;
+    Some(
+        el().key("detail-ambient")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .a11y_hidden()
+            .transition(rune::Transition::none())
+            .image_filter(rune::ImageFilter::Linear)
+            .pixels_fit(pixels, SurfaceFit::Fill),
+    )
+}
+
+/// Grid thumbnail reused as the loading/neighbour preview. Keep the (possibly
+/// pending) handle in the element: dropping it cancels the cache request, and
+/// using the grid's size/scale key reuses the already-decoded thumbnail.
+pub(crate) fn detail_preview(shell: &Shell, post: &Post) -> Option<Image> {
+    let index = shell.tile_index_of(post.id)?;
+    let path = shell.grid.tiles.borrow().get(index)?.thumb_path.clone()?;
+    let cache = shell.grid.cache.clone()?;
+    Some(cache.file_scaled(path, shell.grid.spec.tile_width, shell.ui.scale.get()))
+}
+
+pub(crate) fn loading_slot(
+    shell: &Shell,
+    theme: &tok::Theme,
+    post: &Post,
+    label: &str,
+    progress: Option<DownloadProgress>,
+) -> El {
+    let mut view = col()
+        .key(format!("detail-loading-{}", post.id))
+        .w_full()
+        .h_full()
+        .justify_center()
+        .items_center();
+    if let Some(preview) = detail_preview(shell, post) {
+        let bounds = shell.detail.zoom.image_bounds();
+        view = view.child(
+            el().absolute(bounds.x, bounds.y)
+                .size(bounds.width, bounds.height)
+                .transition(rune::Transition::none())
+                .pixels_fit(preview.pixels(), SurfaceFit::Fill),
+        );
+    }
+    let fraction = progress
+        .and_then(|progress| progress.total)
+        .filter(|total| *total > 0)
+        .map(|total| {
+            progress
+                .map(|p| p.done as f32 / total as f32)
+                .unwrap_or(0.0)
+        });
+    let mut card = col()
+        .padding(14.0)
+        .radius(10.0)
+        .gap(8.0)
+        .fill(theme.card)
+        .child(
+            text(label.to_owned())
+                .font(type_::LABEL)
+                .color(theme.text_secondary),
+        );
+    if let Some(fraction) = fraction {
+        card = card.child(el().w(240.0).child(progress_bar(fraction, theme)));
+    }
+    view.child(card)
+}
+
+pub(crate) fn detail_neighbor(shell: &Shell, theme: &tok::Theme, post: &Post) -> El {
+    if let Some(image) = detail_preview(shell, post) {
+        // Same contained rect the full image will use after the settle, so the
+        // preview does not jump when the pager lands.
+        let bounds = preview_bounds(shell, post);
+        return el()
+            .absolute(bounds.x, bounds.y)
+            .size(bounds.width, bounds.height)
+            .transition(rune::Transition::none())
+            .pixels_fit(image.pixels(), SurfaceFit::Fill);
+    }
+    text("…").font(type_::LABEL).color(theme.text_secondary)
+}
+
+/// Contained media rect for a neighbour preview, using the current zoom
+/// transform so a zoomed handoff does not snap the incoming/outgoing page back
+/// to rest scale mid-swipe.
+fn preview_bounds(shell: &Shell, post: &Post) -> Rect {
+    let width = shell.detail.width.max(1.0);
+    let height = shell.detail.height.max(1.0);
+    let aspect = if post.height == 0 {
+        1.0
+    } else {
+        post.width as f32 / post.height as f32
+    };
+    let (w, h) = leafbooru_core::contain_size(width, height, aspect);
+    shell.detail.zoom.bounds_for(Size::new(w, h))
+}
+
+#[cfg(test)]
+mod tests {
+    use leafbooru_core::models::MediaVariant;
+
+    use crate::detail::ambient::{AMBIENT_SCRIM, AMBIENT_SIZE};
+    use crate::tests::TestEnv;
+    use crate::view::view;
+
+    use super::*;
+
+    fn run(shell: Shell, width: f32, height: f32) -> rune::Runtime<Shell> {
+        let mut rt = rune::Runtime::new(shell, view, (width, height), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        // The slot width follows `on_layout` one frame behind the first build and
+        // lands on Rune's layout frame spring; settle it before measuring.
+        rt.frame(1.0 / 60.0);
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+        rt
+    }
+
+    fn thumb(shell: &mut Shell, index: usize) -> (Image, Image) {
+        let post = shell
+            .model()
+            .and_then(|model| model.post_at(index))
+            .expect("post");
+        let path = shell
+            .model()
+            .expect("model")
+            .media_path(post.id, MediaVariant::Thumbnail, post.is_video())
+            .expect("fixture thumbnail");
+        let tile = shell.tile_index_of(post.id).expect("tile");
+        shell.grid.tiles.borrow_mut()[tile].thumb_path = Some(path.clone());
+        let cache = shell.grid.cache.clone().expect("image cache");
+        let scale = shell.ui.scale.get().max(0.1);
+        // Warm the 64 px ambient decode (and the grid's own preview) and keep
+        // both handles alive so the view reuses these decodes.
+        let ambient = cache.file_scaled(&path, AMBIENT_SIZE as f32 / scale, scale);
+        ambient.wait().expect("ambient source decodes");
+        let preview = cache.file_scaled(&path, shell.grid.spec.tile_width, scale);
+        preview.wait().expect("preview decodes");
+        (ambient, preview)
+    }
+
+    fn solid_detail_image(shell: &mut Shell, index: usize, colour: [u8; 4]) {
+        let post = shell
+            .model()
+            .and_then(|model| model.post_at(index))
+            .expect("post");
+        let cache = shell.grid.cache.clone().expect("image cache");
+        let image = cache.rgba(64, 64, colour.repeat(64 * 64));
+        image.wait().expect("rgba decodes");
+        shell.store_detail_image(post.id, image);
+    }
+
+    fn ambient_pixels(shell: &Shell) -> (u32, u32, Vec<u8>) {
+        shell
+            .detail
+            .ambient
+            .pixels()
+            .expect("the ambient texture exists")
+            .to_rgba()
+            .expect("the ambient texture reads back")
+    }
+
+    fn centre(pixels: &(u32, u32, Vec<u8>)) -> [u8; 4] {
+        let (width, height, rgba) = pixels;
+        assert_eq!((*width, *height), (AMBIENT_SIZE, AMBIENT_SIZE));
+        let at = (((height / 2) * width + width / 2) * 4) as usize;
+        [rgba[at], rgba[at + 1], rgba[at + 2], rgba[at + 3]]
+    }
+
+    fn washed(channel: u8) -> i32 {
+        let keep = (255.0 * (1.0 - AMBIENT_SCRIM)).round() as i32;
+        (i32::from(channel) * keep + 127) / 255
+    }
+
+    #[test]
+    fn ambient_uses_a_64px_box_blur_without_media_work() {
+        let env = TestEnv::new("detail-ambient-preview");
+        let mut shell = env.shell_with_posts(3);
+        let (ambient, preview) = thumb(&mut shell, 0);
+        assert!(
+            ambient
+                .size()
+                .is_some_and(|[w, h]| { w <= AMBIENT_SIZE + 1 && h <= AMBIENT_SIZE + 1 }),
+            "the ambient source is a 64 px decode: {:?}",
+            ambient.size()
+        );
+        shell.open_detail(0);
+        let requests = shell.detail.requests.len();
+
+        let rt = run(shell, 1280.0, 800.0);
+        let (layer, _) = rt.presented("detail-ambient").expect("ambient is mounted");
+        assert!(
+            (layer[2] - 1280.0).abs() < 1.0,
+            "ambient covers the window: {layer:?}"
+        );
+        assert!(
+            (layer[3] - 800.0).abs() < 1.0,
+            "ambient covers the window: {layer:?}"
+        );
+        assert!(
+            rt.find("detail-ambient-crossfade").is_none(),
+            "no per-post crossfade layer remains"
+        );
+        assert!(
+            rt.find(&format!("detail-ambient-{}", 1)).is_none(),
+            "the ambient is one page-level texture, not one layer per post"
+        );
+        assert_eq!(
+            rt.state.detail.requests.len(),
+            requests,
+            "the ambient must not request media"
+        );
+        drop((ambient, preview));
+    }
+
+    #[test]
+    fn ambient_falls_back_to_the_decoded_detail_image() {
+        let env = TestEnv::new("detail-ambient-image");
+        let mut shell = env.shell_with_posts(2);
+        solid_detail_image(&mut shell, 0, [90, 120, 60, 255]);
+        shell.open_detail(0);
+        let requests = shell.detail.requests.len();
+
+        let rt = run(shell, 1280.0, 800.0);
+        assert!(
+            rt.find("detail-ambient").is_some(),
+            "the detail image feeds the ambient"
+        );
+        let pixels = ambient_pixels(&rt.state);
+        assert_eq!((pixels.0, pixels.1), (AMBIENT_SIZE, AMBIENT_SIZE));
+        assert_eq!(
+            rt.state.detail.requests.len(),
+            requests,
+            "the ambient must not request media"
+        );
+    }
+
+    #[test]
+    fn ambient_blends_at_the_continuous_page() {
+        let env = TestEnv::new("detail-ambient-crossfade");
+        let mut shell = env.shell_with_posts(3);
+        solid_detail_image(&mut shell, 0, [255, 0, 0, 255]);
+        solid_detail_image(&mut shell, 1, [0, 0, 255, 255]);
+        shell.open_detail(0);
+        shell.detail.pager.jump_to(0.5);
+        assert!(
+            shell.refresh_detail_ambient(),
+            "the page move rebuilds the blend"
+        );
+        assert!(
+            !shell.refresh_detail_ambient(),
+            "an unchanged page key does no per-frame work"
+        );
+
+        let rt = run(shell, 1280.0, 800.0);
+        let mixed = centre(&ambient_pixels(&rt.state));
+        assert_eq!(mixed[1], 0);
+        assert_eq!(mixed[3], 255);
+        assert!(
+            mixed[0] > 0 && mixed[2] > 0,
+            "the midpoint holds both posts: {mixed:?}"
+        );
+        assert!(
+            (i32::from(mixed[0]) - i32::from(mixed[2])).abs() <= 2,
+            "a red/blue midpoint is balanced: {mixed:?}"
+        );
+    }
+
+    #[test]
+    fn ambient_at_rest_is_the_current_post() {
+        let env = TestEnv::new("detail-ambient-rest");
+        let mut shell = env.shell_with_posts(3);
+        solid_detail_image(&mut shell, 0, [255, 0, 0, 255]);
+        solid_detail_image(&mut shell, 1, [0, 0, 255, 255]);
+        shell.open_detail(0);
+        let base = centre(&ambient_pixels(&shell));
+        assert!(base[0] > 0 && base[2] == 0, "page 0 is red: {base:?}");
+        assert_eq!(base[0] as i32, washed(255));
+
+        shell.jump_detail(1);
+        let next = centre(&ambient_pixels(&shell));
+        assert!(next[2] > 0 && next[0] == 0, "page 1 is blue: {next:?}");
+        assert_eq!(next[2] as i32, washed(255));
+    }
+
+    #[test]
+    fn neighbor_preview_uses_the_retained_zoom_transform() {
+        use crate::detail::pager::Point;
+
+        let env = TestEnv::new("detail-neighbor-zoom");
+        let mut shell = env.shell_with_posts(3);
+        shell.detail.width = 1280.0;
+        shell.detail.height = 800.0;
+        shell.open_detail(0);
+        let center = Point::new(640.0, 400.0);
+        shell.detail.zoom.begin_pinch(center);
+        shell.detail.zoom.pinch(center, 2.5);
+        shell.detail.zoom.end_pinch();
+        assert!(shell.detail.zoom.pan(Point::new(40.0, -30.0)));
+
+        let post = shell
+            .model()
+            .and_then(|model| model.post_at(1))
+            .expect("neighbour post");
+        let aspect = if post.height == 0 {
+            1.0
+        } else {
+            post.width as f32 / post.height as f32
+        };
+        let (w, h) = leafbooru_core::contain_size(1280.0, 800.0, aspect);
+        let expected = shell.detail.zoom.bounds_for(Size::new(w, h));
+        let bounds = preview_bounds(&shell, &post);
+        assert_eq!(bounds, expected);
+        assert!(
+            (bounds.width - w * 2.5).abs() < 1.0 && (bounds.height - h * 2.5).abs() < 1.0,
+            "the neighbour keeps the 2.5x scale: {bounds:?} from {w}x{h}"
+        );
+    }
+
+    #[test]
+    fn ambient_is_absent_without_a_ready_image() {
+        let env = TestEnv::new("detail-ambient-none");
+        let mut shell = env.shell_with_posts(2);
+        shell.open_detail(0);
+        let requests = shell.detail.requests.len();
+
+        let rt = run(shell, 1280.0, 800.0);
+        assert!(rt.find("detail-ambient").is_none());
+        assert!(
+            rt.find("detail-loading-1").is_some(),
+            "the loading card still builds"
+        );
+        assert_eq!(
+            rt.state.detail.requests.len(),
+            requests,
+            "no ambient means no media work"
+        );
+    }
+
+    #[test]
+    fn zoomed_media_is_clipped_to_its_page_slot() {
+        use crate::detail::pager::Point;
+
+        let env = TestEnv::new("detail-slot-clip");
+        let mut shell = env.shell_with_posts(3);
+        shell.detail.width = 1280.0;
+        shell.detail.height = 800.0;
+        shell.open_detail(0);
+        let post = shell
+            .model()
+            .and_then(|model| model.post_at(0))
+            .expect("post");
+        let cache = shell.grid.cache.clone().expect("image cache");
+        let image = cache.rgba(48, 32, vec![90; 48 * 32 * 4]);
+        image.wait().expect("rgba decodes");
+        shell.store_detail_image(post.id, image);
+        // Pan right with the image zoomed. At page 0.5 the current slot occupies
+        // x = -640..640, so an unclipped zoom would paint into the neighbour's
+        // half of the window.
+        let center = Point::new(640.0, 400.0);
+        shell.detail.zoom.begin_pinch(center);
+        shell.detail.zoom.pinch(center, 2.5);
+        shell.detail.zoom.end_pinch();
+        assert!(shell.detail.zoom.pan(Point::new(10_000.0, 0.0)));
+        shell.detail.pager.jump_to(0.5);
+
+        let rt = run(shell, 1280.0, 800.0);
+        let key = format!("detail-image-{}", post.id);
+        let image = rt
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key.as_str()))
+            .expect("the zoomed image is mounted");
+        assert!(
+            image.visible[2] <= 640.5,
+            "the zoomed image stops at its page's right edge: {:?}",
+            image.visible
+        );
+        assert!(
+            image.visible[0] >= -0.5,
+            "the zoomed image starts at its page's left edge: {:?}",
+            image.visible
+        );
+        assert!(
+            image.visible[2] > image.visible[0],
+            "the image is still visible inside its page: {:?}",
+            image.visible
+        );
+    }
+}

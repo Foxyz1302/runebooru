@@ -1,0 +1,390 @@
+//! Grid page: the scroll viewport, its virtual items and the footer below them.
+
+pub(crate) mod footer;
+pub(crate) mod items;
+pub(crate) mod tile;
+
+use std::rc::Rc;
+
+use rune::tok;
+use rune::{Drag, El, ScrollPos, ScrollSpec, Tx, col, el};
+
+use crate::grid::layout;
+use crate::state::Shell;
+
+use footer::footer;
+use items::key_for;
+
+pub(crate) fn grid_view(shell: &Shell, theme: &tok::Theme) -> El {
+    let (height, gutter, tile_width) = (
+        shell.grid.content_height.get(),
+        shell.grid.spec.gutter,
+        shell.grid.spec.tile_width,
+    );
+    let Some(items) = shell.grid_items() else {
+        return el().key("grid-content").w_full().h(1.0);
+    };
+    items.set_metrics(gutter, tile_width);
+    items.refresh_band();
+    let (active_key, columns, rows) = {
+        let tiles = shell.grid.tiles.borrow();
+        if tiles.is_empty() {
+            (String::new(), None, None)
+        } else {
+            let active_key = shell
+                .grid
+                .active
+                .get()
+                .and_then(|index| tiles.get(index))
+                .map(|tile| key_for(tile, true))
+                .unwrap_or_default();
+            let (columns, rows) = layout::counts(shell.grid.mode, &tiles);
+            (active_key, Some(columns), Some(rows))
+        }
+    };
+    let content = el()
+        .key("grid-content")
+        .w_full()
+        .h((height + 24.0).max(1.0))
+        .virtual_items({
+            let items: Rc<dyn rune::VirtualItems> = items.clone();
+            items
+        });
+    let mut scroll_child = col().w_full().child(content);
+    if let Some(footer) = footer(shell, theme) {
+        scroll_child = scroll_child.child(footer);
+    }
+    let content_height = Rc::clone(&shell.grid.content_height);
+    let latch = Rc::clone(&shell.grid.latch);
+    let near_end_due = Rc::clone(&shell.grid.near_end_due);
+    let band_dirty = Rc::clone(&shell.grid.band_dirty);
+    let wake = shell.ui.waker.clone();
+    let scroll_items = Rc::clone(&items);
+    let scroll_drag = Rc::clone(&shell.grid.drag);
+    let mut grid = col()
+        .key("grid-scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        // One focusable grid, NSTableView-style: Rune keeps focus on this
+        // container while virtual tiles mount and unmount, and `on_key` runs
+        // before focus navigation from the grid or any focused descendant.
+        .role("grid")
+        .label("Posts")
+        .focusable(true)
+        .focus_within_ring(2.0, -2.0, tok::accent(0, true).alpha(0.6))
+        .active_descendant(active_key)
+        .on_key(|s: &mut Shell, key: &rune::KeyEvent, tx: &mut Tx| s.grid_key(key, tx))
+        .on_layout(move |s: &mut Shell, rect: [f32; 4]| {
+            let width = rect[2];
+            let mut relayout = false;
+            if (s.grid.viewport_width - width).abs() > 0.5 {
+                s.grid.viewport_width = width;
+                relayout = true;
+            }
+            // The root starts at the window top; the status-bar inset lives in the
+            // tile layout so scrolled content draws under it.
+            let top_inset = layout::BAR_SPACE + layout::TOP_MARGIN + s.ui.safe_top.get();
+            if (s.grid.spec.top_inset - top_inset).abs() > 0.5 {
+                s.grid.spec.top_inset = top_inset;
+                relayout = true;
+            }
+            s.grid.viewport_height.set(rect[3]);
+            if relayout {
+                s.relayout();
+                // Re-read the per-tile keys; tiles whose rects changed remount.
+                s.bump_grid();
+            }
+            if let Some(items) = s.grid_items() {
+                items.scrolled(s.grid.offset.get(), rect[3]);
+            }
+        })
+        .on_scroll_offset(move |pos: ScrollPos| {
+            // The callback has no `&mut Shell` and no `Tx`. It only updates the
+            // shared cells; the waker runs poll for band/near-end work.
+            let band_changed = scroll_items.scrolled(pos.offset[1], pos.viewport[1]);
+            let mut near = latch.get();
+            let near_trip = layout::near_end_trip(
+                &mut near,
+                content_height.get(),
+                pos.offset[1],
+                pos.viewport[1],
+            );
+            latch.set(near);
+            if band_changed {
+                band_dirty.set(true);
+            }
+            if near_trip {
+                near_end_due.set(true);
+            }
+            if (band_changed || near_trip)
+                && let Some(wake) = &wake
+            {
+                wake();
+            }
+        });
+    if scroll_drag.enabled.get() {
+        grid = grid.on_drag(move |_: &mut Shell, drag: &mut Drag, tx: &mut Tx| {
+            scroll_drag.step_viewport(drag, tx);
+        });
+    }
+    let mut grid = grid.child(scroll_child);
+    if let Some(columns) = columns {
+        grid = grid.column_count(columns);
+    }
+    if let Some(rows) = rows {
+        grid = grid.row_count(rows);
+    }
+    grid
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::{Key, KeyEvent, Mods};
+    use serde_json::Value;
+
+    use crate::grid::layout;
+    use crate::state::{Page, Shell};
+    use crate::tests::TestEnv;
+
+    use super::items::key_for;
+
+    fn find_a11y<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+        if value["key"] == key {
+            return Some(value);
+        }
+        value["children"]
+            .as_array()?
+            .iter()
+            .find_map(|child| find_a11y(child, key))
+    }
+
+    fn collect_named_buttons<'a>(value: &'a Value, out: &mut Vec<&'a Value>) {
+        if value["role"] == "button"
+            && value["name"]
+                .as_str()
+                .is_some_and(|name| name.starts_with("post "))
+        {
+            out.push(value);
+        }
+        if let Some(children) = value["children"].as_array() {
+            for child in children {
+                collect_named_buttons(child, out);
+            }
+        }
+    }
+
+    fn has_state(node: &Value, state: &str) -> bool {
+        node["states"]
+            .as_array()
+            .is_some_and(|states| states.iter().any(|value| value == state))
+    }
+
+    fn has_action(node: &Value, action: &str) -> bool {
+        node["actions"]
+            .as_array()
+            .is_some_and(|actions| actions.iter().any(|value| value == action))
+    }
+
+    fn grid_runtime(name: &str, count: usize) -> (TestEnv, rune::Runtime<Shell>) {
+        let env = TestEnv::new(name);
+        let mut shell = env.shell_with_posts(count);
+        shell.grid.viewport_width = 1280.0;
+        shell.relayout();
+        let mut rt = rune::Runtime::new(
+            shell,
+            crate::view::view,
+            (1280.0, 800.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        (env, rt)
+    }
+
+    fn press(rt: &mut rune::Runtime<Shell>, key: Key) {
+        rt.key(KeyEvent {
+            key,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+    }
+
+    fn focus_grid(rt: &mut rune::Runtime<Shell>) {
+        rt.update(|_, tx| tx.focus("grid-scroll", false));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.presented_focus_key(),
+            Some("grid-scroll"),
+            "the grid container takes keyboard focus"
+        );
+    }
+
+    #[test]
+    fn buttons_and_tiles_are_keyboard_reachable() {
+        let (_env, rt) = grid_runtime("grid-a11y", 20);
+        let tree = rt.accessibility_json();
+        let grid = find_a11y(&tree, "grid-scroll").expect("the grid container is in the a11y tree");
+        assert_eq!(grid["role"], "grid");
+        assert_eq!(grid["name"], "Posts");
+        assert!(
+            has_action(grid, "focus"),
+            "the grid is one keyboard stop: {grid}"
+        );
+
+        let mut tiles = Vec::new();
+        collect_named_buttons(&tree, &mut tiles);
+        assert_eq!(tiles.len(), 20, "every mounted tile is a named button");
+        for tile in &tiles {
+            assert_eq!(tile["role"], "button");
+            assert!(
+                !has_action(tile, "focus"),
+                "a tile is not a Tab stop: {tile}"
+            );
+        }
+
+        let elements = rt.elements();
+        let grid = elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some("grid-scroll"))
+            .expect("grid element");
+        assert!(grid.focusable, "the grid container is focusable");
+        let tile = elements
+            .iter()
+            .find(|element| {
+                element
+                    .label
+                    .as_deref()
+                    .is_some_and(|label| label.starts_with("post "))
+            })
+            .expect("tile element");
+        assert!(!tile.focusable, "tiles are not Tab stops");
+    }
+
+    #[test]
+    fn tile_grid_arrow_keys_move_active() {
+        let (_env, mut rt) = grid_runtime("grid-arrows", 20);
+        // A click in the gutter (no tile) focuses the grid without selecting.
+        rt.pointer_down(4.0, 400.0);
+        rt.pointer_up(4.0, 400.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.presented_focus_key(),
+            Some("grid-scroll"),
+            "a gap click focuses the grid"
+        );
+        assert_eq!(
+            rt.state.grid.active.get(),
+            None,
+            "a gap click selects no tile"
+        );
+
+        press(&mut rt, Key::Right);
+        assert_eq!(
+            rt.state.grid.active.get(),
+            Some(0),
+            "the first arrow selects the first visible tile"
+        );
+        press(&mut rt, Key::Right);
+        assert_eq!(rt.state.grid.active.get(), Some(1), "Right moves by one");
+
+        let columns = {
+            let tiles = rt.state.grid.tiles.borrow();
+            layout::column_count(&tiles)
+        };
+        assert!(columns > 1, "the fixture lays out a multi-column grid");
+        press(&mut rt, Key::Down);
+        assert_eq!(
+            rt.state.grid.active.get(),
+            Some(1 + columns),
+            "Down moves by the column count in waterfall"
+        );
+
+        let tree = rt.accessibility_json();
+        let grid = find_a11y(&tree, "grid-scroll").expect("grid node");
+        let active_key = grid["activeDescendant"]
+            .as_str()
+            .expect("the grid names the active tile");
+        let active = find_a11y(&tree, active_key).expect("the active tile is presented");
+        assert_eq!(active["role"], "button");
+        assert!(
+            active["name"]
+                .as_str()
+                .is_some_and(|name| name.starts_with("post ")),
+            "the active tile keeps its name"
+        );
+        assert!(has_state(active, "selected"), "the active tile is selected");
+        assert!(rt.presented(active_key).is_some());
+
+        press(&mut rt, Key::End);
+        for _ in 0..6 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(
+            rt.presented_focus_key(),
+            Some("grid-scroll"),
+            "the grid keeps focus while its tiles remount"
+        );
+        let last = rt.state.grid.tiles.borrow().len() - 1;
+        assert_eq!(rt.state.grid.active.get(), Some(last));
+        assert!(
+            rt.state.grid.offset.get() > 0.0,
+            "End scrolls the last tile into view"
+        );
+        let last_key = {
+            let tiles = rt.state.grid.tiles.borrow();
+            key_for(&tiles[last], true)
+        };
+        assert!(
+            rt.presented(&last_key).is_some(),
+            "the revealed last tile mounts"
+        );
+    }
+
+    #[test]
+    fn enter_opens_active_tile() {
+        let (_env, mut rt) = grid_runtime("grid-enter", 20);
+        rt.poll = Some(crate::app::poll);
+        focus_grid(&mut rt);
+        press(&mut rt, Key::Right);
+        press(&mut rt, Key::Right);
+        assert_eq!(rt.state.grid.active.get(), Some(1));
+
+        press(&mut rt, Key::Enter);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.page, Page::Detail, "Enter opens the active post");
+        assert_eq!(rt.state.detail.index, 1, "the active index opens");
+    }
+
+    #[test]
+    fn double_click_does_not_open_twice() {
+        let (_env, mut rt) = grid_runtime("grid-double", 20);
+        let keys = rt.state.test_item_keys();
+        assert!(keys.len() >= 2, "two mounted tiles: {keys:?}");
+        let (first_x, first_y) = rt.find(&keys[0]).expect("first tile point");
+        let (second_x, second_y) = rt.find(&keys[1]).expect("second tile point");
+
+        // Two presses on the same tile are one input turn's double click; a
+        // third on another tile proves a stale press cannot reopen. All three
+        // are queued before the next commit, so all target the still-mounted
+        // grid tree. The first opens; the rest must see Detail and no-op.
+        rt.pointer_down(first_x, first_y);
+        rt.pointer_up(first_x, first_y);
+        rt.pointer_down(first_x, first_y);
+        rt.pointer_up(first_x, first_y);
+        rt.pointer_down(second_x, second_y);
+        rt.pointer_up(second_x, second_y);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(rt.state.page, Page::Detail);
+        assert_eq!(
+            rt.state.detail.index, 0,
+            "only the first press may open; no second open or index jump"
+        );
+    }
+}

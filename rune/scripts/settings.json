@@ -1,0 +1,6 @@
+{"events":[
+{"t":0.3,"type":"tap","key":"settings"},
+{"t":0.8,"type":"tap","key":"hud-toggle"},
+{"t":1.2,"type":"tap","key":"settings-close"},
+{"t":1.6,"type":"mark","name":"settings-done"}
+]}

@@ -1,0 +1,837 @@
+//! Detail input handlers: layout, drag, magnify, wheel and double-press.
+
+use rune::{Drag, MagnifyEvent, Phase, Tx, WheelEvent};
+
+use crate::detail::dismiss::DismissPhase;
+use crate::detail::pager::{DragAxis, Point};
+use crate::state::Shell;
+use crate::util::env::detail_log;
+
+/// Minimum vertical travel (logical px) for a release to dismiss the post.
+const DISMISS_DISTANCE: f32 = 140.0;
+/// Minimum vertical travel before a flick counts on velocity alone.
+const DISMISS_MIN_DISTANCE: f32 = 60.0;
+/// Release speed (logical px/s) that dismisses after a short vertical flick.
+const DISMISS_VELOCITY: f32 = 1200.0;
+/// The drag must be this much more vertical than horizontal to dismiss. The
+/// pager's own axis lock is stricter still, so a drag it treats as horizontal
+/// never dismisses here either.
+const DISMISS_VERTICAL_RATIO: f32 = 1.5;
+
+pub(crate) fn on_layout(s: &mut Shell, rect: [f32; 4]) {
+    if detail_log() {
+        eprintln!("detail layout {rect:?}");
+    }
+    let (width, height) = (rect[2], rect[3]);
+    s.detail.pager.set_scale_factor(s.ui.scale.get());
+    if (s.detail.width - width).abs() > 0.5 || (s.detail.height - height).abs() > 0.5 {
+        s.detail.width = width;
+        s.detail.height = height;
+        s.detail.pager.set_count(s.post_count());
+        s.detail.pager.set_width(width);
+        s.update_zoom_bounds();
+        s.set_detail_video_target();
+        if s.page == crate::state::Page::Detail {
+            s.ensure_detail_media();
+        }
+    }
+}
+
+pub(crate) fn drag(s: &mut Shell, drag: &mut Drag, tx: &mut Tx) {
+    s.note_video_activity();
+    // The slide-out owns the screen until it closes; a new gesture must not
+    // grab the media mid-flight.
+    if s.detail.dismiss.phase() == DismissPhase::Out {
+        return;
+    }
+    let reduced_motion = s.ui.reduced_motion.get();
+    let now = drag.time();
+    let height = s.detail.height.max(1.0);
+    match drag.phase {
+        Phase::Down => {
+            s.detail.drag_last = [drag.x, drag.y];
+            s.detail.drag_tracker.reset();
+            s.detail.drag_tracker.push(drag.start_x, drag.start_y, now);
+            s.detail.pager_handoff = false;
+            s.detail.zoom.stop_pan();
+            let dismissible = !s.detail.sheet && !s.detail.zoom.is_zoomed();
+            s.detail.dismiss.begin(height, dismissible);
+            if !s.detail.zoom.is_zoomed() {
+                s.detail
+                    .pager
+                    .begin_drag(Point::new(drag.start_x, drag.start_y));
+            }
+        }
+        Phase::Move => {
+            let dx = drag.x - s.detail.drag_last[0];
+            let dy = drag.y - s.detail.drag_last[1];
+            s.detail.drag_tracker.push(drag.x, drag.y, now);
+            let zoomed = s.detail.zoom.is_zoomed();
+            if s.detail.pager_handoff {
+                s.detail.pager.pan(Point::new(drag.x, drag.y));
+            } else if zoomed {
+                let horizontal = dx.abs() >= dy.abs() && dx.abs() > 1.0;
+                let blocked = !s.detail.zoom.can_pan_x() || s.detail.zoom.at_x_edge(dx);
+                if horizontal && blocked && s.edge_paging() {
+                    s.detail.pager_handoff = true;
+                    s.detail
+                        .pager
+                        .begin_drag(Point::new(drag.x - dx, drag.y - dy));
+                    s.detail.pager.pan(Point::new(drag.x, drag.y));
+                } else {
+                    s.detail.zoom.pan(Point::new(dx, dy));
+                }
+            } else {
+                s.detail.pager.drag(Point::new(drag.x, drag.y));
+                // The pager's axis lock is the authority on page vs. vertical
+                // gesture: only a drag it has settled as vertical may follow
+                // the finger. The offset is painted by the view through an
+                // instant offset, so it tracks 1:1.
+                if s.detail.pager.axis() == DragAxis::Vertical
+                    && s.detail.dismiss.drag(drag.y - drag.start_y, height)
+                {
+                    tx.instant();
+                }
+            }
+            s.detail.drag_last = [drag.x, drag.y];
+        }
+        Phase::Up => {
+            s.detail.drag_tracker.push(drag.x, drag.y, now);
+            let velocity = s.detail.drag_tracker.velocity();
+            if drag.cancelled() {
+                s.detail.dismiss.reset();
+                if s.detail.pager_handoff || !s.detail.zoom.is_zoomed() {
+                    s.detail.pager.cancel(reduced_motion);
+                } else {
+                    s.detail.zoom.stop_pan();
+                }
+            } else if s.detail.pager_handoff {
+                s.detail.dismiss.reset();
+                s.detail
+                    .pager
+                    .end_drag(s.detail.drag_tracker.velocity_x(), reduced_motion);
+            } else if s.detail.zoom.is_zoomed() {
+                s.detail.dismiss.reset();
+                let dx = drag.x - s.detail.drag_last[0];
+                let dy = drag.y - s.detail.drag_last[1];
+                if dx != 0.0 || dy != 0.0 {
+                    s.detail.zoom.pan(Point::new(dx, dy));
+                }
+                s.detail
+                    .zoom
+                    .fling(Point::new(velocity[0], velocity[1]), reduced_motion);
+            } else if s.detail.dismiss.phase() == DismissPhase::Dragging
+                && s.detail.pager.axis() == DragAxis::Vertical
+                && dismisses(s, drag, velocity[1])
+            {
+                if s.detail
+                    .dismiss
+                    .release(true, velocity[1], height, reduced_motion)
+                {
+                    s.close_detail();
+                }
+            } else {
+                if s.detail.dismiss.phase() == DismissPhase::Dragging {
+                    s.detail
+                        .dismiss
+                        .release(false, velocity[1], height, reduced_motion);
+                }
+                s.detail
+                    .pager
+                    .end_drag(s.detail.drag_tracker.velocity_x(), reduced_motion);
+            }
+            s.detail.pager_handoff = false;
+            tx.request_poll();
+        }
+    }
+}
+
+/// A release-to-dismiss: an unzoomed, non-pager gesture (the caller has
+/// checked zoom and handoff), with the sheet closed, locked vertical by the
+/// pager, and either long enough or fast enough. The stricter distance and
+/// speed keep a small diagonal from closing the post by accident.
+fn dismisses(s: &Shell, drag: &Drag, velocity_y: f32) -> bool {
+    if s.detail.sheet {
+        return false;
+    }
+    let dx = drag.x - drag.start_x;
+    let dy = drag.y - drag.start_y;
+    let offset = s.detail.dismiss.offset();
+    // A reversal after re-grabbing a springing page cancels, it does not
+    // dismiss in the direction the page happened to be returning from.
+    if offset != 0.0 && dy * offset < 0.0 {
+        return false;
+    }
+    dy.abs() > dx.abs() * DISMISS_VERTICAL_RATIO
+        && (dy.abs() >= DISMISS_DISTANCE
+            || (dy.abs() >= DISMISS_MIN_DISTANCE && velocity_y.abs() >= DISMISS_VELOCITY))
+}
+
+pub(crate) fn magnify(s: &mut Shell, ev: MagnifyEvent, tx: &mut Tx) -> bool {
+    s.note_video_activity();
+    let center = Point::new(ev.x, ev.y);
+    match ev.phase {
+        rune::GesturePhase::Began => {
+            s.detail.dismiss.reset();
+            s.detail.zoom.begin_pinch(center);
+        }
+        rune::GesturePhase::Moved => {
+            s.detail.zoom.pinch(center, 1.0 + ev.delta);
+            tx.request_poll();
+        }
+        rune::GesturePhase::Ended => {
+            s.detail.zoom.end_pinch();
+            tx.request_poll();
+        }
+    }
+    true
+}
+
+pub(crate) fn wheel(s: &mut Shell, ev: WheelEvent, tx: &mut Tx) -> bool {
+    s.note_video_activity();
+    let horizontal = ev.dx.abs() > ev.dy.abs();
+    if ev.mods.shift || horizontal {
+        let delta = if horizontal { ev.dx } else { ev.dy };
+        if delta.abs() < 0.5 {
+            return false;
+        }
+        s.step_detail(if delta > 0.0 { 1 } else { -1 });
+        tx.request_poll();
+        return true;
+    }
+    if ev.dy.abs() < 0.5 {
+        return false;
+    }
+    let center = Point::new(ev.x, ev.y);
+    let factor = (ev.dy / 300.0).exp();
+    s.detail.zoom.begin_pinch(center);
+    s.detail.zoom.pinch(center, factor);
+    s.detail.zoom.end_pinch();
+    tx.request_poll();
+    true
+}
+
+pub(crate) fn double_press(s: &mut Shell, tx: &mut Tx) {
+    s.note_video_activity();
+    let point = tx
+        .press_point()
+        .map(|press| Point::new(press.x, press.y))
+        .unwrap_or_else(|| Point::new(s.detail.width * 0.5, s.detail.height * 0.5));
+    if s.detail.zoom.double_tap(point, s.ui.reduced_motion.get()) {
+        tx.request_poll();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::TestEnv;
+    use crate::view::view;
+    use rune::{Env, GesturePhase, Runtime};
+
+    fn frame(rt: &mut Runtime<Shell>, count: usize) {
+        for _ in 0..count {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    #[test]
+    fn double_tap_uses_the_tap_point() {
+        let env = TestEnv::new("double-tap-point");
+        let mut shell = env.shell_with_posts(20);
+        shell.open_detail(0);
+        shell.detail.requests.clear();
+        let mut rt = Runtime::new(shell, view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.poll = Some(crate::app::poll);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        let bounds = rt.state.detail.zoom.image_bounds();
+        let tap = (
+            bounds.x + bounds.width * 0.2,
+            bounds.y + bounds.height * 0.2,
+        );
+        let anchored = (
+            (tap.0 - bounds.x) / rt.state.detail.zoom.scale(),
+            (tap.1 - bounds.y) / rt.state.detail.zoom.scale(),
+        );
+        for _ in 0..2 {
+            rt.pointer_down(tap.0, tap.1);
+            rt.pointer_up(tap.0, tap.1);
+            rt.frame(0.0);
+        }
+        frame(&mut rt, 20);
+        assert!(
+            (rt.state.detail.zoom.scale() - 2.5).abs() < 1e-3,
+            "the double tap zooms to 2.5, got {}",
+            rt.state.detail.zoom.scale()
+        );
+        let after = rt.state.detail.zoom.image_bounds();
+        let screen = (
+            after.x + anchored.0 * rt.state.detail.zoom.scale(),
+            after.y + anchored.1 * rt.state.detail.zoom.scale(),
+        );
+        assert!(
+            (screen.0 - tap.0).abs() < 1.0 && (screen.1 - tap.1).abs() < 1.0,
+            "the tap point stays anchored: tapped {tap:?}, now {screen:?}"
+        );
+    }
+
+    fn zoomed_runtime(env: &TestEnv) -> Runtime<Shell> {
+        let mut shell = env.shell_with_posts(20);
+        shell.detail.width = 1280.0;
+        shell.detail.height = 800.0;
+        shell.open_detail(0);
+        shell.detail.requests.clear();
+        let center = Point::new(640.0, 400.0);
+        shell.detail.zoom.begin_pinch(center);
+        shell.detail.zoom.pinch(center, 2.5);
+        shell.detail.zoom.end_pinch();
+        let mut rt = Runtime::new(shell, view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.poll = Some(crate::app::poll);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt
+    }
+
+    fn inertia(rt: &Runtime<Shell>) -> Option<[f32; 2]> {
+        rt.state.detail.zoom.test_inertia_velocity()
+    }
+
+    #[test]
+    fn zoomed_release_coasts_with_the_recent_velocity() {
+        let env = TestEnv::new("zoom-fling-forward");
+        let mut rt = zoomed_runtime(&env);
+        rt.pointer_down(640.0, 400.0);
+        rt.frame(1.0 / 60.0);
+        // A fast drag that bleeds off to under 1 px per frame before Up: its
+        // last delta alone is below the fling threshold.
+        for (x, y) in [
+            (660.0, 408.0),
+            (682.0, 418.0),
+            (700.0, 426.0),
+            (715.0, 433.0),
+            (726.0, 438.0),
+            (733.0, 441.0),
+            (736.5, 442.5),
+            (738.0, 443.3),
+            (738.4, 443.5),
+        ] {
+            rt.pointer_move(x, y);
+            rt.frame(1.0 / 60.0);
+        }
+        rt.pointer_up(738.4, 443.5);
+        rt.frame(0.0);
+        let velocity = inertia(&rt).expect("the windowed velocity still coasts");
+        assert!(velocity[0] > 0.0, "x coasted backwards: {velocity:?}");
+        assert!(velocity[1] > 0.0, "y coasted backwards: {velocity:?}");
+
+        let before = rt.state.detail.zoom.image_bounds();
+        frame(&mut rt, 5);
+        let after = rt.state.detail.zoom.image_bounds();
+        assert!(
+            after.x > before.x && after.y > before.y,
+            "the coast moves content right/down: {before:?} -> {after:?}"
+        );
+    }
+
+    #[test]
+    fn zoomed_release_after_a_pause_does_not_coast() {
+        let env = TestEnv::new("zoom-fling-pause");
+        let mut rt = zoomed_runtime(&env);
+        rt.pointer_down(640.0, 400.0);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(740.0, 440.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(0.3);
+        rt.pointer_up(740.0, 440.0);
+        rt.frame(0.0);
+        assert!(
+            inertia(&rt).is_none(),
+            "a stationary pause before Up must not fling at the old speed"
+        );
+    }
+
+    #[test]
+    fn zoomed_release_survives_a_backwards_jitter() {
+        let env = TestEnv::new("zoom-fling-jitter");
+        let mut rt = zoomed_runtime(&env);
+        rt.pointer_down(640.0, 400.0);
+        rt.frame(1.0 / 60.0);
+        for (x, y) in [
+            (660.0, 408.0),
+            (682.0, 418.0),
+            (700.0, 426.0),
+            (715.0, 433.0),
+            (726.0, 438.0),
+            (733.0, 441.0),
+            (736.0, 442.0),
+            (734.0, 441.0),
+        ] {
+            rt.pointer_move(x, y);
+            rt.frame(1.0 / 60.0);
+        }
+        rt.pointer_up(734.0, 441.0);
+        rt.frame(0.0);
+        let velocity = inertia(&rt).expect("the dominant direction still coasts");
+        assert!(
+            velocity[0] > 0.0,
+            "a 2 px pullback reversed x: {velocity:?}"
+        );
+        assert!(
+            velocity[1] > 0.0,
+            "a 1 px pullback reversed y: {velocity:?}"
+        );
+    }
+
+    #[test]
+    fn zoom_to_pager_handoff_continues_the_gesture() {
+        let env = TestEnv::new("zoom-handoff");
+        let mut shell = env.shell_with_posts(20);
+        shell.detail.width = 1280.0;
+        shell.detail.height = 800.0;
+        shell.open_detail(0);
+        shell.detail.requests.clear();
+        let center = Point::new(640.0, 400.0);
+        shell.detail.zoom.begin_pinch(center);
+        shell.detail.zoom.pinch(center, 2.5);
+        shell.detail.zoom.end_pinch();
+        assert!(shell.detail.zoom.can_pan_x());
+        assert!(shell.detail.zoom.pan(Point::new(-10_000.0, 0.0)));
+        let edge = shell.detail.zoom.image_bounds();
+
+        let mut rt = Runtime::new(shell, view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.poll = Some(crate::app::poll);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.detail.index, 0);
+        assert!((rt.state.detail.zoom.image_bounds().x - edge.x).abs() < 0.5);
+
+        rt.pointer_down(640.0, 400.0);
+        rt.pointer_move(500.0, 400.0);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.state.detail.pager_handoff,
+            "the blocked edge hands the gesture to the pager"
+        );
+        assert!(
+            rt.state.detail.pager.page() > 0.05,
+            "the forwarding sample moves the page, got {}",
+            rt.state.detail.pager.page()
+        );
+        assert!(
+            (rt.state.detail.zoom.image_bounds().x - edge.x).abs() < 0.5,
+            "the zoom stops panning once the pager owns the gesture"
+        );
+
+        rt.pointer_move(300.0, 400.0);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.state.detail.pager.page() > 0.2,
+            "the rest of the gesture keeps paging, got {}",
+            rt.state.detail.pager.page()
+        );
+        assert!((rt.state.detail.zoom.image_bounds().x - edge.x).abs() < 0.5);
+        rt.pointer_up(300.0, 400.0);
+        frame(&mut rt, 60);
+        assert_eq!(
+            rt.state.detail.index, 1,
+            "the release commits the next page"
+        );
+    }
+
+    fn assert_bounds_clamped(bounds: crate::detail::zoom::Rect, viewport: (f32, f32)) {
+        let eps = 0.5;
+        let clamp_axis = |start: f32, size: f32, extent: f32, axis: &str| {
+            let overflow = ((size - extent) * 0.5).max(0.0);
+            let centred = (extent - size) * 0.5;
+            let (low, high) = (centred - overflow, centred + overflow);
+            assert!(
+                start >= low - eps && start <= high + eps,
+                "{axis} {start} is outside the clamped range {low}..={high}"
+            );
+        };
+        clamp_axis(bounds.x, bounds.width, viewport.0, "x");
+        clamp_axis(bounds.y, bounds.height, viewport.1, "y");
+    }
+
+    fn detail_runtime(env: &TestEnv) -> Runtime<Shell> {
+        let mut shell = env.shell_with_posts(20);
+        shell.detail.width = 1280.0;
+        shell.detail.height = 800.0;
+        shell.open_detail(0);
+        shell.detail.requests.clear();
+        let mut rt = Runtime::new(shell, view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.poll = Some(crate::app::poll);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt
+    }
+
+    fn detail_runtime_with_ambient(env: &TestEnv) -> Runtime<Shell> {
+        let mut shell = env.shell_with_posts(20);
+        shell.detail.width = 1280.0;
+        shell.detail.height = 800.0;
+        let post = shell
+            .model()
+            .and_then(|model| model.post_at(0))
+            .expect("post");
+        let cache = shell.grid.cache.clone().expect("image cache");
+        let image = cache.rgba(64, 64, [40, 90, 140, 255].repeat(64 * 64));
+        image.wait().expect("rgba decodes");
+        shell.store_detail_image(post.id, image);
+        shell.open_detail(0);
+        shell.detail.requests.clear();
+        let mut rt = Runtime::new(shell, view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.poll = Some(crate::app::poll);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt
+    }
+
+    fn swipe(rt: &mut Runtime<Shell>, from: (f32, f32), to: (f32, f32)) {
+        rt.pointer_down(from.0, from.1);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(to.0, to.1);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(to.0, to.1);
+        rt.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn page_change_keeps_the_zoom_and_reclamps_it() {
+        let env = TestEnv::new("page-keeps-zoom");
+        let mut shell = env.shell_with_posts(20);
+        shell.detail.width = 1280.0;
+        shell.detail.height = 800.0;
+        shell.open_detail(0);
+        shell.detail.requests.clear();
+        let center = Point::new(640.0, 400.0);
+        shell.detail.zoom.begin_pinch(center);
+        shell.detail.zoom.pinch(center, 2.5);
+        shell.detail.zoom.end_pinch();
+        assert!(shell.detail.zoom.pan(Point::new(-10_000.0, -10_000.0)));
+        assert!((shell.detail.zoom.scale() - 2.5).abs() < 1e-3);
+        let viewport = (shell.detail.width, shell.detail.height);
+
+        shell.jump_detail(1);
+        assert_eq!(shell.detail.index, 1);
+        assert!(
+            (shell.detail.zoom.scale() - 2.5).abs() < 1e-3,
+            "a page change keeps the pinch scale, got {}",
+            shell.detail.zoom.scale()
+        );
+        assert_bounds_clamped(shell.detail.zoom.image_bounds(), viewport);
+
+        shell.close_detail();
+        assert!(
+            (shell.detail.zoom.scale() - 1.0).abs() < 1e-6,
+            "closing resets the zoom, got {}",
+            shell.detail.zoom.scale()
+        );
+        assert!(!shell.detail.zoom.is_zoomed());
+        assert_bounds_clamped(shell.detail.zoom.image_bounds(), viewport);
+    }
+
+    #[test]
+    fn pinch_tracks_each_magnify_event_without_animation() {
+        let env = TestEnv::new("pinch-direct");
+        let mut rt = detail_runtime(&env);
+        let at = |delta: f32| MagnifyEvent::new(delta).at(640.0, 400.0);
+
+        rt.magnify_event(at(0.0).phase(GesturePhase::Began));
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.detail.zoom.is_animating());
+
+        rt.magnify_event(at(0.2).phase(GesturePhase::Moved));
+        rt.frame(1.0 / 60.0);
+        assert!(
+            (rt.state.detail.zoom.scale() - 1.2).abs() < 1e-3,
+            "the first move applies its factor immediately, got {}",
+            rt.state.detail.zoom.scale()
+        );
+        assert!(!rt.state.detail.zoom.is_animating());
+
+        rt.magnify_event(at(0.25).phase(GesturePhase::Moved));
+        rt.frame(1.0 / 60.0);
+        assert!(
+            (rt.state.detail.zoom.scale() - 1.5).abs() < 1e-3,
+            "the second move multiplies the current scale, got {}",
+            rt.state.detail.zoom.scale()
+        );
+        assert!(!rt.state.detail.zoom.is_animating());
+
+        rt.magnify_event(at(0.0).phase(GesturePhase::Ended));
+        rt.frame(1.0 / 60.0);
+        assert!((rt.state.detail.zoom.scale() - 1.5).abs() < 1e-3);
+        assert!(!rt.state.detail.zoom.is_animating());
+    }
+
+    #[test]
+    fn edge_paging_toggle_gates_the_handoff() {
+        let env = TestEnv::new("edge-paging-toggle");
+        let mut shell = env.shell_with_posts(20);
+        shell.detail.width = 1280.0;
+        shell.detail.height = 800.0;
+        shell.open_detail(0);
+        shell.detail.requests.clear();
+        let center = Point::new(640.0, 400.0);
+        shell.detail.zoom.begin_pinch(center);
+        shell.detail.zoom.pinch(center, 2.5);
+        shell.detail.zoom.end_pinch();
+        assert!(shell.detail.zoom.pan(Point::new(-10_000.0, 0.0)));
+        assert!(shell.edge_paging(), "edge paging defaults on");
+        shell.toggle_edge_paging();
+        assert!(!shell.edge_paging());
+
+        let mut rt = Runtime::new(shell, view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.poll = Some(crate::app::poll);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        let edge = rt.state.detail.zoom.image_bounds().x;
+
+        rt.pointer_down(640.0, 400.0);
+        rt.pointer_move(500.0, 400.0);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            !rt.state.detail.pager_handoff,
+            "a disabled edge paging keeps the gesture in the zoom"
+        );
+        assert_eq!(rt.state.detail.pager.page(), 0.0, "the pager never moves");
+        assert!(
+            (rt.state.detail.zoom.image_bounds().x - edge).abs() < 0.5,
+            "the pan clamps at the edge"
+        );
+        rt.pointer_up(500.0, 400.0);
+        frame(&mut rt, 30);
+        assert_eq!(rt.state.detail.index, 0, "the release stays on the post");
+
+        rt.update(|shell, _| shell.toggle_edge_paging());
+        assert!(rt.state.edge_paging());
+        rt.pointer_down(640.0, 400.0);
+        rt.pointer_move(500.0, 400.0);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.state.detail.pager_handoff,
+            "re-enabled edge paging hands the gesture to the pager"
+        );
+        rt.pointer_move(300.0, 400.0);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(300.0, 400.0);
+        frame(&mut rt, 60);
+        assert_eq!(rt.state.detail.index, 1);
+        assert!(
+            (rt.state.detail.zoom.scale() - 2.5).abs() < 1e-3,
+            "the handed-off page change keeps the zoom"
+        );
+    }
+
+    #[test]
+    fn swipe_down_closes_the_detail() {
+        let env = TestEnv::new("dismiss-down");
+        let mut rt = detail_runtime(&env);
+        swipe(&mut rt, (640.0, 300.0), (640.0, 440.0));
+        assert_eq!(
+            rt.state.detail.dismiss.phase(),
+            DismissPhase::Out,
+            "the drop starts the slide-out"
+        );
+        assert_eq!(
+            rt.state.page,
+            crate::state::Page::Detail,
+            "the post must not close on the same frame as the drop"
+        );
+        frame(&mut rt, 30);
+        assert_eq!(
+            rt.state.page,
+            crate::state::Page::Grid,
+            "a long downward swipe closes the post after the slide-out"
+        );
+    }
+
+    #[test]
+    fn swipe_up_closes_the_detail() {
+        let env = TestEnv::new("dismiss-up");
+        let mut rt = detail_runtime(&env);
+        swipe(&mut rt, (640.0, 500.0), (640.0, 360.0));
+        assert_eq!(rt.state.detail.dismiss.phase(), DismissPhase::Out);
+        frame(&mut rt, 30);
+        assert_eq!(
+            rt.state.page,
+            crate::state::Page::Grid,
+            "a long upward swipe closes the post after the slide-out"
+        );
+    }
+
+    #[test]
+    fn small_vertical_swipe_keeps_the_detail() {
+        let env = TestEnv::new("dismiss-small");
+        let mut rt = detail_runtime(&env);
+        swipe(&mut rt, (640.0, 400.0), (640.0, 440.0));
+        assert_eq!(
+            rt.state.page,
+            crate::state::Page::Detail,
+            "a short vertical drag must not dismiss"
+        );
+        assert_eq!(rt.state.detail.index, 0);
+        assert_eq!(
+            rt.state.detail.dismiss.phase(),
+            DismissPhase::SpringBack,
+            "the short drag springs back instead of closing"
+        );
+        frame(&mut rt, 40);
+        assert_eq!(rt.state.detail.dismiss.offset(), 0.0);
+        assert_eq!(rt.state.detail.dismiss.phase(), DismissPhase::Idle);
+    }
+
+    #[test]
+    fn vertical_drag_follows_the_finger_and_leaves_the_chrome() {
+        let env = TestEnv::new("dismiss-follow");
+        let mut rt = detail_runtime_with_ambient(&env);
+        let post = rt
+            .state
+            .model()
+            .and_then(|model| model.post_at(0))
+            .expect("post");
+        let media_key = format!("detail-media-{}", post.id);
+        let (chrome_before, _) = rt.presented("detail-counter").expect("chrome");
+        rt.pointer_down(640.0, 400.0);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(640.0, 450.0);
+        rt.frame(1.0 / 60.0);
+        let offset = rt.state.detail.dismiss.offset();
+        assert!(offset > 0.0, "the media follows the drag");
+        let (media, _) = rt.presented(&media_key).expect("current media");
+        let (ambient, _) = rt.presented("detail-ambient").expect("ambient");
+        let (chrome, _) = rt.presented("detail-counter").expect("chrome");
+        assert!(
+            (media[1] - offset).abs() < 1.5,
+            "the current media is offset by the live drag: media {media:?}, offset {offset}"
+        );
+        assert!(
+            ambient[1].abs() < 0.01 && (ambient[3] - 800.0).abs() < 1.0,
+            "the background must stay fixed while the media slides: {ambient:?}"
+        );
+        assert!(
+            (chrome[0] - chrome_before[0]).abs() < 0.01,
+            "the chrome must stay fixed during the dismiss: {chrome_before:?} -> {chrome:?}"
+        );
+        rt.pointer_up(640.0, 450.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.detail.dismiss.phase(), DismissPhase::SpringBack);
+        frame(&mut rt, 40);
+        assert_eq!(rt.state.page, crate::state::Page::Detail);
+        assert_eq!(rt.state.detail.dismiss.offset(), 0.0);
+    }
+
+    #[test]
+    fn fast_vertical_flick_closes_the_detail() {
+        let env = TestEnv::new("dismiss-flick");
+        let mut rt = detail_runtime(&env);
+        swipe(&mut rt, (640.0, 400.0), (640.0, 470.0));
+        assert_eq!(rt.state.detail.dismiss.phase(), DismissPhase::Out);
+        frame(&mut rt, 30);
+        assert_eq!(
+            rt.state.page,
+            crate::state::Page::Grid,
+            "a short fast vertical flick closes the post"
+        );
+    }
+
+    #[test]
+    fn vertical_swipe_keeps_the_sheet_open() {
+        let env = TestEnv::new("dismiss-sheet");
+        let mut rt = detail_runtime(&env);
+        rt.update(|shell, _| shell.detail.sheet = true);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.detail.sheet);
+        swipe(&mut rt, (640.0, 300.0), (640.0, 440.0));
+        assert_eq!(rt.state.page, crate::state::Page::Detail);
+        assert_eq!(
+            rt.state.detail.dismiss.offset(),
+            0.0,
+            "the sheet guards the live dismiss too"
+        );
+    }
+
+    #[test]
+    fn a_pinch_cancels_a_started_dismiss() {
+        let env = TestEnv::new("dismiss-pinch-cancel");
+        let mut rt = detail_runtime(&env);
+        rt.pointer_down(640.0, 400.0);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(640.0, 450.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.detail.dismiss.offset() > 0.0);
+        rt.magnify_event(
+            MagnifyEvent::new(0.0)
+                .at(640.0, 400.0)
+                .phase(GesturePhase::Began),
+        );
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.detail.dismiss.offset(),
+            0.0,
+            "a second finger drops the dismiss follow"
+        );
+        rt.pointer_up(640.0, 450.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.page, crate::state::Page::Detail);
+    }
+
+    #[test]
+    fn diagonal_drag_does_not_dismiss() {
+        let env = TestEnv::new("dismiss-diagonal");
+        let mut rt = detail_runtime(&env);
+        // 140 pt down but 80 pt across: below the pager's vertical axis lock.
+        swipe(&mut rt, (640.0, 300.0), (720.0, 440.0));
+        assert_eq!(
+            rt.state.page,
+            crate::state::Page::Detail,
+            "a diagonal drag is not a dismiss"
+        );
+        assert_eq!(rt.state.detail.index, 0);
+        assert_eq!(rt.state.detail.dismiss.offset(), 0.0);
+    }
+
+    #[test]
+    fn horizontal_swipe_still_pages() {
+        let env = TestEnv::new("swipe-pages");
+        let mut rt = detail_runtime(&env);
+        rt.pointer_down(800.0, 400.0);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(400.0, 400.0);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.state.detail.pager.page() > 0.2,
+            "the horizontal drag moves the pager"
+        );
+        rt.pointer_up(400.0, 400.0);
+        frame(&mut rt, 60);
+        assert_eq!(rt.state.page, crate::state::Page::Detail);
+        assert_eq!(rt.state.detail.index, 1, "a horizontal release pages");
+    }
+
+    #[test]
+    fn zoomed_vertical_swipe_pans_without_closing() {
+        let env = TestEnv::new("swipe-zoom-pan");
+        let mut rt = zoomed_runtime(&env);
+        let before = rt.state.detail.zoom.image_bounds();
+        rt.pointer_down(640.0, 400.0);
+        rt.pointer_move(640.0, 520.0);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(640.0, 520.0);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.page,
+            crate::state::Page::Detail,
+            "a zoomed vertical drag pans, it does not dismiss"
+        );
+        assert_eq!(rt.state.detail.index, 0);
+        assert!(
+            rt.state.detail.zoom.image_bounds().y > before.y + 50.0,
+            "the zoom panned down: {before:?} -> {:?}",
+            rt.state.detail.zoom.image_bounds()
+        );
+    }
+}

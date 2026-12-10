@@ -1,0 +1,437 @@
+//! Rune app wiring: setup, first-frame readiness, poll, key handling and the app spec.
+
+use std::rc::Rc;
+use std::sync::Arc;
+
+use rune::{App, AppSpec, ImageCache, Titlebar, Tx, Waker};
+
+use crate::grid::thumbs::ThumbPool;
+use crate::state::hud;
+use crate::util::env::{detail_log, frame_log, grid_log};
+use crate::util::format::friendly_more_error;
+use crate::view::view;
+
+use crate::state::{Page, Shell};
+
+/// Called before frame 1. Nothing that touches the network or walks the cache
+/// starts here; [`Shell::on_ready`] owns that so the first frame is visible
+/// first.
+pub fn setup(shell: &mut Shell, waker: Waker) {
+    let Some(model) = shell.model().cloned() else {
+        return;
+    };
+    shell.tasks.search.set_waker(waker.clone());
+    shell.tasks.more.set_waker(waker.clone());
+    shell.tasks.detail_latest.set_waker(waker.clone());
+    shell.tasks.video_open.set_waker(waker.clone());
+    shell.tasks.auth.set_waker(waker.clone());
+    shell.tasks.cache_scan.set_waker(waker.clone());
+    shell.grid.cache = Some(Rc::new(ImageCache::new(waker.clone())));
+    *shell.grid.items.borrow_mut() = None;
+    let thumbs = ThumbPool::new(Arc::clone(&model));
+    thumbs.set_waker(waker.clone());
+    shell.grid.thumbs = Some(thumbs);
+    shell.ui.waker = Some(waker);
+}
+
+impl Shell {
+    /// Runs once after the first frame. Restored search, silent auth and the
+    /// cache scan start here, not in `setup`.
+    pub(crate) fn on_ready(&mut self, tx: &mut Tx) {
+        if self.ui.started {
+            return;
+        }
+        self.ui.started = true;
+        if let Some(model) = self.model().cloned()
+            && model.has_stored_account()
+            && self.settings.auth_request == 0
+            && !self.settings.auth_phase.is_in_flight()
+        {
+            self.restore_stored_account();
+        }
+        // A stored account must answer before the auto-search runs; otherwise
+        // the first page is fetched anonymously and the signed-in grid never
+        // replaces it. A failure waits for an explicit retry or guest browse.
+        if !self.settings.auth_phase.is_in_flight()
+            && !self.settings.auth_phase.is_failed()
+            // A source switch or a submitted search before readiness already has a
+            // request in flight; keep that result instead of starting a second one.
+            && !self.grid.searching
+            && self.grid.tiles.borrow().is_empty()
+        {
+            let query = self.grid.last_query.clone();
+            self.start_search(query);
+        }
+        self.scan_cache();
+        tx.instant();
+    }
+}
+
+pub fn poll(shell: &mut Shell, now: f64, tx: &mut Tx) -> bool {
+    let mut changed = false;
+    let poll_start = std::time::Instant::now();
+    let frame_dt = now - shell.ui.last_now;
+    shell.ui.now = now;
+
+    if let Some(answer) = shell.tasks.search.take() {
+        shell.grid.searching = false;
+        if let Some(model) = shell.model().cloned()
+            && answer.generation == model.search_gen()
+        {
+            match answer.result {
+                Ok(page) => {
+                    model.apply_page(answer.generation, answer.query, page);
+                    shell.adopt_posts();
+                    shell.relayout();
+                    shell.rearm_near_end();
+                    tx.scroll_to("grid-scroll", 0.0, 0.0);
+                    tx.instant();
+                    changed = true;
+                }
+                Err(error) => {
+                    shell.grid.error = Some(error);
+                    shell.set_status();
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    if let Some(answer) = shell.tasks.more.take() {
+        shell.grid.more_loading = false;
+        if let Some(model) = shell.model().cloned()
+            && answer.generation == model.search_gen()
+        {
+            match answer.result {
+                Ok(page) => {
+                    let page_no = page.page;
+                    let source_has_more = page.has_more;
+                    let added = model.apply_more(answer.generation, page);
+                    if grid_log() {
+                        eprintln!(
+                            "more: page {page_no} added {:?} source_has_more {source_has_more} posts {}",
+                            added,
+                            model.post_count()
+                        );
+                    }
+                    if added.is_some_and(|added| added > 0) {
+                        shell.adopt_posts();
+                        shell.relayout();
+                        // A page is one growth step larger than the re-arm band at some widths;
+                        // let the next poll re-evaluate near-end against the new content.
+                        shell.rearm_near_end();
+                        changed = true;
+                    }
+                }
+                Err(error) => {
+                    shell.grid.error = Some(friendly_more_error(&error));
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    if shell.drain_thumbs() {
+        changed = true;
+    }
+
+    if let Some(answer) = shell.tasks.auth.take() {
+        if shell.handle_auth_answer(answer) {
+            changed = true;
+        }
+    }
+    if let Some(answer) = shell.tasks.cache_scan.take() {
+        shell.settings.cache_bytes = answer.bytes;
+        // The byte count only exists on screen while the panel is open.
+        if shell.settings.open {
+            changed = true;
+        }
+    }
+
+    if let Some(answer) = shell.tasks.detail_latest.take() {
+        if detail_log() {
+            eprintln!(
+                "detail answer request {} id {} ok {}",
+                answer.request,
+                answer.id,
+                answer.result.is_ok()
+            );
+        }
+        if shell.detail.requests.get(&answer.id) == Some(&answer.request) {
+            shell.detail.requests.remove(&answer.id);
+            match answer.result {
+                Ok(path) => {
+                    if answer.video {
+                        shell.store_video_path(answer.id, path.clone());
+                    } else {
+                        shell.store_detail_path(answer.id, Ok(path.clone()));
+                    }
+                    // Paths, tiers and video sources are all in the state
+                    // module; this decodes an image or opens the video.
+                    shell.ensure_detail_media();
+                    if let Some(model) = shell.model() {
+                        model.retain_detail_progress(|keep| keep != answer.id);
+                    }
+                    shell.update_zoom_bounds();
+                }
+                Err(error) => {
+                    if answer.video {
+                        shell.fail_video(answer.id, &error);
+                    } else {
+                        shell.store_detail_path(answer.id, Err(error));
+                    }
+                }
+            }
+            changed = true;
+        }
+    }
+
+    if let Some(index) = shell.grid.open_request.take() {
+        shell.open_detail(index);
+        tx.instant();
+        changed = true;
+    }
+
+    if let Some(answer) = shell.tasks.video_open.take() {
+        if detail_log() {
+            eprintln!(
+                "video open answer request {} id {} ok {}",
+                answer.request,
+                answer.id,
+                answer.result.is_ok()
+            );
+        }
+        if shell.accept_video_open(answer) {
+            changed = true;
+        }
+    }
+
+    if shell.page == Page::Detail {
+        let scale = shell.ui.scale.get();
+        if shell.detail.pager.scale_factor() != scale {
+            shell.detail.pager.set_scale_factor(scale);
+        }
+        if shell.sync_detail_tier() {
+            changed = true;
+        }
+        shell.set_detail_video_target();
+        if let Some(post) = shell
+            .model()
+            .and_then(|model| model.post_at(shell.detail.index))
+        {
+            let ready = shell
+                .detail
+                .images
+                .get(&post.id)
+                .is_some_and(|image| image.is_ready());
+            if ready != shell.detail.image_ready_seen {
+                shell.detail.image_ready_seen = ready;
+                changed = true;
+            }
+            let full_ready = shell
+                .detail
+                .full_image
+                .as_ref()
+                .is_some_and(|(id, image)| *id == post.id && image.is_ready());
+            if full_ready != shell.detail.full_ready_seen {
+                shell.detail.full_ready_seen = full_ready;
+                changed = true;
+            }
+        }
+        if shell.poll_video(now, tx) {
+            changed = true;
+        }
+    }
+
+    let dt = (now - shell.ui.last_now).clamp(0.0, 0.05);
+    shell.ui.last_now = now;
+    if shell.page == Page::Detail {
+        shell.drop_stale_detail_progress();
+        let video_id = shell.detail.video.as_ref().map(|(id, _)| *id);
+        let current_request = shell
+            .current_detail_id()
+            .filter(|id| shell.detail.requests.contains_key(id));
+        if let Some(model) = shell.model()
+            && model.take_detail_progress_update()
+        {
+            let active = current_request.is_some_and(|id| model.detail_progress(id).is_some())
+                || video_id.is_some_and(|id| model.detail_progress(id).is_some());
+            if active {
+                changed = true;
+            }
+        }
+        let reduced_motion = shell.ui.reduced_motion.get();
+        if shell.detail.pager.is_animating() {
+            shell
+                .detail
+                .pager
+                .tick(std::time::Duration::from_secs_f64(dt), reduced_motion);
+            shell.sync_detail();
+            changed = true;
+            tx.wake_after(std::time::Duration::ZERO);
+        }
+        if shell.detail.zoom.is_animating() {
+            shell
+                .detail
+                .zoom
+                .tick(std::time::Duration::from_secs_f64(dt), reduced_motion);
+            changed = true;
+            tx.wake_after(std::time::Duration::ZERO);
+        }
+        if shell.detail.dismiss.is_animating() {
+            match shell
+                .detail
+                .dismiss
+                .tick(std::time::Duration::from_secs_f64(dt), reduced_motion)
+            {
+                crate::detail::dismiss::DismissStep::Close => {
+                    shell.close_detail();
+                    changed = true;
+                    tx.request_poll();
+                }
+                crate::detail::dismiss::DismissStep::Moving => {
+                    changed = true;
+                    tx.wake_after(std::time::Duration::ZERO);
+                }
+                crate::detail::dismiss::DismissStep::Idle => {
+                    changed = true;
+                }
+            }
+        }
+        if shell.refresh_detail_ambient() {
+            changed = true;
+        }
+    }
+
+    if shell.page == Page::Grid {
+        shell.grid.drag.set_now(now);
+        if shell.grid.restore_scroll_frames > 0 {
+            let (content, viewport) = (
+                shell.grid.content_height.get(),
+                shell.grid.viewport_height.get(),
+            );
+            let max_offset = (content - viewport).max(0.0);
+            if max_offset > 0.0 {
+                let target = shell.grid.saved_grid_offset.clamp(0.0, max_offset);
+                tx.scroll_to_instant("grid-scroll", 0.0, target);
+                shell.grid.offset.set(target);
+                shell.grid.restore_scroll_frames =
+                    shell.grid.restore_scroll_frames.saturating_sub(1);
+                changed = true;
+                tx.request_poll();
+            }
+        }
+        let max_offset =
+            (shell.grid.content_height.get() - shell.grid.viewport_height.get()).max(0.0);
+        if let Some(next) = shell.grid.drag.tick(now, max_offset) {
+            tx.scroll_to_instant("grid-scroll", 0.0, next);
+            changed = true;
+            tx.request_poll();
+        }
+        // The scroll callback updates the latch and raises `near_end_due` only on an
+        // allowed trip; poll just starts the page. The launch guard (`offset > 0.5`,
+        // or a first page shorter than the viewport) lives in `layout::near_end_trip`.
+        if shell.grid.near_end_due.get() {
+            shell.grid.near_end_due.set(false);
+            shell.request_more();
+        }
+        // Thumbnails follow the band, a new page or an explicit invalidate; an
+        // unchanged band costs one cheap comparison.
+        shell.refresh_band();
+    }
+    if frame_log() && frame_dt > 0.0 {
+        eprintln!(
+            "frame dt {:.3} ms poll {:.3} ms offset {:.1}",
+            frame_dt * 1000.0,
+            poll_start.elapsed().as_secs_f64() * 1000.0,
+            shell.grid.offset.get()
+        );
+    }
+    changed
+}
+
+/// Write the last queued settings before the window goes away. Rune calls
+/// close and quit as `fn` pointers, so this stays a free function.
+fn flush_settings(shell: &mut Shell, _tx: &mut Tx) {
+    shell.shutdown_video();
+    if let Some(model) = shell.model() {
+        model.flush_settings();
+    }
+}
+
+pub(crate) fn on_key(shell: &mut Shell, key: &rune::KeyEvent, _tx: &mut Tx) -> bool {
+    if shell.settings.open && matches!(key.key, rune::Key::Escape) {
+        shell.settings.open = false;
+        return true;
+    }
+    if shell.page != Page::Detail {
+        return false;
+    }
+    shell.note_video_activity();
+    match &key.key {
+        rune::Key::Escape => {
+            if shell.detail.zoom.is_zoomed() {
+                shell.detail.zoom.reset();
+            } else if shell.detail.sheet {
+                shell.detail.sheet = false;
+            } else {
+                shell.close_detail();
+            }
+            true
+        }
+        rune::Key::Left | rune::Key::PageUp => {
+            shell.step_detail(-1);
+            true
+        }
+        rune::Key::Right | rune::Key::PageDown => {
+            shell.step_detail(1);
+            true
+        }
+        rune::Key::Home => {
+            shell.jump_detail(0);
+            true
+        }
+        rune::Key::End => {
+            shell.jump_detail(shell.post_count().saturating_sub(1));
+            true
+        }
+        rune::Key::Text(text) if text.as_str() == " " && shell.current_video_id().is_some() => {
+            shell.toggle_video_pause();
+            true
+        }
+        _ => false,
+    }
+}
+
+pub fn spec() -> AppSpec<Shell> {
+    AppSpec {
+        setup: Some(setup),
+        poll: Some(poll),
+        on_key: Some(on_key),
+        ..AppSpec::new("leafbooru", (1280.0, 800.0), Shell::new, view)
+    }
+}
+
+pub fn app() -> App<Shell> {
+    let hud = hud::install();
+    let app = App::new(spec())
+        .app_id("dev.foxyz.leafbooru.rune")
+        .titlebar(Titlebar::new(44.0).own_frame(true))
+        .on_close(flush_settings)
+        .on_quit(flush_settings);
+    let handle = app.handle();
+    let hook = hud.clone();
+    let hook_handle = handle.clone();
+    app.on_frame_encoded(move |frame| {
+        if !hook.enabled() {
+            return;
+        }
+        let Some(stats) = hook.observe(frame) else {
+            return;
+        };
+        hook_handle.update_if(move |shell, _| hud::commit(shell, stats));
+    })
+    .on_ready(move |_| {
+        handle.update(|shell, tx| shell.on_ready(tx));
+    })
+}

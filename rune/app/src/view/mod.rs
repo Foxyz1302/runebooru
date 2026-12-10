@@ -1,0 +1,236 @@
+//! Root view: page router, safe areas and window chrome.
+
+pub(crate) mod controls;
+pub(crate) mod detail;
+pub(crate) mod grid;
+pub(crate) mod settings;
+pub(crate) mod top_bar;
+
+use rune::tok::{self, type_};
+use rune::{Cx, El, col, el, row, text};
+
+use crate::state::{AuthPhase, Page, Shell, hud};
+use crate::util::env;
+use crate::util::format::format_bytes;
+
+use controls::action_chip;
+use detail::detail_view;
+use grid::grid_view;
+use settings::settings_panel;
+use top_bar::top_bar;
+
+/// The root fill is also Rune's clear colour. On Android the window is full-screen and has no
+/// client-side corners, so paint the colour through the clear instead of a full-screen quad.
+pub(super) fn root_fill(bg: rune::Color) -> rune::Color {
+    if cfg!(target_os = "android") { bg.alpha(0.0) } else { bg }
+}
+
+pub fn view(shell: &Shell, cx: &mut Cx<Shell>) -> El {
+    let view_start = std::time::Instant::now();
+    let theme = tok::theme(true);
+    let reduced_motion = env::reduce_motion_override().unwrap_or_else(|| cx.is_reduced_motion());
+    shell.ui.reduced_motion.set(reduced_motion);
+    cx.reduced_motion(reduced_motion);
+    let insets = cx.chrome_insets();
+    shell.ui.chrome_leading.set(insets.leading);
+    shell.ui.chrome_trailing.set(insets.trailing);
+    shell.ui.scale.set(cx.env().scale);
+    shell.ui.safe_top.set(cx.safe_area()[0]);
+    shell.ui.safe_bottom.set(cx.safe_area()[2]);
+    let perf_hud = shell.model().is_some_and(|model| {
+        model
+            .settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .perf_hud
+    });
+    hud::set_enabled(perf_hud);
+    if shell.page == Page::Detail {
+        let detail = detail_view(shell, cx, &theme);
+        if env::frame_log() {
+            eprintln!(
+                "view {:.3} ms detail",
+                view_start.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        return detail;
+    }
+    let [top, right, bottom, left] = cx.safe_area();
+    let keyboard = cx.keyboard_inset();
+    let bottom = bottom.max(keyboard);
+    // The grid draws under both system bars. The top inset moves into the tile
+    // layout (`spec.top_inset`, synced in `on_layout`); only the keyboard lifts
+    // the bottom.
+    let (root_top, root_bottom) = if cfg!(target_os = "android") {
+        (0.0, keyboard)
+    } else {
+        (top, bottom)
+    };
+    let window_width = cx.window_size().0;
+    let status = shell.status_text();
+    let hud_lines: Option<(String, String)> = if perf_hud {
+        shell.model().map(|model| {
+            let stats = model.thumb_stats();
+            (
+                shell.ui.frame_stats.line(),
+                format!(
+                    "thumbs {} ready · {} pending · {} · {:.0} ms",
+                    stats.completed,
+                    stats.pending,
+                    format_bytes(stats.bytes),
+                    stats.avg_ms
+                ),
+            )
+        })
+    } else {
+        None
+    };
+    let body = if let Err(error) = &shell.model {
+        col()
+            .key("model-error")
+            .grow(1.0)
+            .w_full()
+            .center()
+            .child(text("model error").font(type_::TITLE).color(theme.text))
+            .child(
+                text(error.clone())
+                    .font(type_::BODY)
+                    .color(theme.text_secondary),
+            )
+    } else {
+        let mut body = col().key("body").grow(1.0).w_full().min_h(0.0);
+        if shell.grid.tiles.borrow().is_empty() && !shell.grid.searching {
+            match &shell.settings.auth_phase {
+                AuthPhase::Restoring | AuthPhase::SigningIn => {
+                    body = body.child(
+                        row()
+                            .key("auth-wait")
+                            .w_full()
+                            .mt(top)
+                            .h(34.0)
+                            .px(16.0)
+                            .items_center()
+                            .fill(theme.card)
+                            .child(
+                                text(if matches!(&shell.settings.auth_phase, AuthPhase::Restoring) {
+                                    "signing in with the saved login…"
+                                } else {
+                                    "signing in…"
+                                })
+                                .font(type_::LABEL)
+                                .color(theme.text_secondary),
+                            ),
+                    );
+                }
+                AuthPhase::Failed { reason } => {
+                    body = body.child(
+                        row()
+                            .key("auth-banner")
+                            .w_full()
+                            .mt(top)
+                            .min_h(40.0)
+                            .px(16.0)
+                            .py(6.0)
+                            .gap(12.0)
+                            .items_center()
+                            .justify_between()
+                            .fill(theme.card)
+                            .child(
+                                text(format!("sign-in failed · {reason}"))
+                                    .font(type_::LABEL)
+                                    .color(theme.text)
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .truncate(),
+                            )
+                            .child(
+                                row()
+                                    .gap(6.0)
+                                    .child(action_chip(
+                                        "auth-retry",
+                                        "retry",
+                                        false,
+                                        &theme,
+                                        |s: &mut Shell| s.retry_auth(),
+                                    ))
+                                    .child(action_chip(
+                                        "auth-browse",
+                                        "browse signed out",
+                                        false,
+                                        &theme,
+                                        |s: &mut Shell| s.browse_signed_out(),
+                                    )),
+                            ),
+                    );
+                }
+                AuthPhase::SignedOut | AuthPhase::SignedIn { .. } => {}
+            }
+        }
+        if let Some(error) = &shell.grid.error {
+            body = body.child(
+                row()
+                    .key("error-banner")
+                    .w_full()
+                    .mt(top)
+                    .h(34.0)
+                    .px(16.0)
+                    .gap(12.0)
+                    .items_center()
+                    .justify_between()
+                    .fill(theme.card)
+                    .child(text(error.clone()).font(type_::LABEL).color(theme.text))
+                    .child(
+                        el().key("retry")
+                            .role("button")
+                            .label("Retry search")
+                            .focusable(true)
+                            .h(26.0)
+                            .px(10.0)
+                            .center()
+                            .radius(7.0)
+                            .fill(theme.control_track)
+                            .on_press(|s: &mut Shell| {
+                                let query = s.grid.last_query.clone();
+                                s.start_search(query);
+                            })
+                            .child(text("retry").font(type_::LABEL).color(theme.text)),
+                    ),
+            );
+        }
+        body = body.child(grid_view(shell, &theme));
+        body
+    };
+    let mut root = col()
+        .key("root")
+        .w_full()
+        .h_full()
+        .pt(root_top)
+        .pr(right)
+        .pb(root_bottom)
+        .pl(left)
+        .fill(root_fill(theme.bg));
+    if !cfg!(target_os = "android") {
+        root = root.radius(12.0).clip_rounded(12.0);
+    }
+    root = root.child(body).child(top_bar(
+        shell,
+        &theme,
+        &status,
+        hud_lines
+            .as_ref()
+            .map(|(frame, thumbs)| (frame.as_str(), thumbs.as_str())),
+        window_width,
+        [top, right, bottom, left],
+        cx.chrome_insets().trailing,
+    ));
+    if let Some(panel) = settings_panel(shell, &theme, [top, right, bottom, left]) {
+        root = root.child(panel);
+    }
+    if env::frame_log() {
+        eprintln!(
+            "view {:.3} ms grid",
+            view_start.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+    root
+}

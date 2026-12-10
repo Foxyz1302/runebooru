@@ -1,0 +1,92 @@
+//! Detail page: pager slots, chrome, sheet and the input wiring.
+
+pub(crate) mod chrome;
+pub(crate) mod input;
+pub(crate) mod media;
+pub(crate) mod sheet;
+
+use rune::tok::{self, type_};
+use rune::{Cx, El, col, el, text};
+
+use crate::state::Shell;
+
+use super::root_fill;
+use chrome::detail_chrome;
+use media::{detail_ambient, detail_media, detail_neighbor};
+use sheet::detail_sheet;
+
+pub(crate) fn detail_view(shell: &Shell, cx: &mut Cx<Shell>, theme: &tok::Theme) -> El {
+    let [top, right, bottom, left] = cx.safe_area();
+    let mut area = el()
+        .key("detail-area")
+        .w_full()
+        .h_full()
+        .clip_soft(0.0)
+        .on_layout(input::on_layout)
+        .on_pointer_move_local(|s: &mut Shell, _point, tx: &mut rune::Tx| {
+            s.note_video_activity();
+            tx.request_poll();
+        })
+        .on_drag(input::drag)
+        .on_magnify(input::magnify)
+        .on_wheel(input::wheel)
+        .on_double_press(input::double_press);
+    // The page-level background is fixed; only the current post's media moves
+    // for swipe-dismiss. Chrome is outside this subtree as well.
+    let mut media = col().key("detail-media-layer").w_full().h_full();
+    if let Some(ambient) = detail_ambient(shell) {
+        media = media.child(ambient);
+    }
+    if let Some(model) = shell.model() {
+        for slot in shell.detail.pager.slots() {
+            let left_offset = slot.left * shell.detail.width;
+            let Some(post) = model.post_at(slot.index) else {
+                continue;
+            };
+            // A page is its own world: a zoomed image must be cropped at the
+            // page boundary, never paint over the neighbouring slot.
+            let mut slot_el = col()
+                .key(format!("detail-slot-{}", slot.index))
+                .absolute(left_offset, 0.0)
+                .w(shell.detail.width.max(1.0))
+                .h_full()
+                .clip_soft(0.0)
+                .center();
+            if slot.index == shell.detail.index {
+                slot_el = slot_el.child(detail_media(shell, theme, &post));
+            } else {
+                slot_el = slot_el.child(detail_neighbor(shell, theme, &post));
+            }
+            media = media.child(slot_el);
+        }
+    } else {
+        media = media.child(
+            col()
+                .grow(1.0)
+                .center()
+                .child(text("no posts").font(type_::TITLE).color(theme.text)),
+        );
+    }
+    area = area.child(media);
+    // The media area is deliberately full-window: zoomed images may cover the
+    // status and navigation bars. Only the chrome and the sheet inset by the
+    // safe area.
+    let mut root = col()
+        .key("detail-root")
+        .w_full()
+        .h_full()
+        .fill(root_fill(theme.bg));
+    if !cfg!(target_os = "android") {
+        root = root.radius(12.0).clip_rounded(12.0);
+    }
+    root = root.child(area);
+    for chrome in detail_chrome(shell, theme, [top, right, bottom, left]) {
+        root = root.child(chrome);
+    }
+    if shell.detail.sheet
+        && let Some(sheet) = detail_sheet(shell, theme, [top, right, bottom, left])
+    {
+        root = root.child(sheet);
+    }
+    root
+}

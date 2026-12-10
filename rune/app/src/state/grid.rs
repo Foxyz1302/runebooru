@@ -1,0 +1,743 @@
+//! Grid state and the search, paging and thumbnail methods that drive it.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::Rc;
+
+use leafbooru_core::models::{PostId, SearchQuery};
+use rune::{Image, ImageCache};
+
+use crate::grid::drag::DragScroll;
+use crate::grid::layout::{self, Band, GridMode, GridSpec, NearEndLatch};
+use crate::grid::thumbs::ThumbPool;
+use crate::grid::tile::{self, Tile, TileState};
+use crate::model::{PAGE_SIZE, SourceChoice};
+use crate::util::env::{no_overlays, thumb_log};
+use crate::view::grid::items::GridItems;
+
+use super::AuthPhase;
+use super::Page;
+use super::Shell;
+use super::tasks::{MoreAnswer, SearchAnswer};
+
+pub(crate) struct GridState {
+    pub(crate) tiles: Rc<RefCell<Vec<Tile>>>,
+    /// `PostId -> tiles` position, maintained on rebuild and append for O(1)
+    /// detail lookups (preview/neighbour/animated flag).
+    pub(crate) tile_index: HashMap<PostId, usize>,
+    pub(crate) content_height: Rc<Cell<f32>>,
+    /// Measured scroll viewport width; 0 until the first layout report.
+    pub(crate) viewport_width: f32,
+    pub(crate) spec: GridSpec,
+    pub(crate) mode: GridMode,
+    pub(crate) viewport_height: Rc<Cell<f32>>,
+    pub(crate) images: Rc<RefCell<HashMap<PostId, Image>>>,
+    pub(crate) lru: Rc<RefCell<VecDeque<PostId>>>,
+    pub(crate) pending: RefCell<HashSet<PostId>>,
+    pub(crate) failed: RefCell<HashSet<PostId>>,
+    pub(crate) grid_version: Rc<Cell<u64>>,
+    /// Bumped when the disk cache is cleared; thumbnail results from an older
+    /// epoch are dropped because their files no longer exist.
+    pub(crate) cache_epoch: Rc<Cell<u64>>,
+    pub(crate) band: Cell<Band>,
+    /// Thumbnail work must re-run even though offset and viewport did not move
+    /// (new page, cache clear, sign-in).
+    pub(crate) band_dirty: Rc<Cell<bool>>,
+    pub(crate) offset: Rc<Cell<f32>>,
+    /// Near-end latch and its one-shot due flag, shared with the scroll callback.
+    pub(crate) latch: Rc<Cell<NearEndLatch>>,
+    pub(crate) near_end_due: Rc<Cell<bool>>,
+    pub(crate) no_overlays: bool,
+    pub(crate) thumbs: Option<ThumbPool>,
+    pub(crate) cache: Option<Rc<ImageCache>>,
+    pub(crate) items: RefCell<Option<Rc<GridItems>>>,
+    /// Index of the keyboard/AT active tile, shared with the virtual item
+    /// builder. `None` before the first move or press.
+    pub(crate) active: Rc<Cell<Option<usize>>>,
+    pub(crate) open_request: Rc<Cell<Option<usize>>>,
+    pub(crate) drag: Rc<DragScroll>,
+    pub(crate) searching: bool,
+    pub(crate) more_loading: bool,
+    pub(crate) error: Option<String>,
+    pub(crate) guest_capped: bool,
+    pub(crate) last_query: String,
+    pub(crate) saved_grid_offset: f32,
+    pub(crate) restore_scroll_frames: u8,
+}
+
+impl GridState {
+    pub(crate) fn new(
+        spec: GridSpec,
+        mode: GridMode,
+        last_query: String,
+        drag_scroll: bool,
+    ) -> Self {
+        let offset = Rc::new(Cell::new(0.0));
+        let drag = Rc::new(DragScroll::new(drag_scroll, Rc::clone(&offset)));
+        Self {
+            tiles: Rc::new(RefCell::new(Vec::new())),
+            tile_index: HashMap::new(),
+            content_height: Rc::new(Cell::new(0.0)),
+            viewport_width: 0.0,
+            spec,
+            mode,
+            viewport_height: Rc::new(Cell::new(0.0)),
+            images: Rc::new(RefCell::new(HashMap::new())),
+            lru: Rc::new(RefCell::new(VecDeque::new())),
+            pending: RefCell::new(HashSet::new()),
+            failed: RefCell::new(HashSet::new()),
+            grid_version: Rc::new(Cell::new(1)),
+            cache_epoch: Rc::new(Cell::new(1)),
+            band: Cell::new(Band::default()),
+            band_dirty: Rc::new(Cell::new(false)),
+            offset,
+            latch: Rc::new(Cell::new(NearEndLatch::new())),
+            near_end_due: Rc::new(Cell::new(false)),
+            no_overlays: no_overlays(),
+            thumbs: None,
+            cache: Some(Rc::new(ImageCache::new(std::sync::Arc::new(|| {})))),
+            items: RefCell::new(None),
+            active: Rc::new(Cell::new(None)),
+            open_request: Rc::new(Cell::new(None)),
+            drag,
+            searching: false,
+            more_loading: false,
+            error: None,
+            guest_capped: false,
+            last_query,
+            saved_grid_offset: 0.0,
+            restore_scroll_frames: 0,
+        }
+    }
+}
+
+impl Shell {
+    pub(crate) fn set_status(&mut self) {
+        let Some(model) = self.model() else {
+            return;
+        };
+        self.ui.status = if self.grid.searching {
+            format!("Searching · {}", model.source_id())
+        } else {
+            let query = model.query();
+            format!(
+                "{} posts · {} · page {} · “{}”",
+                model.post_count(),
+                model.source_id(),
+                model.page() + 1,
+                if query.is_empty() { "all" } else { &query }
+            )
+        };
+    }
+
+    /// Drop visible results and their in-flight work for a new generation.
+    /// `start_search` and the auth-before-search source switch share this.
+    fn reset_visible_grid(&mut self, generation: u64) {
+        self.grid.more_loading = false;
+        self.grid.error = None;
+        self.grid.guest_capped = false;
+        self.grid.images.borrow_mut().clear();
+        self.grid.lru.borrow_mut().clear();
+        self.grid.pending.borrow_mut().clear();
+        self.grid.failed.borrow_mut().clear();
+        self.grid.latch.set(NearEndLatch::new());
+        self.grid.near_end_due.set(false);
+        self.grid.active.set(None);
+        self.grid.tiles.borrow_mut().clear();
+        self.grid.tile_index.clear();
+        self.grid.content_height.set(0.0);
+        self.set_status();
+        if let Some(thumbs) = &self.grid.thumbs {
+            thumbs.cancel_before(generation);
+        }
+    }
+
+    /// Clear the previous source's results before its stored account answers.
+    /// The grid must not keep showing posts that belong to another source while
+    /// the sign-in is in flight.
+    pub(crate) fn clear_search_for_auth(&mut self) {
+        let Some(model) = self.model().cloned() else {
+            return;
+        };
+        let generation = model.begin_search("");
+        model.remember_query("");
+        self.grid.searching = false;
+        self.grid.last_query.clear();
+        self.tasks.search.cancel();
+        self.tasks.more.cancel();
+        self.reset_visible_grid(generation);
+    }
+
+    pub(crate) fn start_search(&mut self, query: String) {
+        let Some(model) = self.model().cloned() else {
+            return;
+        };
+        // A replace-from-under-detail refresh (tag search or a late auth answer)
+        // must not leave the detail page pointing at a cleared post list.
+        if self.page != Page::Grid {
+            self.close_detail();
+        }
+        let generation = model.begin_search(&query);
+        model.remember_query(&query);
+        self.grid.last_query = query.clone();
+        self.grid.searching = true;
+        self.reset_visible_grid(generation);
+        let source = model.source();
+        let initial = match model.choice() {
+            SourceChoice::Sankaku => 1,
+            _ => 0,
+        };
+        let limit = PAGE_SIZE;
+        self.tasks.search.request(
+            (generation, query, initial, limit),
+            move |(generation, query, initial, limit)| {
+                let request = SearchQuery::new(query.clone())
+                    .with_page(initial)
+                    .with_limit(limit);
+                SearchAnswer {
+                    generation,
+                    query,
+                    result: source.search(&request).map_err(|e| e.to_string()),
+                }
+            },
+        );
+    }
+
+    pub(crate) fn submit(&mut self) {
+        let query = self.query.text.trim().to_owned();
+        self.start_search(query);
+    }
+
+    pub(crate) fn retry_after_error(&mut self) {
+        if self.model().is_some_and(|model| model.post_count() > 0) {
+            self.grid.error = None;
+            self.request_more();
+        } else {
+            let query = self.grid.last_query.clone();
+            self.start_search(query);
+        }
+    }
+
+    pub(crate) fn toggle_layout(&mut self) {
+        let justified = self.grid.mode == GridMode::Justified;
+        let mode = if justified {
+            GridMode::Waterfall
+        } else {
+            GridMode::Justified
+        };
+        self.update_settings(|settings| {
+            settings.grid_layout = if mode == GridMode::Justified {
+                "justified".to_owned()
+            } else {
+                "waterfall".to_owned()
+            };
+        });
+        self.grid.mode = mode;
+        self.relayout();
+        self.bump_grid();
+    }
+
+    pub(crate) fn set_tile_width(&mut self, width: f32) {
+        let next = width.round().clamp(160.0, 420.0) as u32;
+        if self.grid.spec.tile_width as u32 == next {
+            return;
+        }
+        self.grid.spec.tile_width = next as f32;
+        self.update_settings(|settings| settings.waterfall_tile_width = next);
+        self.relayout();
+        self.bump_grid();
+    }
+
+    pub(crate) fn set_row_height(&mut self, height: f32) {
+        let next = height.round().clamp(140.0, 360.0) as u32;
+        if self.grid.spec.row_height as u32 == next {
+            return;
+        }
+        self.grid.spec.row_height = next as f32;
+        self.update_settings(|settings| settings.justified_row_height = next);
+        self.relayout();
+        self.bump_grid();
+    }
+
+    pub(crate) fn request_more(&mut self) {
+        if self.grid.searching
+            || self.grid.more_loading
+            || self.grid.error.is_some()
+            || self.grid.guest_capped
+        {
+            return;
+        }
+        let Some(model) = self.model().cloned() else {
+            return;
+        };
+        if model.at_guest_limit() {
+            self.grid.guest_capped = true;
+            return;
+        }
+        let Some(request) = model.next_page_query() else {
+            return;
+        };
+        let generation = model.search_gen();
+        let source = model.source();
+        self.grid.more_loading = true;
+        self.tasks
+            .more
+            .request((generation, request), move |(generation, request)| {
+                MoreAnswer {
+                    generation,
+                    result: source.search(&request).map_err(|e| e.to_string()),
+                }
+            });
+    }
+
+    /// Feed one scroll sample to the near-end latch. Returns `true` only for a
+    /// trip that should page; the caller decides whether to schedule work.
+    pub(crate) fn observe_near_end(&self, offset: f32, viewport: f32) -> bool {
+        let mut latch = self.grid.latch.get();
+        let trip =
+            layout::near_end_trip(&mut latch, self.grid.content_height.get(), offset, viewport);
+        self.grid.latch.set(latch);
+        trip
+    }
+
+    /// Reset the latch after new content and evaluate once, so a short page or
+    /// an append that still ends near the viewport can page again.
+    pub(crate) fn rearm_near_end(&self) {
+        self.grid.latch.set(NearEndLatch::new());
+        self.grid.near_end_due.set(false);
+        if self.observe_near_end(self.grid.offset.get(), self.grid.viewport_height.get()) {
+            self.grid.near_end_due.set(true);
+        }
+    }
+
+    pub(crate) fn adopt_posts(&mut self) {
+        let Some(model) = self.model().cloned() else {
+            return;
+        };
+        let old_len = self.grid.tiles.borrow().len();
+        if old_len == 0 {
+            // A new search or source switch cleared the tiles; rebuild from scratch.
+            let posts = model.posts_snapshot();
+            let tiles = tile::tiles_from_posts(posts);
+            let mut index = HashMap::with_capacity(tiles.len());
+            for (position, tile) in tiles.iter().enumerate() {
+                index.insert(tile.id, position);
+            }
+            let live: HashSet<PostId> = tiles.iter().map(|tile| tile.id).collect();
+            self.grid
+                .images
+                .borrow_mut()
+                .retain(|id, _| live.contains(id));
+            self.grid.lru.borrow_mut().retain(|id| live.contains(id));
+            self.grid.failed.borrow_mut().retain(|id| live.contains(id));
+            self.grid
+                .pending
+                .borrow_mut()
+                .retain(|id| live.contains(id));
+            self.grid.saved_grid_offset = 0.0;
+            self.grid.restore_scroll_frames = 0;
+            *self.grid.tiles.borrow_mut() = tiles;
+            self.grid.tile_index = index;
+            self.bump_grid();
+        } else if model.post_count() > old_len {
+            // Page append: only the new tail is built; old tiles keep their
+            // thumbnail state, paths and placement revisions.
+            let appended = tile::tiles_from_posts(model.posts_since(old_len));
+            {
+                let mut tiles = self.grid.tiles.borrow_mut();
+                for (offset, tile) in appended.iter().enumerate() {
+                    self.grid.tile_index.insert(tile.id, old_len + offset);
+                }
+                tiles.extend(appended);
+            }
+            self.bump_grid();
+        }
+        self.grid.band_dirty.set(true);
+        self.set_status();
+    }
+
+    pub(crate) fn bump_grid(&self) {
+        self.grid
+            .grid_version
+            .set(self.grid.grid_version.get().wrapping_add(1));
+    }
+
+    /// Tiles position for `id`, checked against the tile vector so a stale map
+    /// entry can never point at another post.
+    pub(crate) fn tile_index_of(&self, id: PostId) -> Option<usize> {
+        let position = *self.grid.tile_index.get(&id)?;
+        let tiles = self.grid.tiles.borrow();
+        (tiles.get(position).is_some_and(|tile| tile.id == id)).then_some(position)
+    }
+
+    /// Re-run placement after a width change or a page append.
+    pub(crate) fn relayout(&mut self) {
+        if self.grid.viewport_width <= 0.0 {
+            return;
+        }
+        let spec = self.grid.spec;
+        let mode = self.grid.mode;
+        let width = spec.content_width(self.grid.viewport_width);
+        let mut tiles = self.grid.tiles.borrow_mut();
+        if tiles.is_empty() {
+            drop(tiles);
+            self.grid.content_height.set(0.0);
+            return;
+        }
+        let content_height = layout::layout_tiles(&mut tiles, mode, width, &spec);
+        drop(tiles);
+        // The grid draws under the nav bar; the inset becomes scrollable
+        // space so the last row can still clear it.
+        self.grid
+            .content_height
+            .set(content_height + self.ui.safe_bottom.get());
+    }
+
+    pub(crate) fn request_band(&self) {
+        let generation = self.model().map(|model| model.search_gen()).unwrap_or(0);
+        let requests = {
+            let tiles = self.grid.tiles.borrow();
+            let band = layout::band(
+                &tiles,
+                self.grid.offset.get(),
+                self.grid.viewport_height.get(),
+            );
+            self.grid.band.set(band);
+            layout::thumb_requests(
+                &tiles,
+                band,
+                &self.grid.pending.borrow(),
+                &self.grid.failed.borrow(),
+            )
+        };
+        let (Some(thumbs), Some(model)) = (&self.grid.thumbs, self.model()) else {
+            return;
+        };
+        for request in requests {
+            if self.grid.pending.borrow_mut().insert(request.id) {
+                model.note_thumb_requested(generation, request.id);
+                thumbs.request(
+                    self.grid.cache_epoch.get(),
+                    generation,
+                    request.id,
+                    request.video,
+                );
+            }
+        }
+    }
+
+    /// Thumbnail work for the current band. Poll calls this instead of
+    /// `request_band`/`evict` on every pass: only a moved band or an explicit
+    /// dirty mark (new page, cache clear, sign-in) runs the requests.
+    pub(crate) fn refresh_band(&self) {
+        let band = {
+            let tiles = self.grid.tiles.borrow();
+            layout::band(
+                &tiles,
+                self.grid.offset.get(),
+                self.grid.viewport_height.get(),
+            )
+        };
+        if !self.grid.band_dirty.get() && band == self.grid.band.get() {
+            return;
+        }
+        self.grid.band_dirty.set(false);
+        self.request_band();
+        self.evict();
+    }
+
+    pub(crate) fn drain_thumbs(&mut self) -> bool {
+        let Some(thumbs) = &self.grid.thumbs else {
+            return false;
+        };
+        let epoch = self.grid.cache_epoch.get();
+        let results = thumbs.drain(epoch);
+        if results.is_empty() {
+            return false;
+        }
+        let generation = self.model().map(|model| model.search_gen()).unwrap_or(0);
+        let Some(model) = self.model().cloned() else {
+            return false;
+        };
+        let mut changed = false;
+        let tiles_rc = Rc::clone(&self.grid.tiles);
+        for result in results {
+            if !result.is_current(epoch, generation) {
+                // A newer request (cache clear + re-request, or a new search)
+                // owns the pending marker; a stale answer must not clear it.
+                continue;
+            }
+            self.grid.pending.borrow_mut().remove(&result.id);
+            let mut tiles = tiles_rc.borrow_mut();
+            let Some(tile) = tiles.iter_mut().find(|tile| tile.id == result.id) else {
+                continue;
+            };
+            match result.path {
+                Ok(path) => {
+                    tile.thumb_path = Some(path);
+                    tile.state = TileState::Ready;
+                    model.note_thumb_loaded(generation, result.id, result.bytes);
+                    changed = true;
+                }
+                Err(error) => {
+                    if tile.state != TileState::NoPreview {
+                        tile.thumb_path = None;
+                        tile.state = TileState::Failed;
+                    }
+                    model.note_thumb_failed(generation, result.id);
+                    self.grid.failed.borrow_mut().insert(result.id);
+                    changed = true;
+                    if thumb_log() {
+                        eprintln!("thumb {} failed: {error}", result.id);
+                    }
+                }
+            }
+        }
+        if changed {
+            self.bump_grid();
+        }
+        changed
+    }
+
+    pub(crate) fn evict(&self) {
+        let visible = {
+            let tiles = self.grid.tiles.borrow();
+            layout::band_ids(&tiles, self.grid.band.get())
+        };
+        let evicted = layout::lru_evictions(
+            &mut self.grid.lru.borrow_mut(),
+            layout::IMAGE_LIMIT,
+            &visible,
+        );
+        if evicted.is_empty() {
+            return;
+        }
+        let mut images = self.grid.images.borrow_mut();
+        for id in evicted {
+            images.remove(&id);
+        }
+    }
+
+    pub(crate) fn grid_items(&self) -> Option<Rc<GridItems>> {
+        if let Some(items) = self.grid.items.borrow().clone() {
+            return Some(items);
+        }
+        let cache = self.grid.cache.clone()?;
+        let (gutter, tile_width) = (self.grid.spec.gutter, self.grid.spec.tile_width);
+        let items = Rc::new(GridItems::new(
+            Rc::clone(&self.grid.tiles),
+            Rc::clone(&self.grid.images),
+            Rc::clone(&self.grid.lru),
+            cache,
+            Rc::clone(&self.grid.offset),
+            Rc::clone(&self.grid.viewport_height),
+            Rc::clone(&self.ui.scale),
+            Rc::clone(&self.grid.grid_version),
+            Rc::clone(&self.grid.active),
+            Rc::clone(&self.grid.drag),
+            self.grid.no_overlays,
+            gutter,
+            tile_width,
+        ));
+        *self.grid.items.borrow_mut() = Some(Rc::clone(&items));
+        Some(items)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_item_keys(&self) -> Vec<String> {
+        use rune::VirtualItems as _;
+        self.grid
+            .items
+            .borrow()
+            .as_ref()
+            .map(|items| items.keys())
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_grid_state(&self) -> (f32, f32, f32, Vec<Tile>) {
+        let tiles = self.grid.tiles.borrow();
+        (
+            self.grid.content_height.get(),
+            self.grid.offset.get(),
+            self.grid.viewport_height.get(),
+            tiles.clone(),
+        )
+    }
+
+    pub(crate) fn status_text(&self) -> String {
+        if let Some(error) = &self.grid.error {
+            return error.clone();
+        }
+        if self.settings.auth_phase.is_in_flight() {
+            return "signing in…".to_owned();
+        }
+        if matches!(&self.settings.auth_phase, AuthPhase::Failed { .. }) {
+            return "sign-in failed".to_owned();
+        }
+        self.ui.status.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use leafbooru_core::fixtures::FixtureSource;
+    use leafbooru_core::models::{Page, Post};
+
+    use crate::tests::TestEnv;
+    use crate::view::grid::items::key_for;
+
+    use super::*;
+
+    fn fixture_page(page: u32, ids: std::ops::RangeInclusive<u32>) -> Page {
+        let source = FixtureSource::new(240);
+        let posts: Vec<Post> = ids
+            .map(|id| {
+                let mut post = source.post(id as PostId).expect("fixture post").clone();
+                post.source_id = id.to_string();
+                post
+            })
+            .collect();
+        Page {
+            posts,
+            page,
+            has_more: false,
+            next_cursor: None,
+        }
+    }
+
+    fn append_page(shell: &mut Shell, page: u32, ids: std::ops::RangeInclusive<u32>) {
+        let model = shell.model().expect("fixture model").clone();
+        let generation = model.search_gen();
+        let added = ids.clone().count();
+        assert_eq!(
+            model.apply_more(generation, fixture_page(page, ids)),
+            Some(added)
+        );
+        shell.adopt_posts();
+    }
+
+    fn laid_out_shell(name: &str, count: usize) -> (TestEnv, Shell) {
+        let env = TestEnv::new(name);
+        let mut shell = env.shell_with_posts(count);
+        shell.grid.viewport_width = 1280.0;
+        shell.relayout();
+        (env, shell)
+    }
+
+    #[test]
+    fn append_preserves_existing_tiles() {
+        let (_env, mut shell) = laid_out_shell("grid-append-preserves", 20);
+        let before: Vec<Tile> = {
+            let mut tiles = shell.grid.tiles.borrow_mut();
+            for (index, tile) in tiles.iter_mut().enumerate() {
+                tile.thumb_path = Some(PathBuf::from(format!("/cache/{index}.jpg")));
+                tile.state = if index % 2 == 0 {
+                    TileState::Ready
+                } else {
+                    TileState::Failed
+                };
+            }
+            tiles.clone()
+        };
+        assert!(before.iter().all(|tile| tile.revision > 0));
+
+        append_page(&mut shell, 1, 21..=40);
+        shell.relayout();
+
+        let tiles = shell.grid.tiles.borrow();
+        assert_eq!(tiles.len(), 40);
+        for (old, new) in before.iter().zip(tiles.iter()) {
+            assert_eq!(old.id, new.id);
+            assert_eq!(old.state, new.state);
+            assert_eq!(old.thumb_path, new.thumb_path);
+            assert_eq!(old.revision, new.revision);
+            assert_eq!(old.rect, new.rect);
+        }
+        assert_eq!(tiles[20].id, 21);
+        assert_eq!(tiles[39].id, 40);
+        assert_eq!(shell.grid.tile_index.get(&21), Some(&20));
+        assert_eq!(shell.grid.tile_index.get(&40), Some(&39));
+        assert_eq!(shell.grid.tile_index.len(), 40);
+    }
+
+    #[test]
+    fn new_search_rebuilds_tiles() {
+        let (_env, mut shell) = laid_out_shell("grid-rebuild", 20);
+        let old_ids: Vec<PostId> = shell
+            .grid
+            .tiles
+            .borrow()
+            .iter()
+            .map(|tile| tile.id)
+            .collect();
+        assert_eq!(old_ids, (1..=20).collect::<Vec<_>>());
+
+        shell.start_search("replacement".to_owned());
+        assert!(shell.grid.tiles.borrow().is_empty());
+
+        let generation = shell.model().expect("fixture model").search_gen();
+        shell.model().expect("fixture model").apply_page(
+            generation,
+            "replacement".to_owned(),
+            fixture_page(0, 101..=110),
+        );
+        shell.adopt_posts();
+        shell.relayout();
+
+        let tiles = shell.grid.tiles.borrow();
+        let ids: Vec<PostId> = tiles.iter().map(|tile| tile.id).collect();
+        assert_eq!(ids, (101..=110).collect::<Vec<_>>());
+        assert!(ids.iter().all(|id| !old_ids.contains(id)));
+    }
+
+    #[test]
+    fn append_does_not_remount_stable_tiles() {
+        let (_env, mut shell) = laid_out_shell("grid-append-keys", 20);
+        let before: Vec<String> = {
+            let tiles = shell.grid.tiles.borrow();
+            tiles.iter().map(|tile| key_for(tile, false)).collect()
+        };
+
+        append_page(&mut shell, 1, 21..=40);
+        shell.relayout();
+
+        let tiles = shell.grid.tiles.borrow();
+        let after: Vec<String> = tiles
+            .iter()
+            .take(20)
+            .map(|tile| key_for(tile, false))
+            .collect();
+        assert_eq!(after, before);
+        assert!(
+            tiles[20..]
+                .iter()
+                .all(|tile| !before.contains(&key_for(tile, false)))
+        );
+    }
+
+    #[test]
+    fn scroll_restore_is_reset_for_a_new_search() {
+        let (_env, mut shell) = laid_out_shell("grid-scroll-reset", 20);
+        shell.grid.saved_grid_offset = 480.0;
+        shell.grid.restore_scroll_frames = 3;
+
+        append_page(&mut shell, 1, 21..=40);
+        assert_eq!(shell.grid.saved_grid_offset, 480.0);
+        assert_eq!(shell.grid.restore_scroll_frames, 3);
+
+        shell.start_search("new".to_owned());
+        let generation = shell.model().expect("fixture model").search_gen();
+        shell.model().expect("fixture model").apply_page(
+            generation,
+            "new".to_owned(),
+            fixture_page(0, 101..=110),
+        );
+        shell.adopt_posts();
+
+        assert_eq!(shell.grid.saved_grid_offset, 0.0);
+        assert_eq!(shell.grid.restore_scroll_frames, 0);
+    }
+}

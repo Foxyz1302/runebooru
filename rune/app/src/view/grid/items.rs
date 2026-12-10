@@ -1,0 +1,210 @@
+//! `VirtualItems` adapter for the windowed grid. It owns no state; it reads the same `Rc` cells
+//! the shell mutates and mounts only the tiles inside the scroll band.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
+
+use leafbooru_core::models::PostId;
+use rune::tok;
+use rune::{El, Image, ImageCache, VirtualItems, el};
+
+use crate::grid::drag::DragScroll;
+use crate::grid::layout::{self, Band};
+use crate::grid::tile::{Tile, TileState};
+
+use super::tile::tile_el;
+
+pub(crate) struct GridItems {
+    tiles: Rc<RefCell<Vec<Tile>>>,
+    images: Rc<RefCell<HashMap<PostId, Image>>>,
+    lru: Rc<RefCell<VecDeque<PostId>>>,
+    cache: Rc<ImageCache>,
+    offset: Rc<Cell<f32>>,
+    viewport: Rc<Cell<f32>>,
+    scale: Rc<Cell<f32>>,
+    version: Rc<Cell<u64>>,
+    active: Rc<Cell<Option<usize>>>,
+    drag: Rc<DragScroll>,
+    no_overlays: bool,
+    band: Cell<Band>,
+    theme: tok::Theme,
+    gutter: Cell<f32>,
+    tile_width: Cell<f32>,
+}
+
+impl GridItems {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        tiles: Rc<RefCell<Vec<Tile>>>,
+        images: Rc<RefCell<HashMap<PostId, Image>>>,
+        lru: Rc<RefCell<VecDeque<PostId>>>,
+        cache: Rc<ImageCache>,
+        offset: Rc<Cell<f32>>,
+        viewport: Rc<Cell<f32>>,
+        scale: Rc<Cell<f32>>,
+        version: Rc<Cell<u64>>,
+        active: Rc<Cell<Option<usize>>>,
+        drag: Rc<DragScroll>,
+        no_overlays: bool,
+        gutter: f32,
+        tile_width: f32,
+    ) -> Self {
+        Self {
+            tiles,
+            images,
+            lru,
+            cache,
+            offset,
+            viewport,
+            scale,
+            version,
+            active,
+            drag,
+            no_overlays,
+            band: Cell::new(Band::default()),
+            theme: tok::theme(true),
+            gutter: Cell::new(gutter),
+            tile_width: Cell::new(tile_width),
+        }
+    }
+
+    pub(crate) fn set_metrics(&self, gutter: f32, tile_width: f32) {
+        self.gutter.set(gutter);
+        self.tile_width.set(tile_width);
+    }
+
+    /// Scroll input. Called from `on_scroll_offset`; updates the offset and
+    /// viewport cells and bumps the version only when the mounted band moves.
+    pub(crate) fn scrolled(&self, offset: f32, viewport: f32) -> bool {
+        self.offset.set(offset);
+        self.viewport.set(viewport);
+        self.refresh_band()
+    }
+
+    /// Recompute the mounted band; returns whether it changed. Called after
+    /// layout and on the first frame.
+    pub(crate) fn refresh_band(&self) -> bool {
+        let band = {
+            let tiles = self.tiles.borrow();
+            layout::band(&tiles, self.offset.get(), self.viewport.get())
+        };
+        if band != self.band.get() {
+            self.band.set(band);
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn bump(&self) {
+        self.version.set(self.version.get().wrapping_add(1));
+    }
+
+    fn image_for(&self, tile: &Tile) -> Option<Image> {
+        if tile.state != TileState::Ready {
+            return None;
+        }
+        let path = tile.thumb_path.as_ref()?;
+        if let Some(image) = self.images.borrow().get(&tile.id).cloned() {
+            return Some(image);
+        }
+        let image = self
+            .cache
+            .file_scaled(path, self.tile_width.get(), self.scale.get());
+        self.images.borrow_mut().insert(tile.id, image.clone());
+        let mut lru = self.lru.borrow_mut();
+        if let Some(position) = lru.iter().position(|id| *id == tile.id) {
+            lru.remove(position);
+        }
+        lru.push_back(tile.id);
+        Some(image)
+    }
+}
+
+/// Virtual item key for a tile. `selected` is part of the key so the previous
+/// and the new active tile remount when the active descendant moves (staying
+/// virtual items keep their old subtree).
+pub(crate) fn key_for(tile: &Tile, selected: bool) -> String {
+    let state = match tile.state {
+        TileState::Loading => 'l',
+        TileState::Ready => 'r',
+        TileState::Failed => 'f',
+        TileState::NoPreview => 'n',
+    };
+    let mark = if selected { "-s" } else { "" };
+    format!("tile-{}-{state}-{}{mark}", tile.id, tile.revision)
+}
+
+fn id_from_key(key: &str) -> Option<PostId> {
+    key.strip_prefix("tile-")?.split('-').next()?.parse().ok()
+}
+
+impl VirtualItems for GridItems {
+    fn version(&self) -> u64 {
+        self.version.get()
+    }
+
+    fn keys(&self) -> Vec<String> {
+        let tiles = self.tiles.borrow();
+        if tiles.is_empty() {
+            return Vec::new();
+        }
+        let mut band = self.band.get();
+        if band.first >= band.last {
+            band = layout::band(&tiles, self.offset.get(), self.viewport.get());
+        }
+        let first = band.first.min(tiles.len());
+        let last = band.last.min(tiles.len()).max(first);
+        let active = self.active.get();
+        tiles[first..last]
+            .iter()
+            .enumerate()
+            .map(|(offset, tile)| key_for(tile, active == Some(first + offset)))
+            .collect()
+    }
+
+    fn build(&self, key: &str) -> El {
+        let Some(id) = id_from_key(key) else {
+            return el().key(key);
+        };
+        let (position, total, tile, image) = {
+            let tiles = self.tiles.borrow();
+            let Some(position) = tiles.iter().position(|tile| tile.id == id) else {
+                return el().key(key);
+            };
+            let tile = tiles[position].clone();
+            let image = self.image_for(&tile);
+            (position, tiles.len(), tile, image)
+        };
+        let selected = self.active.get() == Some(position);
+        tile_el(
+            &tile,
+            position,
+            total,
+            selected,
+            image.as_ref(),
+            &self.theme,
+            self.gutter.get(),
+            Rc::clone(&self.drag),
+            self.no_overlays,
+        )
+    }
+
+    fn mount_budget(&self) -> Option<usize> {
+        Some(24)
+    }
+
+    fn mount_priority(&self, key: &str) -> f32 {
+        let Some(id) = id_from_key(key) else {
+            return f32::MAX;
+        };
+        let tiles = self.tiles.borrow();
+        let Some(tile) = tiles.iter().find(|tile| tile.id == id) else {
+            return f32::MAX;
+        };
+        let center = self.offset.get() + self.viewport.get() * 0.5;
+        (tile.rect.y + tile.rect.height * 0.5 - center).abs()
+    }
+}

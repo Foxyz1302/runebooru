@@ -1,0 +1,1504 @@
+//! Crate-level regression harness. Tests build a fixture-only shell with an
+//! isolated config file and cache directory; process environment is never
+//! mutated (`set_var` is unsafe in edition 2024).
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use leafbooru_core::BooruSource;
+use leafbooru_core::config::{SOURCE_FIXTURE, SOURCE_GELBOORU, StoredSettings};
+use leafbooru_core::fixtures::FixtureSource;
+use leafbooru_core::models::SearchQuery;
+use rune::ImageCache;
+use rune::TouchPhase;
+
+use crate::grid::layout;
+use crate::grid::tile::{TileState, tiles_from_posts};
+use crate::model::{AppModel, PAGE_SIZE, SourceChoice};
+use crate::state::hud::{FrameStats, Hud, HudAccumulator};
+use crate::state::tasks::AuthAnswer;
+use crate::state::{AuthPhase, Page, Shell};
+use crate::view::view;
+
+pub(crate) struct TestEnv {
+    root: PathBuf,
+}
+
+impl TestEnv {
+    pub(crate) fn new(name: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("leafbooru-rune-{name}-{nanos}"));
+        std::fs::create_dir_all(root.join("cache")).unwrap();
+        Self { root }
+    }
+
+    pub(crate) fn config_path(&self) -> PathBuf {
+        self.root.join("config.json")
+    }
+
+    pub(crate) fn cache_root(&self) -> PathBuf {
+        self.root.join("cache")
+    }
+
+    pub(crate) fn model(&self) -> Arc<AppModel> {
+        let mut settings = StoredSettings::default();
+        settings.source = SOURCE_FIXTURE.to_owned();
+        Arc::new(
+            AppModel::with_paths(settings, self.config_path(), self.cache_root())
+                .expect("fixture model"),
+        )
+    }
+
+    pub(crate) fn shell(&self) -> Shell {
+        Shell::with_model(Ok(self.model()))
+    }
+
+    pub(crate) fn shell_with_posts(&self, count: usize) -> Shell {
+        let mut shell = self.shell();
+        let page = FixtureSource::new(count as u32)
+            .search(&SearchQuery::new("").with_limit(count as u32))
+            .expect("fixture page");
+        let model = shell.model().expect("fixture model").clone();
+        let generation = model.begin_search("");
+        model.apply_page(generation, String::new(), page);
+        shell.adopt_posts();
+        shell
+    }
+}
+
+impl Drop for TestEnv {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn model_with_account(env: &TestEnv, source: &str, user: &str, key: &str) -> Arc<AppModel> {
+    let mut settings = StoredSettings::default();
+    settings.source = source.to_owned();
+    if source == leafbooru_core::config::SOURCE_SANKAKU {
+        settings.sankaku.user = user.to_owned();
+        settings.sankaku.key = key.to_owned();
+    } else {
+        settings.gelbooru.user = user.to_owned();
+        settings.gelbooru.key = key.to_owned();
+    }
+    Arc::new(
+        AppModel::with_paths(settings, env.config_path(), env.cache_root()).expect("test model"),
+    )
+}
+
+/// Keep searches waiting on a long debounce so auth-flow tests never touch the
+/// network. The request still bumps the generation and sets `searching`.
+fn hold_searches(shell: &mut Shell) {
+    let search = std::mem::take(&mut shell.tasks.search);
+    shell.tasks.search = search.debounce(Duration::from_secs(60));
+}
+
+fn wait_for_auth(rt: &mut rune::Runtime<Shell>) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while rt.state.settings.auth_phase.is_in_flight() && Instant::now() < deadline {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        !rt.state.settings.auth_phase.is_in_flight(),
+        "the auth answer did not land"
+    );
+}
+
+fn frame(rt: &mut rune::Runtime<Shell>, count: usize) {
+    for _ in 0..count {
+        rt.frame(1.0 / 60.0);
+    }
+}
+
+#[test]
+fn fixture_grid_has_no_blank_band() {
+    for count in [20usize, 240] {
+        let env = TestEnv::new("band");
+        let mut rt = rune::Runtime::new(
+            env.shell_with_posts(count),
+            view,
+            (1280.0, 800.0),
+            rune::Env::new(true, 1.0),
+        );
+        frame(&mut rt, 5);
+        let (content, _, _viewport, _tiles) = rt.state.test_grid_state();
+        assert!(
+            content > 800.0,
+            "{count} posts produced a {content} pt grid"
+        );
+        let keys = rt.state.test_item_keys();
+        assert!(!keys.is_empty(), "{count}-post grid mounted no tiles");
+        assert!(
+            keys.iter().any(|key| rt.presented(key).is_some()),
+            "{count}-post grid mounted no visible tile: {keys:?}"
+        );
+        rt.wheel(640.0, 400.0, -1200.0);
+        frame(&mut rt, 30);
+        let (_, offset, viewport, tiles) = rt.state.test_grid_state();
+        let band = layout::band(&tiles, offset, viewport);
+        assert!(offset > 0.0, "{count}-post grid scrolled");
+        assert!(band.last > band.first, "{count}-post band is non-empty");
+        let keys = rt.state.test_item_keys();
+        assert!(
+            keys.iter().any(|key| rt.presented(key).is_some()),
+            "{count}-post scrolled band has no mounted tile at offset {offset}"
+        );
+    }
+}
+
+#[test]
+fn config_schema_is_unchanged() {
+    let env = TestEnv::new("schema");
+    let model = env.model();
+    model.remember_query("rating:s");
+    model.flush_settings();
+    let saved = leafbooru_core::config::load_settings_from(&env.config_path());
+    let mut expected = StoredSettings::default();
+    expected.source = SOURCE_FIXTURE.to_owned();
+    expected.query = "rating:s".to_owned();
+    assert_eq!(saved, expected);
+}
+
+#[test]
+fn the_shell_lays_out_a_grid_and_reports_the_fixture_source() {
+    let mut rt = rune::Runtime::new(
+        Shell::new(),
+        view,
+        (1280.0, 800.0),
+        rune::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("grid-scroll").is_some());
+    assert!(rt.find("root").is_some());
+    assert!(rt.state.model.is_ok(), "fixture model builds");
+    assert_eq!(rt.state.model.as_ref().unwrap().page_size(), PAGE_SIZE);
+    assert!(rt.find("query").is_some());
+}
+
+#[test]
+fn rune_decodes_avif_stills() {
+    use image::ImageEncoder as _;
+    let pixels = image::RgbaImage::from_pixel(8, 6, image::Rgba([200, 30, 60, 255]));
+    let mut encoded = Vec::new();
+    image::codecs::avif::AvifEncoder::new_with_speed_quality(&mut encoded, 10, 60)
+        .write_image(
+            pixels.as_raw(),
+            pixels.width(),
+            pixels.height(),
+            image::ExtendedColorType::Rgba8,
+        )
+        .expect("encode avif");
+    assert_eq!(&encoded[4..8], b"ftyp");
+    let cache = ImageCache::new(std::sync::Arc::new(|| {}));
+    let decoded = cache.load(encoded);
+    assert_eq!(decoded.wait(), Ok([8, 6]), "Sankaku previews are AVIF");
+}
+
+#[test]
+fn detail_page_opens_over_the_grid() {
+    let mut shell = Shell::new();
+    let source = FixtureSource::new(24);
+    let page = source
+        .search(&SearchQuery::new("").with_limit(24))
+        .expect("fixture page");
+    {
+        let model = shell.model().expect("fixture model").clone();
+        let generation = model.begin_search("");
+        model.apply_page(generation, String::new(), page);
+    }
+    shell.adopt_posts();
+    shell.open_detail(0);
+    let mut rt = rune::Runtime::new(shell, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.page, Page::Detail);
+    assert!(rt.find("detail-root").is_some());
+    assert!(rt.find("detail-back").is_some());
+    assert!(rt.find("detail-tags").is_some());
+    rt.update(|s: &mut Shell, _| s.close_detail());
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.page, Page::Grid);
+    assert!(rt.find("grid-scroll").is_some());
+}
+
+#[test]
+fn pager_page_keys_move_pages() {
+    let env = TestEnv::new("pager-keys");
+    let mut shell = env.shell_with_posts(20);
+    shell.open_detail(0);
+    let mut rt = rune::Runtime::new(shell, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+    rt.poll = Some(crate::app::poll);
+    rt.on_key = Some(crate::app::on_key);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.detail.index, 0);
+
+    let key = |key| rune::KeyEvent {
+        key,
+        mods: rune::Mods::default(),
+    };
+    rt.key(key(rune::Key::PageDown));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.detail.index, 1, "PageDown moves one page");
+    assert_eq!(rt.state.detail.pager.current(), 1);
+    rt.key(key(rune::Key::PageDown));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.detail.index, 2);
+    rt.key(key(rune::Key::PageUp));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.detail.index, 1, "PageUp moves back one page");
+    rt.key(key(rune::Key::End));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.detail.index, 19, "End goes to the last post");
+    rt.key(key(rune::Key::Home));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.detail.index, 0, "Home goes to the first post");
+    rt.key(key(rune::Key::PageUp));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.detail.index, 0, "PageUp clamps at the first post");
+    rt.key(key(rune::Key::End));
+    rt.frame(1.0 / 60.0);
+    rt.key(key(rune::Key::PageDown));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.detail.index, 19,
+        "PageDown clamps at the last post"
+    );
+}
+
+#[test]
+fn pager_scale_factor_follows_the_window_scale() {
+    let env = TestEnv::new("pager-scale");
+    let mut shell = env.shell_with_posts(20);
+    shell.open_detail(0);
+    let mut rt = rune::Runtime::new(shell, view, (1280.0, 800.0), rune::Env::new(true, 2.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.detail.pager.scale_factor(),
+        2.0,
+        "detail layout forwards cx.env().scale to the release tolerance"
+    );
+}
+
+#[test]
+fn wheel_over_sheet_scrolls_sheet() {
+    let env = TestEnv::new("sheet-wheel");
+    let mut shell = env.shell_with_posts(20);
+    shell.open_detail(0);
+    shell.detail.sheet = true;
+    let mut rt = rune::Runtime::new(shell, view, (1280.0, 400.0), rune::Env::new(true, 1.0));
+    rt.poll = Some(crate::app::poll);
+    frame(&mut rt, 3);
+
+    let (sheet, _) = rt.presented("detail-sheet").expect("the sheet is mounted");
+    let (facts_before, _) = rt.presented("fact-score").expect("the facts are mounted");
+    let page_before = rt.state.detail.pager.page();
+    let index_before = rt.state.detail.index;
+    rt.wheel(sheet[0] + sheet[2] * 0.5, sheet[1] + sheet[3] * 0.5, -300.0);
+    frame(&mut rt, 60);
+    let (facts_after, _) = rt
+        .presented("fact-score")
+        .expect("the facts are still mounted");
+    assert!(
+        facts_after[1] < facts_before[1] - 10.0,
+        "the wheel scrolls the sheet: y {} -> {}",
+        facts_before[1],
+        facts_after[1]
+    );
+    assert_eq!(
+        rt.state.detail.pager.page(),
+        page_before,
+        "the wheel over the sheet must not page"
+    );
+    assert_eq!(
+        rt.state.detail.index, index_before,
+        "the wheel over the sheet must not change the post"
+    );
+}
+
+#[test]
+fn reduced_motion_from_cx() {
+    use crate::detail::pager::Point;
+
+    let env = TestEnv::new("reduced-motion");
+    let mut shell = env.shell_with_posts(20);
+    shell.open_detail(0);
+    let mut rt = rune::Runtime::new(shell, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+    rt.poll = Some(crate::app::poll);
+    rt.frame(0.0);
+    assert!(!rt.state.ui.reduced_motion.get());
+    rt.set_system_reduced_motion(true);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state.ui.reduced_motion.get(),
+        "the host preference reaches UiState"
+    );
+
+    crate::util::env::force_reduce_motion(Some(false));
+    rt.update(|_, _| {});
+    rt.frame(1.0 / 60.0);
+    assert!(
+        !rt.state.ui.reduced_motion.get(),
+        "an explicit env override wins over the host preference"
+    );
+    crate::util::env::force_reduce_motion(None);
+    rt.update(|_, _| {});
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.ui.reduced_motion.get());
+
+    rt.update(|shell, _| {
+        shell.detail.pager.jump_to(0.0);
+        shell.detail.pager.begin_drag(Point::new(0.0, 0.0));
+        shell.detail.pager.drag(Point::new(-100.0, 0.0));
+        assert!(shell.detail.pager.end_drag(-500.0, false));
+        assert!(shell.detail.pager.is_animating());
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.detail.pager.page(),
+        1.0,
+        "reduced motion commits the target on the first tick"
+    );
+    assert!(!rt.state.detail.pager.is_animating());
+
+    rt.update(|shell, _| {
+        shell.detail.zoom.reset();
+        assert!(
+            shell
+                .detail
+                .zoom
+                .double_tap(Point::new(640.0, 400.0), false)
+        );
+        assert!(shell.detail.zoom.is_animating());
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        (rt.state.detail.zoom.scale() - 2.5).abs() < 1e-3,
+        "reduced motion commits the zoom target on the first tick"
+    );
+    assert!(!rt.state.detail.zoom.is_animating());
+}
+
+#[test]
+fn wheel_input_scrolls_the_grid() {
+    let shell = Shell::new();
+    let source = FixtureSource::new(240);
+    let page = source
+        .search(&SearchQuery::new("").with_limit(240))
+        .expect("fixture page");
+    shell
+        .grid
+        .tiles
+        .borrow_mut()
+        .extend(tiles_from_posts(page.posts));
+    let mut rt = rune::Runtime::new(shell, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state.grid.content_height.get() > 800.0,
+        "fixture grid is taller than the viewport: {}",
+        rt.state.grid.content_height.get()
+    );
+    let before = rt.state.grid.offset.get();
+    rt.wheel(640.0, 400.0, -300.0);
+    for _ in 0..10 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        rt.state.grid.offset.get() > before,
+        "wheel moved the scroll offset: {} -> {}",
+        before,
+        rt.state.grid.offset.get()
+    );
+}
+
+#[test]
+fn cache_clear_resets_video_tiles() {
+    let env = TestEnv::new("cache-video");
+    let mut shell = env.shell_with_posts(20);
+    let video_id = {
+        let mut tiles = shell.grid.tiles.borrow_mut();
+        let tile = tiles
+            .iter_mut()
+            .find(|tile| tile.video)
+            .expect("the fixture grid has a video post");
+        tile.thumb_path = Some(PathBuf::from("/cache/gone-video.jpg"));
+        tile.state = TileState::Ready;
+        tile.id
+    };
+    let epoch = shell.grid.cache_epoch.get();
+
+    shell.clear_cache_click();
+    assert!(shell.settings.cache_clear_armed, "the first click arms");
+    assert_eq!(shell.settings.auth_status, "click clear again to confirm");
+    assert_eq!(
+        shell.grid.cache_epoch.get(),
+        epoch,
+        "arming must not clear the cache"
+    );
+
+    shell.clear_cache_click();
+    assert!(!shell.settings.cache_clear_armed);
+    assert_eq!(shell.settings.auth_status, "cache cleared");
+    assert_eq!(
+        shell.grid.cache_epoch.get(),
+        epoch + 1,
+        "a clear bumps the epoch"
+    );
+
+    let tiles = shell.grid.tiles.borrow();
+    let tile = tiles
+        .iter()
+        .find(|tile| tile.id == video_id)
+        .expect("the video tile survives");
+    assert_eq!(tile.thumb_path, None, "the deleted video thumb is dropped");
+    assert_eq!(tile.state, TileState::Loading);
+}
+
+#[test]
+fn cache_clear_reloads_detail() {
+    let env = TestEnv::new("cache-detail");
+    let mut shell = env.shell_with_posts(20);
+    let id = shell
+        .model()
+        .expect("fixture model")
+        .post_at(0)
+        .expect("fixture post")
+        .id;
+    let cache = shell.grid.cache.clone().expect("image cache");
+    shell
+        .detail
+        .images
+        .insert(id, cache.load(fixture_avif(8, 6)));
+    shell
+        .detail
+        .paths
+        .insert(id, Ok(PathBuf::from("/cache/gone.jpg")));
+    shell.detail.path_order.push_back(id);
+    shell
+        .detail
+        .video_paths
+        .insert(id, PathBuf::from("/cache/gone.mp4"));
+    shell.detail.full_image = Some((id, cache.load(fixture_avif(8, 6))));
+    shell.detail.image_order.push_back(id);
+    shell.detail.requests.insert(id, 7);
+    shell.detail.video_ui_text = "1.0 / 2.0".to_owned();
+    shell.detail.video_wait_started = 4.0;
+    shell.detail.image_ready_seen = true;
+    shell.grid.band_dirty.set(false);
+
+    shell.clear_cache_click();
+    shell.clear_cache_click();
+
+    assert!(shell.detail.images.is_empty(), "decoded images are dropped");
+    assert!(shell.detail.paths.is_empty(), "deleted paths are dropped");
+    assert!(shell.detail.path_order.is_empty());
+    assert!(
+        shell.detail.video_paths.is_empty(),
+        "downloaded video paths are dropped"
+    );
+    assert!(
+        shell.detail.full_image.is_none(),
+        "the native full-res handle is dropped"
+    );
+    assert!(shell.detail.image_order.is_empty());
+    assert!(
+        shell.detail.requests.is_empty(),
+        "in-flight ids are dropped"
+    );
+    assert!(shell.detail.video.is_none(), "the video session is closed");
+    assert_eq!(shell.detail.video_wait_started, 0.0);
+    assert!(shell.detail.video_ui_text.is_empty());
+    assert!(!shell.detail.image_ready_seen);
+    assert!(
+        shell.grid.band_dirty.get(),
+        "the active band is marked for a re-request"
+    );
+}
+
+#[test]
+fn zoom_requests_native_once_and_drops_at_rest() {
+    use crate::detail::pager::Point;
+
+    let env = TestEnv::new("detail-native");
+    let mut shell = env.shell_with_posts(20);
+    shell.detail.width = 1280.0;
+    shell.detail.height = 800.0;
+    let (index, id) = {
+        let tiles = shell.grid.tiles.borrow();
+        tiles
+            .iter()
+            .enumerate()
+            .find(|(_, tile)| !tile.video && !tile.animated)
+            .map(|(index, tile)| (index, tile.id))
+            .expect("a static fixture post")
+    };
+    shell.open_detail(index);
+    shell.detail.requests.clear();
+    shell.store_detail_path(id, Ok(PathBuf::from("/cache/fixture-detail.jpg")));
+    shell.ensure_detail_media();
+    assert!(shell.detail.full_image.is_none(), "display tier at rest");
+
+    let center = Point::new(640.0, 400.0);
+    shell.detail.zoom.begin_pinch(center);
+    shell.detail.zoom.pinch(center, 2.0);
+    shell.detail.zoom.end_pinch();
+    assert!(shell.detail.zoom.wants_full_res());
+    assert!(shell.sync_detail_tier(), "zoom requests the native image");
+    assert_eq!(
+        shell.detail.full_image.as_ref().map(|(id, _)| *id),
+        Some(id)
+    );
+    assert!(
+        !shell.sync_detail_tier(),
+        "the native file is requested once"
+    );
+
+    shell.detail.zoom.reset();
+    assert!(shell.sync_detail_tier(), "rest drops the native image");
+    assert!(shell.detail.full_image.is_none());
+}
+
+fn noop_waker() -> rune::Waker {
+    Arc::new(|| {})
+}
+
+#[test]
+fn detail_stale_progress_is_dropped() {
+    let env = TestEnv::new("detail-progress");
+    let shell = env.shell();
+    let model = shell.model().expect("fixture model");
+    for id in 1..=5 {
+        model.note_detail_progress(id, 4096, Some(16 * 1024));
+    }
+    model.retain_detail_progress(|id| id <= 3);
+    for id in 1..=3 {
+        assert!(
+            model.detail_progress(id).is_some(),
+            "active progress for {id} stays"
+        );
+    }
+    for id in 4..=5 {
+        assert!(
+            model.detail_progress(id).is_none(),
+            "abandoned progress for {id} is dropped"
+        );
+    }
+}
+
+fn fixture_avif(width: u32, height: u32) -> Vec<u8> {
+    use image::ImageEncoder as _;
+    let pixels = image::RgbaImage::from_pixel(width, height, image::Rgba([200, 30, 60, 255]));
+    let mut encoded = Vec::new();
+    image::codecs::avif::AvifEncoder::new_with_speed_quality(&mut encoded, 10, 60)
+        .write_image(
+            pixels.as_raw(),
+            pixels.width(),
+            pixels.height(),
+            image::ExtendedColorType::Rgba8,
+        )
+        .expect("encode avif");
+    encoded
+}
+
+#[test]
+fn startup_work_runs_after_on_ready() {
+    let env = TestEnv::new("on-ready");
+    // A file the cache scan can see: the answer must be nonzero to prove the
+    // scan started after `on_ready`, not in `setup`.
+    std::fs::write(env.cache_root().join("probe.bin"), vec![0u8; 4096]).unwrap();
+    let mut shell = env.shell();
+    crate::app::setup(&mut shell, noop_waker());
+    assert!(!shell.grid.searching, "setup must not start a search");
+    assert_eq!(shell.post_count(), 0, "setup must not have posts yet");
+    assert!(shell.grid.tiles.borrow().is_empty());
+
+    let mut rt = rune::Runtime::new(shell, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+    rt.poll = Some(crate::app::poll);
+    rt.update(|shell, tx| shell.on_ready(tx));
+    assert!(
+        rt.state.grid.searching,
+        "on_ready starts the restored search"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while rt.state.settings.cache_bytes < 4096 && Instant::now() < deadline {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        rt.state.settings.cache_bytes >= 4096,
+        "on_ready starts the cache scan: saw {} bytes",
+        rt.state.settings.cache_bytes
+    );
+}
+
+#[test]
+fn on_ready_starts_one_search() {
+    let env = TestEnv::new("on-ready-once");
+    let mut shell = env.shell();
+    crate::app::setup(&mut shell, noop_waker());
+    let model = shell.model().expect("fixture model").clone();
+    let mut rt = rune::Runtime::new(shell, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+    rt.poll = Some(crate::app::poll);
+
+    rt.update(|shell, tx| shell.on_ready(tx));
+    let generation = model.search_gen();
+    assert!(rt.state.grid.searching);
+    let query = rt.state.grid.last_query.clone();
+
+    rt.update(|shell, tx| shell.on_ready(tx));
+    assert_eq!(
+        model.search_gen(),
+        generation,
+        "a second on_ready must not start another search"
+    );
+    assert!(
+        rt.state.grid.searching,
+        "the first search is still in flight"
+    );
+    assert_eq!(rt.state.grid.last_query, query);
+
+    // A search started before readiness (a source switch or submit) is kept.
+    let env = TestEnv::new("on-ready-prior");
+    let mut shell = env.shell();
+    crate::app::setup(&mut shell, noop_waker());
+    let model = shell.model().expect("fixture model").clone();
+    let mut rt = rune::Runtime::new(shell, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+    rt.poll = Some(crate::app::poll);
+    rt.update(|shell, _| shell.start_search("prior".to_owned()));
+    let generation = model.search_gen();
+    rt.update(|shell, tx| shell.on_ready(tx));
+    assert_eq!(
+        model.search_gen(),
+        generation,
+        "on_ready must not overwrite a search already in flight"
+    );
+    assert_eq!(rt.state.grid.last_query, "prior");
+}
+
+#[test]
+fn startup_with_stored_account_waits_for_auth_then_searches_once() {
+    let env = TestEnv::new("auth-startup");
+    let model = model_with_account(&env, SOURCE_GELBOORU, "42", "sekrit");
+    model.remember_query("cats");
+    let generation = model.search_gen();
+    let mut shell = Shell::with_model(Ok(model.clone()));
+    hold_searches(&mut shell);
+    crate::app::setup(&mut shell, noop_waker());
+    let mut rt = rune::Runtime::new(shell, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+    rt.poll = Some(crate::app::poll);
+
+    rt.update(|shell, tx| shell.on_ready(tx));
+    assert!(
+        !rt.state.grid.searching,
+        "startup must wait for the stored sign-in"
+    );
+    assert_eq!(model.search_gen(), generation, "no search before auth");
+    assert!(
+        rt.state.settings.auth_phase.is_in_flight(),
+        "the stored login is restoring"
+    );
+
+    wait_for_auth(&mut rt);
+    assert_eq!(
+        rt.state.settings.auth_phase,
+        AuthPhase::SignedIn {
+            user: "42".to_owned()
+        }
+    );
+    assert!(rt.state.grid.searching, "success starts the restored search");
+    assert_eq!(
+        model.search_gen(),
+        generation + 1,
+        "exactly one search after auth"
+    );
+    assert_eq!(rt.state.grid.last_query, "cats", "the stored query is back");
+    assert_eq!(model.query(), "cats");
+
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(
+        model.search_gen(),
+        generation + 1,
+        "a landed auth answer must not start a second search"
+    );
+}
+
+#[test]
+fn startup_auth_failure_holds_search_and_shows_a_prompt() {
+    let env = TestEnv::new("auth-startup-fail");
+    let model = model_with_account(&env, SOURCE_GELBOORU, "42", "");
+    let generation = model.search_gen();
+    let mut shell = Shell::with_model(Ok(model.clone()));
+    hold_searches(&mut shell);
+    crate::app::setup(&mut shell, noop_waker());
+    let mut rt = rune::Runtime::new(shell, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+    rt.poll = Some(crate::app::poll);
+
+    rt.update(|shell, tx| shell.on_ready(tx));
+    assert!(!rt.state.grid.searching, "no guest search before auth");
+    wait_for_auth(&mut rt);
+    rt.frame(1.0 / 60.0);
+
+    let AuthPhase::Failed { reason } = &rt.state.settings.auth_phase else {
+        panic!(
+            "a failed restore must expose the failure: {:?}",
+            rt.state.settings.auth_phase
+        );
+    };
+    assert!(reason.contains("required"), "clear reason: {reason}");
+    assert!(
+        !rt.state.grid.searching,
+        "a failed sign-in must not silently search as a guest"
+    );
+    assert_eq!(model.search_gen(), generation);
+    assert!(rt.find("auth-banner").is_some(), "the failure is visible");
+    assert!(rt.find("auth-retry").is_some(), "retry is offered");
+    assert!(
+        rt.find("auth-browse").is_some(),
+        "browse signed out is offered"
+    );
+}
+
+#[test]
+fn sign_in_success_refreshes_the_current_search_once() {
+    let env = TestEnv::new("auth-signin");
+    let model = model_with_account(&env, SOURCE_GELBOORU, "", "");
+    let generation = model.search_gen();
+    let mut shell = Shell::with_model(Ok(model.clone()));
+    hold_searches(&mut shell);
+    shell.grid.last_query = "cats".to_owned();
+    shell.open_settings();
+    shell.settings.user_field.text = "42".to_owned();
+    shell.settings.key_field.text = "sekrit".to_owned();
+
+    shell.sign_in();
+    let request = shell.settings.auth_request;
+    assert!(request > 0, "sign in queues one auth request");
+    assert!(shell.settings.auth_phase.is_in_flight());
+    shell.sign_in();
+    assert_eq!(
+        shell.settings.auth_request, request,
+        "a second press while in flight must not queue another task"
+    );
+
+    let mut rt = rune::Runtime::new(shell, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+    rt.poll = Some(crate::app::poll);
+    wait_for_auth(&mut rt);
+    assert_eq!(
+        rt.state.settings.auth_phase,
+        AuthPhase::SignedIn {
+            user: "42".to_owned()
+        }
+    );
+    assert!(rt.state.grid.searching, "success refreshes the grid");
+    assert_eq!(
+        model.search_gen(),
+        generation + 1,
+        "the refresh starts exactly one search"
+    );
+    assert_eq!(rt.state.grid.last_query, "cats", "same query");
+    assert_eq!(model.query(), "cats");
+
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(
+        model.search_gen(),
+        generation + 1,
+        "the refresh runs once"
+    );
+}
+
+#[test]
+fn sign_in_failure_leaves_the_grid_untouched_and_shows_the_error() {
+    let env = TestEnv::new("auth-signin-fail");
+    let model = model_with_account(&env, SOURCE_GELBOORU, "42", "sekrit");
+    let mut shell = Shell::with_model(Ok(model.clone()));
+    hold_searches(&mut shell);
+    let page = FixtureSource::new(6)
+        .search(&SearchQuery::new("").with_limit(6))
+        .expect("fixture page");
+    let generation = model.begin_search("kept");
+    model.apply_page(generation, "kept".to_owned(), page);
+    shell.adopt_posts();
+    shell.grid.last_query = "kept".to_owned();
+    let posts = model.post_count();
+    shell.open_settings();
+    shell.settings.user_field.text = "42".to_owned();
+    shell.settings.key_field.text = "wrong".to_owned();
+    shell.sign_in();
+    let request = shell.settings.auth_request;
+    // Drop the real (local) Gelbooru answer and inject a rejection instead.
+    shell.tasks.auth.cancel();
+
+    assert!(shell.handle_auth_answer(AuthAnswer {
+        request,
+        choice: SourceChoice::Gelbooru,
+        result: Err("login rejected".to_owned()),
+    }));
+    let AuthPhase::Failed { reason } = &shell.settings.auth_phase else {
+        panic!("the failure state is visible");
+    };
+    assert_eq!(reason, "login rejected");
+    assert_eq!(model.post_count(), posts, "the grid keeps its posts");
+    assert_eq!(model.search_gen(), generation, "no refresh on failure");
+    assert!(!shell.grid.searching);
+
+    let mut rt = rune::Runtime::new(shell, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    let status = rt
+        .accessibility_json()
+        .to_string()
+        .contains("login rejected");
+    assert!(status, "the account section shows the masked reason");
+}
+
+#[test]
+fn late_auth_answers_do_not_apply_to_another_source_or_request() {
+    let env = TestEnv::new("auth-late");
+    let model = model_with_account(&env, SOURCE_GELBOORU, "", "");
+    let mut shell = Shell::with_model(Ok(model.clone()));
+    hold_searches(&mut shell);
+    shell.open_settings();
+    shell.settings.user_field.text = "42".to_owned();
+    shell.settings.key_field.text = "sekrit".to_owned();
+    shell.sign_in();
+    let request = shell.settings.auth_request;
+    shell.tasks.auth.cancel();
+    let generation = model.search_gen();
+
+    assert!(
+        !shell.handle_auth_answer(AuthAnswer {
+            request,
+            choice: SourceChoice::Sankaku,
+            result: Ok(()),
+        }),
+        "an answer for another source is ignored"
+    );
+    assert!(
+        !shell.handle_auth_answer(AuthAnswer {
+            request: request.wrapping_sub(1),
+            choice: SourceChoice::Gelbooru,
+            result: Ok(()),
+        }),
+        "an answer for an older request is ignored"
+    );
+    assert!(!shell.grid.searching, "a stale answer starts no search");
+    assert_eq!(model.search_gen(), generation);
+    assert!(
+        shell.settings.auth_phase.is_in_flight(),
+        "a stale answer does not change the current auth state"
+    );
+}
+
+#[test]
+fn source_switch_with_a_stored_account_authenticates_before_searching() {
+    let env = TestEnv::new("auth-switch");
+    let model = model_with_account(&env, SOURCE_FIXTURE, "42", "sekrit");
+    let mut shell = Shell::with_model(Ok(model.clone()));
+    hold_searches(&mut shell);
+    shell.grid.last_query = "old".to_owned();
+    let generation = model.search_gen();
+
+    shell.switch_source(SourceChoice::Gelbooru);
+    assert_eq!(model.choice(), SourceChoice::Gelbooru);
+    assert!(!shell.grid.searching, "switch waits for the stored sign-in");
+    assert!(shell.settings.auth_phase.is_in_flight());
+    assert_eq!(shell.grid.last_query, "", "the old source's query is dropped");
+    assert!(
+        shell.grid.tiles.borrow().is_empty(),
+        "the old source's grid is cleared"
+    );
+    assert_eq!(
+        model.search_gen(),
+        generation + 2,
+        "the switch and the pre-auth clear reset the search generation"
+    );
+
+    let mut rt = rune::Runtime::new(shell, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+    rt.poll = Some(crate::app::poll);
+    wait_for_auth(&mut rt);
+    assert_eq!(
+        rt.state.settings.auth_phase,
+        AuthPhase::SignedIn {
+            user: "42".to_owned()
+        }
+    );
+    assert!(rt.state.grid.searching, "success searches the new source");
+    assert_eq!(
+        model.search_gen(),
+        generation + 3,
+        "one search after the switch's generation bumps"
+    );
+}
+
+#[test]
+fn source_switch_without_a_stored_account_searches_as_guest() {
+    let env = TestEnv::new("auth-switch-guest");
+    let model = model_with_account(&env, SOURCE_FIXTURE, "", "");
+    let mut shell = Shell::with_model(Ok(model.clone()));
+    hold_searches(&mut shell);
+    let generation = model.search_gen();
+
+    shell.switch_source(SourceChoice::Gelbooru);
+    assert_eq!(model.choice(), SourceChoice::Gelbooru);
+    assert!(shell.grid.searching, "no account: the guest search starts at once");
+    assert_eq!(shell.settings.auth_phase, AuthPhase::SignedOut);
+    assert_eq!(
+        model.search_gen(),
+        generation + 2,
+        "switch and guest search bump the generation"
+    );
+}
+
+#[test]
+fn sign_out_clears_the_authenticated_grid_and_searches_as_guest() {
+    let env = TestEnv::new("auth-signout-refresh");
+    let model = model_with_account(&env, SOURCE_GELBOORU, "42", "sekrit");
+    model.authenticate().expect("Gelbooru login is local");
+    let mut shell = Shell::with_model(Ok(model.clone()));
+    hold_searches(&mut shell);
+    let page = FixtureSource::new(6)
+        .search(&SearchQuery::new("").with_limit(6))
+        .expect("fixture page");
+    let generation = model.begin_search("kept");
+    model.apply_page(generation, "kept".to_owned(), page);
+    shell.adopt_posts();
+    shell.grid.last_query = "kept".to_owned();
+    let generation = model.search_gen();
+
+    shell.sign_out();
+    assert!(!model.is_authenticated());
+    assert_eq!(shell.settings.auth_phase, AuthPhase::SignedOut);
+    assert!(shell.grid.searching, "sign out refreshes the grid");
+    assert!(
+        shell.grid.tiles.borrow().is_empty(),
+        "authenticated results do not survive sign out"
+    );
+    assert_eq!(
+        model.search_gen(),
+        generation + 1,
+        "one guest search replaces the session results"
+    );
+    assert_eq!(shell.grid.last_query, "kept", "the query is kept");
+}
+
+#[test]
+fn pending_image_does_not_poll() {
+    let env = TestEnv::new("pending-image");
+    let mut shell = env.shell_with_posts(20);
+    let model = shell.model().expect("fixture model").clone();
+    let index = model
+        .posts_snapshot()
+        .iter()
+        .position(|post| !post.is_video())
+        .expect("a static fixture post");
+    let id = model.post_at(index).expect("post").id;
+    shell.open_detail(index);
+    // Drop the in-flight detail request so its answer cannot race the assertion.
+    shell.detail.requests.clear();
+    model.retain_detail_progress(|_| false);
+
+    let bytes = fixture_avif(64, 64);
+    let mut rt = rune::Runtime::new(shell, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+    rt.update(move |shell, tx| {
+        let cache = shell.grid.cache.clone().expect("image cache");
+        let image = cache.load(bytes);
+        assert!(!image.is_ready(), "the image is still decoding");
+        shell.detail.images.insert(id, image);
+        shell.detail.image_ready_seen = false;
+        assert!(
+            !crate::app::poll(shell, 0.1, tx),
+            "a pending image must not report a visible change"
+        );
+    });
+}
+
+fn counted_waker() -> (rune::Waker, Arc<std::sync::atomic::AtomicUsize>) {
+    let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = Arc::clone(&wakes);
+    let waker: rune::Waker = Arc::new(move || {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
+    (waker, wakes)
+}
+
+#[test]
+fn scroll_with_unchanged_band_does_not_wake() {
+    use std::sync::atomic::Ordering;
+
+    let env = TestEnv::new("scroll-band-wake");
+    let mut shell = env.shell_with_posts(60);
+    shell.grid.viewport_width = 1280.0;
+    shell.relayout();
+    let (waker, wakes) = counted_waker();
+    shell.ui.waker = Some(waker);
+    let mut rt = rune::Runtime::new(shell, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    // The first scroll report may mount the initial band; only later samples matter.
+    wakes.store(0, Ordering::SeqCst);
+
+    let (_, offset, viewport, tiles) = rt.state.test_grid_state();
+    let band = layout::band(&tiles, offset, viewport);
+    assert!(band.last > band.first, "the fixture grid mounts tiles");
+    let bottom = offset + viewport + layout::BAND_PREFETCH_PX;
+    let next_y = tiles[band.last..]
+        .iter()
+        .map(|tile| tile.rect.y)
+        .fold(f32::INFINITY, f32::min);
+    let room = next_y - bottom;
+    assert!(
+        room > 2.0,
+        "the fixture band has room before the next tile enters: {room}"
+    );
+    let target = offset + (room * 0.5).min(32.0);
+    assert_eq!(
+        wakes.load(Ordering::SeqCst),
+        0,
+        "the first frames are quiet"
+    );
+
+    rt.update(|_, tx| tx.scroll_to_instant("grid-scroll", 0.0, target));
+    rt.frame(1.0 / 60.0);
+    assert!(
+        (rt.state.grid.offset.get() - target).abs() < 0.5,
+        "the offset moved: {offset} -> {} (target {target})",
+        rt.state.grid.offset.get()
+    );
+    assert_eq!(
+        wakes.load(Ordering::SeqCst),
+        0,
+        "a sample that keeps the band must not call the waker"
+    );
+    let keys = rt.state.test_item_keys();
+    assert!(
+        keys.iter().any(|key| rt.presented(key).is_some()),
+        "the scrolled band still mounts a tile: {keys:?}"
+    );
+}
+
+#[test]
+fn near_end_wakes_only_on_an_allowed_trip() {
+    use std::sync::atomic::Ordering;
+
+    let env = TestEnv::new("near-end-wake");
+    let mut shell = env.shell_with_posts(240);
+    shell.grid.viewport_width = 1280.0;
+    shell.relayout();
+    let (waker, wakes) = counted_waker();
+    shell.ui.waker = Some(waker);
+    let mut rt = rune::Runtime::new(shell, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    wakes.store(0, Ordering::SeqCst);
+    assert!(
+        !rt.state.grid.latch.get().fired(),
+        "at the top the latch is armed"
+    );
+
+    let max = (rt.state.grid.content_height.get() - rt.state.grid.viewport_height.get()).max(0.0);
+    rt.update(|_, tx| tx.scroll_to_instant("grid-scroll", 0.0, max));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.grid.near_end_due.get(), "the grid end is due");
+    assert_eq!(
+        wakes.load(Ordering::SeqCst),
+        1,
+        "the allowed near-end trip wakes once"
+    );
+
+    rt.state.grid.near_end_due.set(false);
+    wakes.store(0, Ordering::SeqCst);
+    rt.update(|_, tx| tx.scroll_to_instant("grid-scroll", 0.0, max - 1.0));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        wakes.load(Ordering::SeqCst),
+        0,
+        "a fired latch does not wake again until it re-arms"
+    );
+}
+
+#[test]
+fn wheel_near_end_requests_the_next_page() {
+    let env = TestEnv::new("near-end-page");
+    let mut shell = env.shell();
+    let source = FixtureSource::new(240);
+    let mut page = source
+        .search(&SearchQuery::new("").with_limit(20))
+        .expect("fixture page");
+    page.has_more = true;
+    let model = shell.model().expect("fixture model").clone();
+    let generation = model.begin_search("");
+    model.apply_page(generation, String::new(), page);
+    shell.adopt_posts();
+    shell.grid.viewport_width = 1280.0;
+    shell.relayout();
+    let mut rt = rune::Runtime::new(shell, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+    rt.poll = Some(crate::app::poll);
+    frame(&mut rt, 3);
+    assert_eq!(rt.state.post_count(), 20, "the first page is loaded");
+
+    rt.wheel(640.0, 400.0, -4000.0);
+    let mut frames = 0;
+    while rt.state.post_count() == 20 && frames < 300 {
+        rt.frame(1.0 / 60.0);
+        frames += 1;
+    }
+    assert!(
+        rt.state.post_count() > 20,
+        "a wheel scroll to the near end loads the next page (offset {}, frames {frames})",
+        rt.state.grid.offset.get()
+    );
+    assert!(
+        !rt.state.grid.tiles.borrow().is_empty(),
+        "the appended page mounts tiles"
+    );
+}
+
+#[test]
+fn drag_from_gutter_scrolls() {
+    let env = TestEnv::new("drag-gutter");
+    let mut shell = env.shell_with_posts(20);
+    shell.grid.viewport_width = 1280.0;
+    shell.relayout();
+    shell.grid.drag.enabled.set(true);
+    let mut rt = rune::Runtime::new(shell, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    let before = rt.state.grid.offset.get();
+    rt.pointer_down(4.0, 400.0);
+    rt.pointer_move(4.0, 280.0);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(4.0, 280.0);
+    let after = rt.state.grid.offset.get();
+    assert!(
+        after >= before + 110.0,
+        "a gutter drag scrolls by the drag distance: {before} -> {after}"
+    );
+}
+
+#[test]
+fn drag_from_footer_scrolls() {
+    let env = TestEnv::new("drag-footer");
+    let mut shell = env.shell_with_posts(20);
+    shell.grid.viewport_width = 1280.0;
+    shell.relayout();
+    shell.grid.drag.enabled.set(true);
+    let mut rt = rune::Runtime::new(shell, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    let (content, _, viewport, _) = rt.state.test_grid_state();
+    let target = (content - viewport + 60.0).max(0.0);
+    rt.update(|_, tx| tx.scroll_to_instant("grid-scroll", 0.0, target));
+    rt.frame(1.0 / 60.0);
+    let (x, y) = rt
+        .find("end-footer")
+        .expect("the footer is visible near the end");
+    let before = rt.state.grid.offset.get();
+    rt.pointer_down(x, y);
+    rt.pointer_move(x, y + 120.0);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(x, y + 120.0);
+    let after = rt.state.grid.offset.get();
+    assert!(
+        after <= before - 110.0,
+        "a footer drag scrolls up by the drag distance: {before} -> {after}"
+    );
+}
+
+#[test]
+fn drag_on_tile_does_not_double_step() {
+    let env = TestEnv::new("drag-tile");
+    let mut shell = env.shell_with_posts(20);
+    shell.grid.viewport_width = 1280.0;
+    shell.relayout();
+    shell.grid.drag.enabled.set(true);
+    let mut rt = rune::Runtime::new(shell, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    let key = rt
+        .state
+        .test_item_keys()
+        .into_iter()
+        .next()
+        .expect("a mounted tile key");
+    let (x, y) = rt.find(&key).expect("mounted tile centre");
+    let before = rt.state.grid.offset.get();
+    rt.pointer_down(x, y);
+    rt.pointer_move(x, y - 120.0);
+    rt.frame(1.0 / 60.0);
+    let after = rt.state.grid.offset.get();
+    rt.pointer_up(x, y - 120.0);
+    let single = (before + 120.0).min(rt.state.grid.content_height.get());
+    assert!(
+        (after - single).abs() <= 2.0,
+        "a tile drag steps once: expected ~{single}, got {after}"
+    );
+    assert!(
+        (after - (before + 240.0)).abs() > 2.0,
+        "the viewport handler must not step the tile gesture again"
+    );
+}
+
+#[test]
+fn hud_is_idle_when_disabled() {
+    let env = TestEnv::new("hud-disabled");
+    let mut shell = env.shell();
+    let perf_hud = shell
+        .model()
+        .expect("fixture model")
+        .settings
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .perf_hud;
+    assert!(!perf_hud, "the default settings keep the HUD off");
+
+    let stats = FrameStats {
+        enabled: true,
+        p50_ms: 1.0,
+        p95_ms: 2.0,
+        refresh_hz: 60.0,
+        drops: 3,
+        frames: 10,
+    };
+    assert!(
+        !crate::state::hud::commit(&mut shell, stats),
+        "update_if is false with the HUD off"
+    );
+    assert_eq!(
+        shell.ui.frame_stats,
+        FrameStats::default(),
+        "a disabled HUD never commits a sample"
+    );
+
+    let hud = Hud::new();
+    assert!(!hud.enabled(), "a new HUD starts disabled");
+    assert_eq!(
+        hud.observe_sample(Some(2.0), Some(60.0), false, 500.0),
+        None,
+        "a disabled gate drops every sample"
+    );
+}
+
+#[test]
+fn hud_accumulator_reports_percentiles() {
+    let mut acc = HudAccumulator::default();
+    for i in 1..=20u64 {
+        let now_ms = (i - 1) as f64 * 10.0;
+        assert_eq!(
+            acc.observe(Some(i as f64), Some(60.0), false, now_ms),
+            None,
+            "no publish before the 250 ms boundary"
+        );
+    }
+    let stats = acc
+        .observe(None, None, true, 250.0)
+        .expect("the 250 ms boundary publishes");
+    assert_eq!(stats.frames, 20);
+    assert_eq!(stats.drops, 1);
+    assert_eq!(stats.refresh_hz, 60.0);
+    assert_eq!(stats.p50_ms, 11.0);
+    assert_eq!(stats.p95_ms, 19.0);
+    assert!(stats.enabled);
+    assert_eq!(
+        acc.observe(Some(5.0), Some(60.0), false, 300.0),
+        None,
+        "the next publish waits for another cadence"
+    );
+}
+
+#[test]
+fn build_stamp_is_baked() {
+    let stamp = crate::build_stamp();
+    assert!(stamp.contains(env!("CARGO_PKG_VERSION")), "{stamp}");
+    assert!(!stamp.contains("unknown"), "{stamp}");
+}
+
+#[test]
+fn hud_commits_only_on_change() {
+    let env = TestEnv::new("hud-commit");
+    let mut shell = env.shell();
+    shell.toggle_hud();
+    let stats = FrameStats {
+        enabled: true,
+        p50_ms: 1.25,
+        p95_ms: 4.5,
+        refresh_hz: 60.0,
+        drops: 2,
+        frames: 42,
+    };
+    assert!(
+        crate::state::hud::commit(&mut shell, stats),
+        "a changed sample commits"
+    );
+    assert_eq!(shell.ui.frame_stats, stats);
+    assert!(
+        !crate::state::hud::commit(&mut shell, stats),
+        "the same sample does not commit twice"
+    );
+    let next = FrameStats { drops: 3, ..stats };
+    assert!(
+        crate::state::hud::commit(&mut shell, next),
+        "a new drop count commits"
+    );
+}
+
+#[test]
+fn top_bar_fits_the_window_before_layout_and_without_a_model() {
+    let shell = Shell::with_model(Err(
+        "io error: Read-only file system (os error 30)".to_owned()
+    ));
+    let mut rt = rune::Runtime::new(shell, view, (390.0, 844.0), rune::Env::new(true, 3.0));
+    rt.frame(0.0);
+
+    let (bar, _) = rt.presented("topbar").expect("top bar");
+    assert_eq!(bar, [0.0, 0.0, 390.0, 68.0]);
+    let (query, _) = rt.presented("query").expect("search field");
+    assert!(
+        query[0] >= 0.0 && query[0] + query[2] <= 390.0 + 0.5,
+        "the search field overflows a phone-width window: {query:?}"
+    );
+}
+
+#[test]
+fn top_bar_and_detail_chrome_respect_the_safe_area() {
+    let env = TestEnv::new("safe-area");
+    let mut rt = rune::Runtime::new(
+        env.shell_with_posts(20),
+        view,
+        (390.0, 844.0),
+        rune::Env::new(true, 3.0),
+    );
+    rt.set_safe_area([24.0, 16.0, 34.0, 8.0]);
+    rt.frame(0.0);
+
+    let (bar, _) = rt.presented("topbar").expect("top bar");
+    assert_eq!(bar, [8.0, 24.0, 390.0 - 8.0 - 16.0, 68.0]);
+
+    rt.update(|s: &mut Shell, _| s.open_detail(0));
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    let (area, _) = rt.presented("detail-area").expect("detail area");
+    assert!(
+        area[0].abs() < 0.5
+            && area[1].abs() < 0.5
+            && (area[2] - 390.0).abs() < 0.5
+            && (area[3] - 844.0).abs() < 0.5,
+        "the media area must span the full window: {area:?}"
+    );
+    let (tags, _) = rt.presented("detail-tags").expect("tags button");
+    assert!(
+        tags[1] + tags[3] <= 844.0 - 34.0 + 0.5,
+        "the tags button runs under the navigation bar: {tags:?}"
+    );
+    let (back, _) = rt.presented("detail-back").expect("back button");
+    assert!(
+        back[0] >= 8.0 + 12.0 - 0.5 && back[1] >= 24.0 + 12.0 - 0.5,
+        "the back button sits under the status bar or cutout: {back:?}"
+    );
+    let (next, _) = rt.presented("detail-next").expect("next button");
+    assert!(
+        next[0] + next[2] <= 390.0 - 16.0 - 12.0 + 0.5,
+        "the next button runs into the right cutout: {next:?}"
+    );
+
+    rt.update(|s: &mut Shell, _| s.detail.sheet = true);
+    rt.frame(1.0 / 60.0);
+    let (sheet, _) = rt.presented("detail-sheet").expect("detail sheet");
+    assert!(
+        sheet[0] >= 8.0 - 0.5 && sheet[0] + sheet[2] <= 390.0 - 16.0 + 0.5,
+        "the sheet runs into a side cutout: {sheet:?}"
+    );
+    assert!(
+        sheet[1] + sheet[3] <= 844.0 - 34.0 + 0.5,
+        "the sheet runs under the navigation bar: {sheet:?}"
+    );
+}
+
+#[test]
+fn settings_panel_respects_the_safe_area() {
+    let env = TestEnv::new("settings-safe");
+    let mut rt = rune::Runtime::new(
+        env.shell_with_posts(20),
+        view,
+        (390.0, 844.0),
+        rune::Env::new(true, 3.0),
+    );
+    rt.set_safe_area([24.0, 0.0, 34.0, 0.0]);
+    rt.update(|s: &mut Shell, _| s.open_settings());
+    rt.frame(0.0);
+    let (panel, _) = rt.presented("settings-panel").expect("settings panel");
+    assert!(
+        panel[1] >= 24.0 + 12.0 - 0.5,
+        "the settings panel starts under the status bar: {panel:?}"
+    );
+}
+
+#[test]
+fn touch_swipe_scrolls_without_drag_to_scroll() {
+    let env = TestEnv::new("touch-scroll");
+    let mut rt = rune::Runtime::new(
+        env.shell_with_posts(240),
+        view,
+        (390.0, 844.0),
+        rune::Env::new(true, 3.0),
+    );
+    rt.frame(0.0);
+    frame(&mut rt, 3);
+    assert!(
+        !rt.state.grid.drag.enabled.get(),
+        "drag-to-scroll is a desktop opt-in, off by default"
+    );
+
+    rt.touch(1, TouchPhase::Started, 195.0, 600.0, 0.0);
+    for i in 1..=6u32 {
+        rt.touch(
+            1,
+            TouchPhase::Moved,
+            195.0,
+            600.0 - 40.0 * i as f32,
+            f64::from(i) * 0.01,
+        );
+    }
+    rt.touch(1, TouchPhase::Ended, 195.0, 360.0, 0.07);
+    frame(&mut rt, 12);
+
+    let (_, offset, _, _) = rt.state.test_grid_state();
+    assert!(offset > 100.0, "swipe did not scroll the grid: offset {offset}");
+}
+
+#[test]
+fn touch_swipe_still_scrolls_with_drag_to_scroll_on() {
+    let env = TestEnv::new("touch-drag-scroll");
+    let shell = env.shell_with_posts(240);
+    shell.grid.drag.enabled.set(true);
+    let mut rt = rune::Runtime::new(shell, view, (390.0, 844.0), rune::Env::new(true, 3.0));
+    rt.frame(0.0);
+    frame(&mut rt, 3);
+
+    rt.touch(1, TouchPhase::Started, 195.0, 600.0, 0.0);
+    for i in 1..=6u32 {
+        rt.touch(
+            1,
+            TouchPhase::Moved,
+            195.0,
+            600.0 - 40.0 * i as f32,
+            f64::from(i) * 0.01,
+        );
+    }
+    rt.touch(1, TouchPhase::Ended, 195.0, 360.0, 0.07);
+    frame(&mut rt, 12);
+
+    let (_, offset, _, _) = rt.state.test_grid_state();
+    assert!(offset > 100.0, "opt-in drag did not scroll: offset {offset}");
+}

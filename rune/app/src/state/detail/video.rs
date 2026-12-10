@@ -1,0 +1,805 @@
+//! Detail video lifecycle: the explicit state machine, session commands and the
+//! asynchronous open path.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use leafbooru_core::models::PostId;
+use rune::Tx;
+
+use crate::detail::video::{VideoSession, VideoSource, fit_render_size};
+use crate::util::env::detail_log;
+
+use super::Shell;
+use crate::state::tasks::VideoOpenAnswer;
+
+/// Opening a session builds an mpv engine on a worker; the UI keeps a bounded
+/// wait so a stream that never opens falls to `Failed` instead of spinning.
+const VIDEO_OPEN_TIMEOUT_SECS: f64 = 10.0;
+/// Opening has no frames to wake the UI; poll it at this rate until the answer
+/// arrives (or the timeout fires).
+const VIDEO_OPEN_POLL_MS: u64 = 100;
+/// Playing samples position/duration/buffering at this rate. Frames themselves
+/// bypass poll through `Pixels`; this timer only keeps a stalled stream alive.
+const VIDEO_SAMPLE_SECS: f64 = 0.5;
+/// The scrub/control bar hides after this long without input while playing.
+const VIDEO_CHROME_HIDE_SECS: f64 = 3.0;
+/// Cycle order for the speed chip; session-only, never persisted.
+const VIDEO_SPEEDS: [f64; 4] = [0.5, 1.0, 1.5, 2.0];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum VideoState {
+    Idle,
+    Opening { request: u64, id: PostId },
+    Playing,
+    Paused,
+    Ended,
+    Failed { message: String },
+}
+
+/// Engine/render errors go through here before they reach the UI. Never keep
+/// the URL, headers, local path or mpv message: those leak credentials and the
+/// cache layout.
+pub(crate) fn mask_video_error(_error: &str) -> String {
+    "video playback failed".to_owned()
+}
+
+impl Shell {
+    /// Drop the video attempt/session. Cancels a queued or running open so a
+    /// late answer is discarded instead of attaching to a page it no longer
+    /// belongs to.
+    pub(crate) fn reset_video(&mut self) {
+        self.tasks.video_open.cancel();
+        self.detail.video = None;
+        self.detail.video_request = None;
+        self.detail.video_state = VideoState::Idle;
+        self.detail.video_error = None;
+        self.detail.buffering = false;
+        self.detail.video_ui_text.clear();
+        self.detail.video_position = 0.0;
+        self.detail.video_duration = 0.0;
+        self.detail.video_buffered = 0.0;
+        self.detail.video_speed = 1.0;
+        self.detail.video_sampled_at = 0.0;
+        self.detail.video_wait_started = 0.0;
+        self.detail.video_chrome_visible = true;
+        self.detail.video_chrome_deadline = None;
+        self.detail.video_chrome_dirty = false;
+    }
+
+    /// Close the session from the app close/quit flush hooks.
+    pub(crate) fn shutdown_video(&mut self) {
+        self.reset_video();
+    }
+
+    /// A session, a live open request, or a remembered failure for `id`. The
+    /// remembered failure keeps `ensure_detail_media` from reopening on every
+    /// frame; `retry_video` clears it.
+    pub(crate) fn video_is_current(&self, id: PostId) -> bool {
+        self.detail
+            .video
+            .as_ref()
+            .is_some_and(|(video_id, _)| *video_id == id)
+            || self
+                .detail
+                .video_request
+                .is_some_and(|(video_id, _)| video_id == id)
+            || matches!(
+                self.detail.video_state,
+                VideoState::Opening { id: video_id, .. } if video_id == id
+            )
+    }
+
+    /// The current detail post when it owns the video state (or a failed
+    /// attempt). Chrome uses this to decide whether the video HUD belongs on
+    /// screen.
+    pub(crate) fn current_video_id(&self) -> Option<PostId> {
+        let current = self.current_detail_id()?;
+        self.video_is_current(current).then_some(current)
+    }
+
+    /// Queue the engine construction on a worker. Only the request identity and
+    /// the target size are built here; the UI thread never calls `Engine::video`,
+    /// `attach_sw_render` or `load`.
+    pub(crate) fn open_video(&mut self, id: PostId, source: VideoSource) {
+        let Some(model) = self.model().cloned() else {
+            return;
+        };
+        let Some(post) = model.post_at(self.detail.index) else {
+            return;
+        };
+        if post.id != id {
+            return;
+        }
+        let settings = model
+            .settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let scale = self.ui.scale.get().max(0.1);
+        let aspect = if post.height == 0 {
+            1.0
+        } else {
+            post.width as f32 / post.height as f32
+        };
+        let (media_width, media_height) =
+            leafbooru_core::contain_size(self.detail.width, self.detail.height, aspect);
+        let destination = (
+            (media_width * scale).round() as u32,
+            (media_height * scale).round() as u32,
+        );
+        let source_size = (post.width > 0 && post.height > 0).then_some((post.width, post.height));
+        let target = fit_render_size(destination, source_size);
+        let request = self.detail.video_next_request.max(1);
+        self.detail.video_next_request = request.wrapping_add(1);
+        self.tasks.video_open.cancel();
+        self.detail.video = None;
+        let native_generation = crate::detail::video::prepare_native_surface(target.0, target.1);
+        self.detail.video_request = Some((id, request));
+        self.detail.video_state = VideoState::Opening { request, id };
+        self.detail.video_error = None;
+        self.detail.buffering = false;
+        self.detail.video_ui_text.clear();
+        self.detail.video_position = 0.0;
+        self.detail.video_duration = 0.0;
+        self.detail.video_buffered = 0.0;
+        self.detail.video_speed = 1.0;
+        self.detail.video_sampled_at = 0.0;
+        // `ui.now` can still be 0 on the first frame; the timeout only needs a
+        // non-zero anchor.
+        self.detail.video_wait_started = self.ui.now.max(1e-6);
+        self.detail.video_chrome_visible = true;
+        self.detail.video_chrome_deadline = None;
+        // A successful open replaces a remembered path error for this post.
+        self.detail.paths.remove(&id);
+        self.detail.path_order.retain(|queued| *queued != id);
+        if detail_log() {
+            let origin = match &source {
+                VideoSource::Path(path) => path.display().to_string(),
+                VideoSource::Stream { .. } => "stream".to_owned(),
+            };
+            eprintln!(
+                "video open request {request} id {id} target {target:?} detail {:?} source {origin}",
+                (self.detail.width, self.detail.height)
+            );
+        }
+        let waker = self.ui.waker.clone().unwrap_or_else(|| Arc::new(|| {}));
+        self.tasks.video_open.request(
+            (
+                request,
+                id,
+                source,
+                target,
+                settings.video_volume,
+                settings.video_muted,
+                settings.video_loop,
+                waker,
+                native_generation,
+            ),
+            |(request, id, source, target, volume, muted, looping, waker, native_generation)| {
+                let result = VideoSession::open(
+                    source,
+                    target,
+                    volume,
+                    muted,
+                    looping,
+                    waker,
+                    native_generation,
+                );
+                VideoOpenAnswer {
+                    request,
+                    id,
+                    result,
+                }
+            },
+        );
+    }
+
+    /// Attach a session answer only when it still belongs to the current post
+    /// and request. Anything else is a stale answer and is dropped.
+    pub(crate) fn accept_video_open(&mut self, answer: VideoOpenAnswer) -> bool {
+        let Some((id, request)) = self.detail.video_request else {
+            return false;
+        };
+        if id != answer.id || request != answer.request {
+            return false;
+        }
+        if !matches!(
+            self.detail.video_state,
+            VideoState::Opening { request: open, id: post } if open == answer.request && post == answer.id
+        ) {
+            return false;
+        }
+        if self.current_detail_id() != Some(answer.id) {
+            return false;
+        }
+        match answer.result {
+            Ok(mut session) => {
+                if detail_log() {
+                    eprintln!(
+                        "video attached request {} id {} size {:?}",
+                        answer.request,
+                        answer.id,
+                        session.size()
+                    );
+                }
+                let paused = session.is_paused();
+                session.set_speed(self.detail.video_speed);
+                self.detail.video = Some((answer.id, session));
+                self.detail.video_state = if paused {
+                    VideoState::Paused
+                } else {
+                    VideoState::Playing
+                };
+                self.detail.video_error = None;
+                self.detail.buffering = false;
+                self.detail.video_wait_started = 0.0;
+                self.detail.video_sampled_at = self.ui.now;
+                self.detail.video_position = 0.0;
+                self.detail.video_duration = 0.0;
+                self.detail.video_ui_text.clear();
+                self.note_video_activity();
+                self.set_detail_video_target();
+                true
+            }
+            Err(error) => {
+                if detail_log() {
+                    eprintln!(
+                        "video open failed request {} id {}",
+                        answer.request, answer.id
+                    );
+                }
+                let message = mask_video_error(&error);
+                self.detail.video = None;
+                self.detail.video_error = Some(message.clone());
+                self.detail.video_state = VideoState::Failed { message };
+                self.detail.buffering = false;
+                self.detail.video_wait_started = 0.0;
+                self.detail.video_chrome_visible = true;
+                self.detail.video_chrome_deadline = None;
+                true
+            }
+        }
+    }
+
+    /// Map an engine/render/download error to a masked message and stop the
+    /// session. The identity stays in `video_request` so a late open answer
+    /// cannot attach.
+    pub(crate) fn fail_video(&mut self, id: PostId, error: &str) {
+        if let Some(model) = self.model() {
+            model.retain_detail_progress(|keep| keep != id);
+        }
+        let message = mask_video_error(error);
+        self.detail.video = None;
+        if self.detail.video_request.map(|(video_id, _)| video_id) != Some(id) {
+            self.detail.video_request = Some((id, 0));
+        }
+        self.detail.video_error = Some(message.clone());
+        self.detail.video_state = VideoState::Failed { message };
+        self.detail.buffering = false;
+        self.detail.video_wait_started = 0.0;
+        self.detail.video_chrome_visible = true;
+        self.detail.video_chrome_deadline = None;
+        self.detail.video_chrome_dirty = false;
+    }
+
+    /// Drop the failed session/state and open the current video again. The
+    /// source is resolved from `video_paths`/the stream location, so a deleted
+    /// download falls back to the stream.
+    pub(crate) fn retry_video(&mut self) {
+        self.reset_video();
+        self.ensure_detail_media();
+    }
+
+    /// Any pointer/key/seek shows the HUD again and restarts the 3 s timer while
+    /// playing. Paused/ended/failed never arm a timer.
+    pub(crate) fn note_video_activity(&mut self) {
+        if !self.detail.video_chrome_visible {
+            self.detail.video_chrome_visible = true;
+            self.detail.video_chrome_dirty = true;
+        }
+        self.detail.video_chrome_deadline =
+            if matches!(self.detail.video_state, VideoState::Playing) {
+                Some(self.ui.now + VIDEO_CHROME_HIDE_SECS)
+            } else {
+                None
+            };
+    }
+
+    pub(crate) fn toggle_video_pause(&mut self) {
+        let Some(current) = self.current_video_id() else {
+            return;
+        };
+        let play = match self.detail.video_state {
+            VideoState::Playing => false,
+            VideoState::Paused => true,
+            VideoState::Ended => {
+                self.replay_video();
+                return;
+            }
+            _ => return,
+        };
+        let changed = if let Some((id, session)) = &self.detail.video
+            && *id == current
+        {
+            session.set_paused(!play);
+            true
+        } else {
+            false
+        };
+        if !changed {
+            return;
+        }
+        self.detail.video_state = if play {
+            VideoState::Playing
+        } else {
+            self.detail.buffering = false;
+            VideoState::Paused
+        };
+        self.note_video_activity();
+    }
+
+    pub(crate) fn seek_video(&mut self, delta: f64) {
+        let target = self.detail.video_position + delta;
+        self.seek_video_to(target);
+    }
+
+    pub(crate) fn seek_video_to(&mut self, seconds: f64) {
+        let Some(current) = self.current_video_id() else {
+            return;
+        };
+        let duration = self.detail.video_duration.max(0.0);
+        let target = if duration > 0.0 {
+            seconds.clamp(0.0, duration)
+        } else {
+            seconds.max(0.0)
+        };
+        let seeked = if let Some((id, session)) = &self.detail.video
+            && *id == current
+        {
+            session.seek_to(target);
+            true
+        } else {
+            false
+        };
+        if seeked {
+            self.detail.video_position = target;
+            if matches!(self.detail.video_state, VideoState::Ended) {
+                self.detail.video_state = VideoState::Paused;
+            }
+            let text = format!("{target:5.1} / {duration:5.1}");
+            self.detail.video_ui_text = text;
+        }
+        self.note_video_activity();
+    }
+
+    /// Restart an ended video from 0 without closing the session.
+    pub(crate) fn replay_video(&mut self) {
+        let Some(current) = self.current_video_id() else {
+            return;
+        };
+        let duration = self.detail.video_duration.max(0.0);
+        let replayed = if let Some((id, session)) = &self.detail.video
+            && *id == current
+        {
+            session.seek_to(0.0);
+            session.set_paused(false);
+            true
+        } else {
+            false
+        };
+        if !replayed {
+            return;
+        }
+        self.detail.video_state = VideoState::Playing;
+        self.detail.video_position = 0.0;
+        self.detail.video_ui_text = format!("{:5.1} / {duration:5.1}", 0.0);
+        self.note_video_activity();
+    }
+
+    pub(crate) fn toggle_video_mute(&mut self) {
+        let mut muted = false;
+        self.update_settings(|settings| {
+            settings.video_muted = !settings.video_muted;
+            muted = settings.video_muted;
+        });
+        if let Some((_, session)) = &mut self.detail.video {
+            session.set_muted(muted);
+        }
+        self.note_video_activity();
+    }
+
+    pub(crate) fn toggle_video_loop(&mut self) {
+        let mut looping = false;
+        self.update_settings(|settings| {
+            settings.video_loop = !settings.video_loop;
+            looping = settings.video_loop;
+        });
+        if let Some((_, session)) = &mut self.detail.video {
+            session.set_looping(looping);
+        }
+        self.note_video_activity();
+    }
+
+    /// Cycle the session speed 0.5 → 1.0 → 1.5 → 2.0. Session-only: a post
+    /// change resets it in `reset_video`.
+    pub(crate) fn cycle_video_speed(&mut self) {
+        let index = VIDEO_SPEEDS
+            .iter()
+            .position(|speed| (speed - self.detail.video_speed).abs() < 0.01)
+            .unwrap_or(1);
+        let next = VIDEO_SPEEDS[(index + 1) % VIDEO_SPEEDS.len()];
+        self.detail.video_speed = next;
+        if let Some((_, session)) = &mut self.detail.video {
+            session.set_speed(next);
+        }
+        self.note_video_activity();
+    }
+
+    /// Poll while the detail page is up: attach frames, errors and the end of
+    /// playback to the explicit state machine, and arm the one timer the state
+    /// needs. Paused/ended/failed return without scheduling a wake.
+    pub(crate) fn poll_video(&mut self, now: f64, tx: &mut Tx) -> bool {
+        let mut changed = std::mem::take(&mut self.detail.video_chrome_dirty);
+        if let VideoState::Opening { request, id } = self.detail.video_state {
+            let waited = self.detail.video_wait_started;
+            if waited > 0.0 && now - waited >= VIDEO_OPEN_TIMEOUT_SECS {
+                self.tasks.video_open.cancel();
+                self.detail.video_request = Some((id, request));
+                self.detail.video_error = Some("video failed to open".to_owned());
+                self.detail.video_state = VideoState::Failed {
+                    message: "video failed to open".to_owned(),
+                };
+                self.detail.video_wait_started = 0.0;
+                self.detail.buffering = false;
+                self.detail.video_chrome_visible = true;
+                self.detail.video_chrome_deadline = None;
+                changed = true;
+            } else {
+                tx.wake_after(Duration::from_millis(VIDEO_OPEN_POLL_MS));
+            }
+        }
+
+        let current = self.current_detail_id();
+        let playing = matches!(self.detail.video_state, VideoState::Playing);
+        let active = matches!(
+            self.detail.video_state,
+            VideoState::Playing | VideoState::Paused
+        );
+        let last_position = self.detail.video_position;
+        let last_duration = self.detail.video_duration;
+        let last_buffered = self.detail.video_buffered;
+        let sampled_at = self.detail.video_sampled_at;
+        let buffering_before = self.detail.buffering;
+        let mut sample = None;
+        let mut ended = None;
+        let mut session_error = None;
+        if let Some((id, session)) = &mut self.detail.video
+            && current == Some(*id)
+        {
+            let before = session.size();
+            session.poll();
+            if session.size() != before {
+                changed = true;
+            }
+            if let Some(error) = session.take_error() {
+                session_error = Some((*id, error));
+            } else if active && session.ended() && !session.is_looping() {
+                ended = Some((
+                    session.position().unwrap_or(last_position),
+                    session.duration().unwrap_or(last_duration),
+                ));
+            } else if playing && now - sampled_at >= VIDEO_SAMPLE_SECS {
+                sample = Some((
+                    session.position().unwrap_or(last_position),
+                    session.duration().unwrap_or(last_duration),
+                    session.buffered().unwrap_or(last_buffered),
+                    session.buffering(),
+                ));
+            }
+        }
+
+        if let Some((position, duration, buffered, buffering)) = sample {
+            self.detail.video_sampled_at = now;
+            self.detail.video_position = position;
+            self.detail.video_duration = duration;
+            let buffered = if duration > 0.0 {
+                buffered.clamp(position, duration)
+            } else {
+                0.0
+            };
+            if (buffered - self.detail.video_buffered).abs() > 0.05 {
+                self.detail.video_buffered = buffered;
+                changed = true;
+            }
+            if buffering != buffering_before {
+                self.detail.buffering = buffering;
+                changed = true;
+                if buffering {
+                    self.note_video_activity();
+                }
+            }
+            let text = format!("{position:5.1} / {duration:5.1}");
+            if text != self.detail.video_ui_text {
+                self.detail.video_ui_text = text;
+                changed = true;
+            }
+        }
+
+        if let Some((id, error)) = session_error {
+            self.fail_video(id, &error);
+            changed = true;
+        } else if let Some((position, duration)) = ended {
+            self.detail.video_position = position;
+            self.detail.video_duration = duration;
+            self.detail.video_buffered = duration;
+            self.detail.video_ui_text = format!("{position:5.1} / {duration:5.1}");
+            self.detail.video_state = VideoState::Ended;
+            self.detail.buffering = false;
+            self.detail.video_chrome_visible = true;
+            self.detail.video_chrome_deadline = None;
+            changed = true;
+        }
+
+        if matches!(self.detail.video_state, VideoState::Playing) {
+            if self.detail.video_chrome_visible {
+                let deadline = *self
+                    .detail
+                    .video_chrome_deadline
+                    .get_or_insert(now + VIDEO_CHROME_HIDE_SECS);
+                if now >= deadline {
+                    self.detail.video_chrome_visible = false;
+                    self.detail.video_chrome_deadline = None;
+                    changed = true;
+                } else {
+                    tx.wake_after(Duration::from_secs_f64(
+                        (deadline - now).min(VIDEO_SAMPLE_SECS),
+                    ));
+                }
+            } else {
+                tx.wake_after(Duration::from_secs_f64(VIDEO_SAMPLE_SECS));
+            }
+        }
+        changed
+    }
+
+    pub(crate) fn set_detail_video_target(&mut self) {
+        let Some(post) = self
+            .model()
+            .and_then(|model| model.post_at(self.detail.index))
+        else {
+            return;
+        };
+        let scale = self.ui.scale.get().max(0.1);
+        let aspect = if post.height == 0 {
+            1.0
+        } else {
+            post.width as f32 / post.height as f32
+        };
+        let (media_width, media_height) =
+            leafbooru_core::contain_size(self.detail.width, self.detail.height, aspect);
+        let destination = (
+            (media_width * scale).round() as u32,
+            (media_height * scale).round() as u32,
+        );
+        let source_size = (post.width > 0 && post.height > 0).then_some((post.width, post.height));
+        let target = fit_render_size(destination, source_size);
+        let Some((id, session)) = &mut self.detail.video else {
+            return;
+        };
+        if *id != post.id {
+            return;
+        }
+        session.set_target(target);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::state::Page;
+    use crate::tests::TestEnv;
+    use crate::view::view;
+
+    fn video_fixture(shell: &mut Shell) -> (usize, PostId) {
+        let tiles = shell.grid.tiles.borrow();
+        tiles
+            .iter()
+            .enumerate()
+            .find(|(_, tile)| tile.video)
+            .map(|(index, tile)| (index, tile.id))
+            .expect("the fixture grid has a video post")
+    }
+
+    #[test]
+    fn video_open_is_async() {
+        let env = TestEnv::new("video-async");
+        let mut shell = env.shell_with_posts(20);
+        let (index, id) = video_fixture(&mut shell);
+        shell
+            .detail
+            .video_paths
+            .insert(id, PathBuf::from("/cache/clip.mp4"));
+        shell.open_detail(index);
+
+        let next = shell.detail.video_next_request;
+        match &shell.detail.video_state {
+            VideoState::Opening {
+                request,
+                id: open_id,
+            } => {
+                assert_eq!(*open_id, id);
+                assert_eq!(*request, next.wrapping_sub(1));
+            }
+            other => panic!("expected Opening before any answer, got {other:?}"),
+        }
+        assert!(
+            shell.detail.video.is_none(),
+            "the session is only attached by poll, never synchronously"
+        );
+        assert!(
+            shell.detail.requests.is_empty(),
+            "a downloaded video path must not start another media request"
+        );
+    }
+
+    #[test]
+    fn video_error_is_masked() {
+        let masked = mask_video_error("mpv failed on https://secret.example/x?token=abc");
+        assert_eq!(masked, "video playback failed");
+        assert!(!masked.contains("https://"));
+        assert!(!masked.contains("secret.example"));
+        assert!(!masked.contains("token"));
+    }
+
+    #[test]
+    fn video_retry_reopens() {
+        let env = TestEnv::new("video-retry");
+        let mut shell = env.shell_with_posts(20);
+        let (index, id) = video_fixture(&mut shell);
+        shell
+            .detail
+            .video_paths
+            .insert(id, PathBuf::from("/cache/clip.mp4"));
+        shell.open_detail(index);
+        let first = match &shell.detail.video_state {
+            VideoState::Opening { request, .. } => *request,
+            other => panic!("expected Opening, got {other:?}"),
+        };
+        shell.fail_video(id, "boom https://secret.example/x");
+        assert!(matches!(
+            shell.detail.video_state,
+            VideoState::Failed { .. }
+        ));
+        assert_eq!(
+            shell.detail.video_error.as_deref(),
+            Some("video playback failed")
+        );
+
+        shell.retry_video();
+        match &shell.detail.video_state {
+            VideoState::Opening {
+                request,
+                id: open_id,
+            } => {
+                assert_eq!(*open_id, id);
+                assert!(
+                    *request > first,
+                    "retry issues a fresh request id: {first} -> {request}"
+                );
+            }
+            other => panic!("retry must reopen, got {other:?}"),
+        }
+        assert!(shell.detail.video.is_none());
+        assert!(shell.detail.video_error.is_none());
+    }
+
+    #[test]
+    fn video_accepts_only_the_current_request() {
+        let env = TestEnv::new("video-stale-answer");
+        let mut shell = env.shell_with_posts(20);
+        let (index, id) = video_fixture(&mut shell);
+        shell.page = Page::Detail;
+        shell.detail.index = index;
+        shell.detail.video_request = Some((id, 2));
+        shell.detail.video_state = VideoState::Opening { request: 2, id };
+
+        let stale = crate::state::tasks::VideoOpenAnswer {
+            request: 1,
+            id,
+            result: Err("late".to_owned()),
+        };
+        assert!(!shell.accept_video_open(stale), "an old request is dropped");
+        assert!(matches!(
+            shell.detail.video_state,
+            VideoState::Opening { request: 2, .. }
+        ));
+
+        let wrong_post = crate::state::tasks::VideoOpenAnswer {
+            request: 2,
+            id: id + 1000,
+            result: Err("late".to_owned()),
+        };
+        assert!(
+            !shell.accept_video_open(wrong_post),
+            "an answer for another post is dropped"
+        );
+        assert!(shell.detail.video_error.is_none());
+    }
+
+    #[test]
+    fn paused_video_is_idle() {
+        let env = TestEnv::new("video-paused-idle");
+        let mut shell = env.shell_with_posts(20);
+        let (index, id) = video_fixture(&mut shell);
+        shell.page = Page::Detail;
+        shell.detail.index = index;
+        let mut rt = rune::Runtime::new(shell, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        let before = rt.wake_deadline();
+        rt.update(|shell, tx| {
+            shell.detail.video_state = VideoState::Paused;
+            shell.detail.video_request = Some((id, 7));
+            shell.detail.video_wait_started = 0.0;
+            assert!(
+                !crate::app::poll(shell, 5.0, tx),
+                "a paused video must not report a visible change"
+            );
+        });
+        assert_eq!(
+            rt.wake_deadline(),
+            before,
+            "a paused video must not schedule a wake"
+        );
+    }
+
+    #[test]
+    fn video_backend_exists_and_requests_media() {
+        assert!(
+            crate::detail::video::available(),
+            "every packaged target has the mpv video backend"
+        );
+
+        let env = TestEnv::new("video-request");
+        let mut shell = env.shell_with_posts(20);
+        let (index, id) = video_fixture(&mut shell);
+        shell.open_detail(index);
+        assert!(
+            shell.detail.requests.contains_key(&id),
+            "a video post without a downloaded path requests its media"
+        );
+        assert!(
+            shell.detail.video.is_none(),
+            "the session is only attached by poll, never synchronously"
+        );
+        assert!(
+            !matches!(shell.detail.video_state, VideoState::Failed { .. }),
+            "no unavailable placeholder, got {:?}",
+            shell.detail.video_state
+        );
+    }
+
+    #[test]
+    fn video_speed_cycles_and_resets() {
+        let env = TestEnv::new("video-speed");
+        let mut shell = env.shell_with_posts(20);
+        assert_eq!(shell.detail.video_speed, 1.0);
+        shell.cycle_video_speed();
+        assert_eq!(shell.detail.video_speed, 1.5);
+        shell.cycle_video_speed();
+        assert_eq!(shell.detail.video_speed, 2.0);
+        shell.cycle_video_speed();
+        assert_eq!(shell.detail.video_speed, 0.5);
+        shell.cycle_video_speed();
+        assert_eq!(shell.detail.video_speed, 1.0);
+        shell.cycle_video_speed();
+        assert_eq!(shell.detail.video_speed, 1.5);
+        shell.reset_video();
+        assert_eq!(
+            shell.detail.video_speed, 1.0,
+            "speed resets on a post change"
+        );
+    }
+}

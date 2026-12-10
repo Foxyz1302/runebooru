@@ -1,0 +1,201 @@
+//! Grid tile element and its overlay chips.
+
+use std::rc::Rc;
+
+use rune::tok::{self, type_};
+use rune::{Drag, El, Image, SurfaceFit, TextStyle, Tx, el, row, text};
+
+use crate::grid::drag::DragScroll;
+use crate::grid::tile::{Tile, TileState};
+use crate::state::{Page, Shell};
+use crate::util::env;
+use crate::util::format::{compact_duration, format_bytes, human_resolution};
+use crate::view::controls::{badge_color, chip, rgba};
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn tile_el(
+    tile: &Tile,
+    position: usize,
+    total: usize,
+    selected: bool,
+    image: Option<&Image>,
+    theme: &tok::Theme,
+    gutter: f32,
+    drag_scroll: Rc<DragScroll>,
+    no_overlays: bool,
+) -> El {
+    let rect = tile.rect;
+    let image = if env::no_images() { None } else { image };
+    let mut card = el()
+        .key(format!("tile-{}", tile.id))
+        .absolute(rect.x + gutter, rect.y)
+        .size(rect.width, rect.height)
+        .border(2.0, rune::Color::TRANSPARENT)
+        .enter_in_instant()
+        .role("button")
+        .label(format!("post {}", tile.post.source_id))
+        .focus_selected(selected)
+        .position_in_set(position + 1, total)
+        .on_press(move |shell: &mut Shell, tx: &mut Tx| {
+            // The second press of a double click still targets this stale tree
+            // until the next commit; the page guard in `open_grid_index` no-ops.
+            if shell.page == Page::Grid {
+                shell.open_grid_index(position);
+                tx.instant();
+            }
+        });
+    if env::empty_tiles() {
+        return card;
+    }
+    if drag_scroll.enabled.get() {
+        card = card.on_drag(move |_: &mut Shell, drag: &mut Drag, tx: &mut Tx| {
+            drag_scroll.step_tile(drag, tx);
+        });
+    }
+    if selected {
+        // A ring above the thumbnail (the tile's own border paints under the
+        // image) and inside the rounded clip.
+        card = card.a11y_selected(true).child(
+            el().key("active-ring")
+                .absolute(0.0, 0.0)
+                .size(rect.width, rect.height)
+                .radius(6.0)
+                .outline(2.0, -2.0, tok::accent(0, true))
+                .a11y_hidden(),
+        );
+    }
+    if let Some(image) = image {
+        card = card.pixels_fit(image.pixels(), SurfaceFit::Fill);
+    } else {
+        let label = match tile.state {
+            TileState::Failed => "unavailable",
+            TileState::NoPreview => "no preview",
+            TileState::Loading | TileState::Ready => "…",
+        };
+        card = card
+            .radius(6.0)
+            .clip_rounded(6.0)
+            .fill(theme.card)
+            .center()
+            .child(
+                text(label)
+                    .font(type_::LABEL)
+                    .color(theme.text_secondary)
+                    .a11y_hidden(),
+            );
+    }
+    if !no_overlays && let Some(overlay) = overlay(tile, rect.width, rect.height) {
+        card = card.child(overlay);
+    }
+    if env::tile_clip() {
+        card = card.radius(6.0).clip_rounded(6.0);
+    }
+    // Touch screens have no hover; on desktop the ring must paint above the
+    // thumbnail, which the card's own border cannot do.
+    if !cfg!(target_os = "android") {
+        card = card.child(
+            el().key("hover-ring")
+                .absolute(0.0, 0.0)
+                .size(rect.width, rect.height)
+                .radius(6.0)
+                .border(2.0, rune::Color::TRANSPARENT)
+                .hover_border(theme.text.alpha(0.7))
+                .a11y_hidden(),
+        );
+    }
+    card
+}
+
+/// Top-left file/resolution/extension chips, top-right duration, bottom-left tag badges.
+/// Solid fills: frosted tags are out of scope for the Rune shell. Decorative, so
+/// the whole overlay is hidden from assistive technology; the tile's label names it.
+fn overlay(tile: &Tile, width: f32, height: f32) -> Option<El> {
+    let content = (width - 8.0).max(0.0);
+    if content <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    let info_fill = rgba(0x1e1e1e, 0.48);
+    let info_text = rgba(0xffffff, 0.93);
+    let mut info_label = String::new();
+    if let Some(size) = tile.file_size {
+        info_label.push_str(&format_bytes(size));
+    }
+    if let Some((w, h)) = tile.pixel_size {
+        if !info_label.is_empty() {
+            info_label.push_str(" · ");
+        }
+        info_label.push_str(&human_resolution(w, h));
+    }
+    if let Some(extension) = &tile.extension {
+        if !info_label.is_empty() {
+            info_label.push_str(" · ");
+        }
+        info_label.push_str(extension);
+    }
+    let info = (!info_label.is_empty()).then(|| chip(&info_label, info_fill, info_text, 200.0));
+    let duration = tile.duration_ms.map(|ms| {
+        let marker = if tile.video {
+            "▶ "
+        } else if tile.animated {
+            "GIF "
+        } else {
+            ""
+        };
+        chip(
+            &format!("{marker}{}", compact_duration(ms)),
+            info_fill,
+            info_text,
+            90.0,
+        )
+    });
+    let any = info.is_some() || duration.is_some();
+    let mut areas = el()
+        .absolute(4.0, 4.0)
+        .w(content)
+        .h(18.0)
+        .a11y_hidden()
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .child(if any {
+                    row().child(info.unwrap_or_else(|| row()))
+                } else {
+                    row()
+                })
+                .child(duration.unwrap_or_else(|| row())),
+        );
+    if let Some(first) = tile.badges.first() {
+        let mut label = String::new();
+        for badge in tile.badges.iter().take(3) {
+            if !label.is_empty() {
+                label.push_str(" · ");
+            }
+            label.push_str(&badge.label);
+        }
+        let hex = badge_color(first.kind);
+        let text_color = rgba(hex, 1.0);
+        let fill = rgba(0x000000, 0.45).mix(text_color, 0.25);
+        areas = areas.child(
+            row()
+                .absolute(0.0, (height - 26.0).max(0.0))
+                .w(content)
+                .child(
+                    el().px(5.0)
+                        .py(2.0)
+                        .radius(6.0)
+                        .fill(fill)
+                        .border(1.0, rgba(hex, 0.35))
+                        .max_w(content)
+                        .clip_rounded(6.0)
+                        .child(
+                            text(label)
+                                .font(TextStyle::new(10.0, 500.0))
+                                .color(text_color)
+                                .truncate(),
+                        ),
+                ),
+        );
+    }
+    Some(areas)
+}

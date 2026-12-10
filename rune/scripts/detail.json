@@ -1,0 +1,9 @@
+{"events":[
+{"t":0.4,"type":"tap","x":135,"y":160},
+{"t":1.2,"type":"drag","x":900,"y":400,"dx":-700,"dy":0,"dur":0.25},
+{"t":2.1,"type":"magnify","x":640,"y":400,"delta":0,"phase":"began"},
+{"t":2.2,"type":"magnify","x":640,"y":400,"delta":0.8,"phase":"moved"},
+{"t":2.3,"type":"magnify","x":640,"y":400,"delta":0,"phase":"ended"},
+{"t":2.9,"type":"tap","key":"detail-tags"},
+{"t":3.4,"type":"mark","name":"detail-done"}
+]}

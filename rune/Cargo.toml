@@ -1,0 +1,41 @@
+[workspace]
+resolver = "2"
+members = ["app", "video-android"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+# Rune is pinned to one rev for the whole port; `dev` is never rewritten.
+# 1ecebea is dev after #5022 (Android AHardwareBuffer external-texture import) and #5006
+# (reuse unchanged isolated layer targets + pin Vulkan layer composites), on top of #5028,
+# #5027, #5024 and the 2b3fcfdaa set (#4995 pinned shaders/damage, #4997 live image_fast,
+# #4991 idle font eviction, #4993 outline-free Vulkan glyphs, #4986/#4979/#4971).
+# Fallback 2b3fcfdaa lacks the AHB path; c12eb7d0e is merged #4879 (re-add
+# ImageFilter::Nearest on grid tiles if reverting that far).
+rune = { git = "https://github.com/anomalyco/rune", rev = "1ecebea04b36840966795535db76f77587939445", features = ["avif"] }
+# Reused unchanged. `avif-native` (dav1d) is off: Rune decodes AVIF itself.
+leafbooru-core = { path = "../core", default-features = false }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+# Cargo does not inherit `[patch.crates-io]` from a git dependency. Every entry below must use the
+# same URL and rev as the `rune` dependency or Cargo builds a second copy / skips a patch.
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "1ecebea04b36840966795535db76f77587939445" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "1ecebea04b36840966795535db76f77587939445" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "1ecebea04b36840966795535db76f77587939445" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "1ecebea04b36840966795535db76f77587939445" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "1ecebea04b36840966795535db76f77587939445" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "1ecebea04b36840966795535db76f77587939445" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "1ecebea04b36840966795535db76f77587939445" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "1ecebea04b36840966795535db76f77587939445" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "1ecebea04b36840966795535db76f77587939445" }
