@@ -21,7 +21,7 @@ Source-only repo for now; no releases yet.
 
 ## Commands
 
-- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (182).
+- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (201).
 - Desktop: `cargo run --manifest-path rune/Cargo.toml --release -p rune-leafbooru`
   (needs system libmpv).
 - Android APK: fetch a Rune worktree at the pin, then
@@ -40,27 +40,46 @@ Source-only repo for now; no releases yet.
   generation numbers guard stale readers. Stream cache is tuned for starting
   sooner: `cache-secs=30`, `demuxer-max-bytes=300MiB`, `cache-pause-wait=0.5`.
 - Detail chrome is unified for images and videos: tap toggles it (bottom band
-  excluded so seek/tags taps don't), it auto-hides after 3 s for images and
-  playing video (paused/ended/failed/opening keep it), and it fades via
-  `transition_opacity_motion` on every chrome element. System bars are hidden
-  (immersive) only while in detail; the video fullscreen chip locks activity
-  orientation to the video aspect (desktop: window fullscreen via Tx). The tap
-  toggle is debounced 260 ms (`chrome_toggle_at`, fired in `poll_video`): a
-  second press cancels it on `Down`, `double_press` cancels it too, and a slow
-  double-tap inside Rune's 500 ms window restores the pre-toggle visibility
-  (`chrome_toggle_fired`) — double-taps must not flicker chrome. Pan, paging
-  and pinch never resurrect hidden chrome. On video, double-tap thirds are
-  left −10 s / centre play-pause / right +10 s; on images double-tap zooms.
+  excluded so seek/tags taps don't). It fades via explicit
+  `Transition::opacity()` + `transition_opacity_motion`; poll-driven flips must
+  call `Tx::animated()` or exiting elements unmount instantly (pop). Auto-hide
+  arms ONLY while a video is playing (3 s); images and paused video never
+  auto-hide. Visibility persists across page changes; a fresh open starts
+  shown; ended/failed/open-timeout force it shown. The tap toggle is debounced
+  260 ms keyed off `Drag.clicks` (Rune queues `Drag::Up` before `DoublePress`
+  and decides pairing at Down): clicks>=2 never arms a toggle, and a slow
+  double-tap whose first tap already fired restores the pre-toggle visibility
+  (`chrome_toggle_fired`). Stamp deadlines from `Tx::clock()` — Android touch
+  `Drag::time()` is platform uptime while poll runs on the runtime clock, and
+  mixing epochs made Android taps never fire. Only explicit actions (tap, tags
+  button, mouse wheel, keys) reveal chrome: pan/pinch (Rune emits touch wheel
+  throughout a pinch — consume `ev.touch` silently), paging, seek/pause and
+  hover moves must not; desktop mouse-move no longer reveals. Video double-tap
+  thirds are left −10 s / centre play-pause / right +10 s with a transient
+  feedback pill; on images double-tap zooms. System bars hidden (immersive)
+  only in detail; the fullscreen chip locks orientation (desktop: Tx).
 - Loading UI in detail is unobtrusive: poster preview at the contained rect, a
-  small bottom-left status chip (spinner `LoopSpec::rotation(1.0).fps(24.0)`,
-  `bytes · %` for downloads) and a hairline progress bar on the image's bottom
-  edge — no centred dialog.
+  small bottom-left status chip (`bytes · %` for downloads) and a hairline
+  progress bar on the image's bottom edge — no centred dialog. The spinner
+  must be an *icon* leaf (ring + rotating arc, rune-kit pattern): Rune applies
+  `LoopSpec` rotation only to icon leaves; text glyphs never turn. Detail
+  downloads live in a model-side per-post registry (`DetailDownload`): Rune's
+  `Latest` slot is single-slot latest-wins, so a download inside it orphans on
+  swipe-away and restarts on return; the registry joins the running entry
+  (cap 4 concurrent) and running progress survives page changes.
 - Debug HUD (`settings.perf_hud`, `view::hud_overlay` on grid and detail):
   frame graph + p50/p95 line plus thumb stats, or the video stats line while
   playing (`VideoSession::stats_line`: codec · hwdec · sizes · fps · vo/dec
   drops · pushes). Desktop samples come from `App::on_frame_encoded`; the
   Android host never fires it, so poll intervals are sampled instead
-  (`state::hud::note_poll_frame` from `poll`, accepting 1-100 ms).
+  (`state::hud::note_poll_frame` from `poll`, accepting 1-100 ms). The Android
+  host only polls when the app asks: while the HUD is on, a loading spinner is
+  visible, or an animated image is shown, poll ends with
+  `tx.wake_after(Duration::ZERO)` (vsync-paced); otherwise the app sleeps.
+- Animated detail images decode the Native tier on every platform
+  (`ImageCache::file` keeps motion; `file_scaled` decodes frame 0 only — that
+  was the Android GIF freeze). Stills stay Display on Android even zoomed.
+  Animated decodes are current-post-only in retention.
 - Icons are Lucide glyphs from the bundled subset font
   (`rune/app/assets/lucide.ttf`, registered via `AppSpec::fonts`, family
   `"lucide"`); glyph constants and `icon_chip`/`icon_text_chip` helpers live in
