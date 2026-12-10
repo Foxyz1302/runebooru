@@ -63,7 +63,11 @@ Source-only repo for now; no releases yet.
   hover moves must not; desktop mouse-move no longer reveals. Video double-tap
   thirds are left −10 s / centre play-pause / right +10 s with a transient
   feedback pill; on images double-tap zooms. System bars hidden (immersive)
-  only in detail; the fullscreen chip locks orientation (desktop: Tx).
+  only in detail; the fullscreen chip locks orientation (desktop: Tx). With
+  `bottom_ui` (Settings: controls at bottom) the search capsule docks to the
+  bottom and detail back/tags mirror to bottom-left/bottom-right. The tags
+  sheet is a bottom sheet over a dim scrim: tap scrim closes it and sheet
+  drags never page/dismiss behind it.
 - Loading UI in detail is unobtrusive: poster preview at the contained rect, a
   small bottom-left status chip (`bytes · %` for downloads) and a hairline
   progress bar on the image's bottom edge — no centred dialog. The spinner
@@ -84,6 +88,14 @@ Source-only repo for now; no releases yet.
   pump. The Android host only polls when the app asks: while a loading spinner
   is visible or an animated image is shown, poll ends with
   `tx.wake_after(Duration::ZERO)` (vsync-paced); otherwise the app sleeps.
+- Grid tiles are rounded (10 pt clip, rings matching). The tile focus ring
+  paints only after keyboard navigation (`keyboard_focus` cell): pointer
+  opens and background taps clear it, so touch users never see a stale
+  outline on the last-opened tile. The search capsule insets wider than the
+  grid gutter and casts a shadow (`El::shadow`) so it reads as floating.
+  Drag-to-scroll is desktop-only in Settings (on Android it would claim the
+  touch pan). The settings panel shrink-wraps to content (`max_h`, no
+  full-height empty tail).
 - Animated detail images decode the Native tier on every platform
   (`ImageCache::file` keeps motion; `file_scaled` decodes frame 0 only — that
   was the Android GIF freeze). Stills stay Display on Android even zoomed.
