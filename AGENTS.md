@@ -58,9 +58,12 @@ Source-only repo for now; no releases yet.
   (native-size AHBs; see `docs/21-MPV-ANDROID-EXPERIMENT.md`).
 - `ensure_detail_media` waits for a real detail size on Android; `on_layout`
   retries. Opening a video before layout creates a 2×2 reader.
-- Detail: page changes keep zoom; neighbour previews use the retained zoom
-  transform; unzoomed vertical release dismisses (media only, ambient fixed).
+- Detail: swipe page changes reset zoom; chevron/keyboard steps keep it.
+  Neighbour previews use the retained zoom transform; unzoomed vertical
+  release dismisses (media only; ambient fades with the dismiss offset).
+  Pinch commits are `Tx::instant()` so zoom tracks fingers 1:1.
   Ambient is one 64 px box-blurred `Pixels` texture — no `El::blur`/dissolve.
+  Detail root cross-fades/blurs in and out (`Transition::blur(1.5)`).
 - Credentials live in the local config in plain text; never log them.
 - Fixtures are synthetic by design; never commit real-post media or screenshots.
   Real Sankaku only with `rating:s` when explicitly needed for a smoke test.
