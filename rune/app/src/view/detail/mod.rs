@@ -69,12 +69,17 @@ pub(crate) fn detail_view(shell: &Shell, cx: &mut Cx<Shell>, theme: &tok::Theme)
     // safe area.
     let mut root = col()
         .key("detail-root")
+        .role("dialog")
+        .label("Post")
+        // Overlay child of app-root: siblings stack in flow, so pin to the
+        // origin to cover the grid beneath instead of laying out below it.
+        .absolute(0.0, 0.0)
         .w_full()
         .h_full()
-        // Opacity only: the previous full-screen blur transition cost
-        // several passes over 1220x2712 per frame on Adreno and made
-        // open/close jump while the image decoded underneath.
-        .transition(rune::Transition::opacity())
+        // Gentle scale+fade on enter/exit over the still-mounted grid
+        // (opacity-only was fine but flat; the earlier full-screen blur
+        // cost several passes over 1220x2712 per frame on Adreno).
+        .transition(rune::Transition::scale(0.97))
         .fill(root_fill(theme.bg));
     if !cfg!(target_os = "android") {
         root = root.radius(12.0).clip_rounded(12.0);

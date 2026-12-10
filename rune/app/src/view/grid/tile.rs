@@ -75,13 +75,7 @@ pub(crate) fn tile_el(
         );
     }
     if let Some(image) = image {
-        card = card.child(
-            el().key(format!("tile-image-{}", tile.id))
-                .matched(format!("post-hero-{}", tile.id))
-                .w_full()
-                .h_full()
-                .pixels_fit(image.pixels(), SurfaceFit::Fill),
-        );
+        card = card.pixels_fit(image.pixels(), SurfaceFit::Fill);
     } else {
         let label = match tile.state {
             TileState::Failed => "unavailable",

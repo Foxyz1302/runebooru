@@ -300,6 +300,10 @@ pub fn poll(shell: &mut Shell, now: f64, tx: &mut Tx) -> bool {
             {
                 crate::detail::dismiss::DismissStep::Close => {
                     shell.close_detail();
+                    // Poll commits are unprompted (would unmount at once);
+                    // mark animated so the detail exit transition plays
+                    // from the slid-out position.
+                    tx.animated();
                     changed = true;
                     tx.request_poll();
                 }

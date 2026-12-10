@@ -922,6 +922,10 @@ mod tests {
         rt.pointer_up(cx, cy);
         rt.frame(0.0);
 
+        assert!(
+            rt.find("root").is_some(),
+            "the grid stays mounted under the detail overlay"
+        );
         let entering = rt
             .elements()
             .into_iter()

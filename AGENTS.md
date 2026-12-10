@@ -113,13 +113,17 @@ Source-only repo for now; no releases yet.
   (native-size AHBs; see `docs/21-MPV-ANDROID-EXPERIMENT.md`).
 - `ensure_detail_media` waits for a real detail size on Android; `on_layout`
   retries. Opening a video before layout creates a 2×2 reader.
-- Detail page open/close animates: both pages mount under one stable root
-  (`app-root`) so presence transitions crossfade (swapping the root itself
-  popped instantly), and the tile thumbnail flies into the detail media via
-  a shared `matched` id (`post-hero-{id}` on tile image, detail image,
-  poster preview and video surface). Pointer opens must not `tx.instant()`
-  or the flight is skipped; the poll `open_request` path calls
-  `tx.animated()` instead.
+- Detail is an overlay over the always-mounted grid (`app-root` > grid +
+  detail child, detail pinned absolute): open/close crossfade+scale via
+  presence transitions. Swapping the whole root popped instantly, and
+  remounting the virtual grid on return flashed tile-by-tile. No hero
+  flight: `matched` was tried (examples/matched pattern) but the flight
+  stayed confined by the virtual tile/pager slot and read as noise. The
+  poll `open_request` and dismiss-close paths call `tx.animated()` (poll
+  commits are unprompted and would unmount at once); dismiss keeps its
+  travelled offset into the exit so the slide continues off-screen. Do
+  not put `.modal()` on the detail root: it shrinks its presented rect.
+  `grid_key` guards on `page == Grid` since the grid stays mounted.
 - Detail preloads full media for neighbours within `preload_neighbors`
   (Settings slider, default 1, 0-5) through the download registry without
   Latest waiters. Non-video posts over `large_image_mb` (default 20 MB,

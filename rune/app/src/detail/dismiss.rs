@@ -173,8 +173,11 @@ impl Dismiss {
                     self.reset();
                     return DismissStep::Close;
                 }
+                // On Close the offset stays travelled (media fully out):
+                // the caller's close unmounts from that frame, so the exit
+                // continues seamlessly instead of snapping back to rest.
+                // `close_detail` resets the state right after.
                 if self.offset.abs() >= self.height {
-                    self.reset();
                     return DismissStep::Close;
                 }
                 let dt = dt.as_secs_f32().clamp(0.0, MAX_STEP);
@@ -183,7 +186,6 @@ impl Dismiss {
                 }
                 self.spring(SLIDE_OUT_OMEGA, dt);
                 if self.offset.abs() >= self.height {
-                    self.reset();
                     DismissStep::Close
                 } else {
                     DismissStep::Moving
@@ -281,6 +283,12 @@ mod tests {
             }
         }
         assert!(steps > 1, "the close waits for the slide-out to travel");
+        assert!(
+            dismiss.offset().abs() >= 800.0,
+            "the offset stays travelled at Close so the exit continues \
+             off-screen instead of snapping back: {}",
+            dismiss.offset()
+        );
     }
 
     #[test]

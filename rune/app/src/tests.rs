@@ -1390,6 +1390,10 @@ fn top_bar_and_detail_chrome_respect_the_safe_area() {
     rt.update(|s: &mut Shell, _| s.open_detail(0));
     rt.frame(1.0 / 60.0);
     rt.frame(1.0 / 60.0);
+    // The enter scale transition shrinks the presented rect mid-flight;
+    // settle it before measuring layout.
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
     let (area, _) = rt.presented("detail-area").expect("detail area");
     assert!(
         area[0].abs() < 0.5

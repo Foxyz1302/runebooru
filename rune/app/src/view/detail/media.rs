@@ -127,7 +127,6 @@ pub(crate) fn animated_image_visible(shell: &Shell) -> bool {
 
 fn detail_image_el(post_id: PostId, bounds: Rect, image: &Image) -> El {
     el().key(format!("detail-image-{post_id}"))
-        .matched(format!("post-hero-{post_id}"))
         .absolute(bounds.x, bounds.y)
         .size(bounds.width, bounds.height)
         .enter_in_instant()
@@ -174,7 +173,6 @@ fn detail_media_content(shell: &Shell, theme: &tok::Theme, post: &Post) -> El {
                     let bounds = shell.detail.zoom.image_bounds();
                     return el()
                         .key(format!("detail-video-{}", post.id))
-                        .matched(format!("post-hero-{}", post.id))
                         .absolute(bounds.x, bounds.y)
                         .size(bounds.width, bounds.height)
                         .enter_in_instant()
@@ -185,7 +183,6 @@ fn detail_media_content(shell: &Shell, theme: &tok::Theme, post: &Post) -> El {
                 let bounds = shell.detail.zoom.image_bounds();
                 return el()
                     .key(format!("detail-video-{}", post.id))
-                    .matched(format!("post-hero-{}", post.id))
                     .absolute(bounds.x, bounds.y)
                     .size(bounds.width, bounds.height)
                     .enter_in_instant()
@@ -288,8 +285,7 @@ pub(crate) fn loading_slot(
         .items_center();
     if let Some(preview) = detail_preview(shell, post) {
         view = view.child(
-            el().matched(format!("post-hero-{}", post.id))
-                .absolute(bounds.x, bounds.y)
+            el().absolute(bounds.x, bounds.y)
                 .size(bounds.width, bounds.height)
                 .transition(rune::Transition::none())
                 .pixels_fit(preview.pixels(), SurfaceFit::Fill),

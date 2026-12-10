@@ -25,6 +25,11 @@ impl Shell {
     /// (or any focused descendant) before focus navigation, so the whole 2-D
     /// grid is one Tab stop that keeps focus while its tiles remount.
     pub(crate) fn grid_key(&mut self, key: &KeyEvent, tx: &mut Tx) -> bool {
+        // The grid stays mounted under the detail overlay; its keys must
+        // not also fire there (detail has its own key handling).
+        if self.page != Page::Grid {
+            return false;
+        }
         self.grid.keyboard_focus.set(true);
         match &key.key {
             Key::Left => self.step_grid_active(-1, tx),
