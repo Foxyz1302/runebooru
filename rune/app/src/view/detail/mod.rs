@@ -76,10 +76,10 @@ pub(crate) fn detail_view(shell: &Shell, cx: &mut Cx<Shell>, theme: &tok::Theme)
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
-        // Gentle scale+fade on enter/exit over the still-mounted grid
-        // (opacity-only was fine but flat; the earlier full-screen blur
-        // cost several passes over 1220x2712 per frame on Adreno).
-        .transition(rune::Transition::scale(0.97))
+        // No page transition: crossfading two full-screen trees cost
+        // 35-45 ms/frame on Adreno even fade-only. Pages swap instantly;
+        // the media itself fades in on open (see media_enter_transition).
+        .transition(rune::Transition::none())
         .fill(root_fill(theme.bg));
     if !cfg!(target_os = "android") {
         root = root.radius(12.0).clip_rounded(12.0);

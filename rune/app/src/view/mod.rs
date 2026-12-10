@@ -121,12 +121,21 @@ pub fn view(shell: &Shell, cx: &mut Cx<Shell>) -> El {
             .perf_hud
     });
     hud::set_enabled(perf_hud);
-    // The grid is always mounted; detail is an overlay child on top of it.
-    // Swapping the whole root on open/close popped (presence transitions
-    // need a stable parent) and remounted the virtual grid tile-by-tile on
-    // return (the flash). With the grid kept underneath, detail simply
-    // enters/exits over it and scroll state is never lost.
+    // One stable app-root with a single page child: presence transitions
+    // crossfade the outgoing/incoming pages for ~150 ms, then only one
+    // tree paints. (Keeping the grid mounted under detail forever cost a
+    // full extra tree paint on every transition and video frame.)
     let detail_open = shell.page == Page::Detail;
+    if detail_open {
+        let detail = detail_view(shell, cx, &theme);
+        if env::frame_log() {
+            eprintln!(
+                "view {:.3} ms detail",
+                view_start.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        return el().key("app-root").w_full().h_full().child(detail);
+    }
     let [top, right, bottom, left] = cx.safe_area();
     let keyboard = cx.keyboard_inset();
     let bottom = bottom.max(keyboard);
@@ -274,6 +283,7 @@ pub fn view(shell: &Shell, cx: &mut Cx<Shell>) -> El {
     };
     let mut root = col()
         .key("root")
+        .transition(rune::Transition::none())
         .w_full()
         .h_full()
         .pt(root_top)
@@ -295,10 +305,7 @@ pub fn view(shell: &Shell, cx: &mut Cx<Shell>) -> El {
         [top, right, bottom, left],
         cx.chrome_insets().trailing,
     ));
-    // The detail overlay mounts its own HUD; don't double-render it.
-    if !detail_open
-        && let Some(hud) = hud_overlay(shell, &theme, [top, right, bottom, left], 84.0)
-    {
+    if let Some(hud) = hud_overlay(shell, &theme, [top, right, bottom, left], 84.0) {
         root = root.child(hud);
     }
     if let Some(panel) = settings_panel(shell, &theme, [top, right, bottom, left]) {
@@ -306,14 +313,9 @@ pub fn view(shell: &Shell, cx: &mut Cx<Shell>) -> El {
     }
     if env::frame_log() {
         eprintln!(
-            "view {:.3} ms {}",
-            view_start.elapsed().as_secs_f64() * 1000.0,
-            if detail_open { "detail" } else { "grid" }
+            "view {:.3} ms grid",
+            view_start.elapsed().as_secs_f64() * 1000.0
         );
     }
-    let mut app_root = el().key("app-root").w_full().h_full().child(root);
-    if detail_open {
-        app_root = app_root.child(detail_view(shell, cx, &theme));
-    }
-    app_root
+    el().key("app-root").w_full().h_full().child(root)
 }

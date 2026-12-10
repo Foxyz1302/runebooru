@@ -125,12 +125,22 @@ pub(crate) fn animated_image_visible(shell: &Shell) -> bool {
     })
 }
 
-fn detail_image_el(post_id: PostId, bounds: Rect, image: &Image) -> El {
+/// The first media element mounted after an open fades in (one quad over
+/// the ambient/poster); later mounts (pager swipes) land instantly.
+fn media_enter_transition(shell: &Shell) -> rune::Transition {
+    if shell.detail.media_fade_pending.replace(false) {
+        rune::Transition::opacity()
+    } else {
+        rune::Transition::none()
+    }
+}
+
+fn detail_image_el(shell: &Shell, post_id: PostId, bounds: Rect, image: &Image) -> El {
     el().key(format!("detail-image-{post_id}"))
         .absolute(bounds.x, bounds.y)
         .size(bounds.width, bounds.height)
         .enter_in_instant()
-        .transition(rune::Transition::none())
+        .transition(media_enter_transition(shell))
         .pixels_fit(image.pixels(), SurfaceFit::Fill)
 }
 
@@ -176,7 +186,7 @@ fn detail_media_content(shell: &Shell, theme: &tok::Theme, post: &Post) -> El {
                         .absolute(bounds.x, bounds.y)
                         .size(bounds.width, bounds.height)
                         .enter_in_instant()
-                        .transition(rune::Transition::none())
+                        .transition(media_enter_transition(shell))
                         .native_surface(surface, SurfaceFit::Fill);
                 }
             } else if session.size().0 > 0 {
@@ -186,6 +196,7 @@ fn detail_media_content(shell: &Shell, theme: &tok::Theme, post: &Post) -> El {
                     .absolute(bounds.x, bounds.y)
                     .size(bounds.width, bounds.height)
                     .enter_in_instant()
+                    .transition(media_enter_transition(shell))
                     .pixels_fit(session.pixels(), SurfaceFit::Fill);
             }
         }
@@ -206,12 +217,12 @@ fn detail_media_content(shell: &Shell, theme: &tok::Theme, post: &Post) -> El {
         && *id == post.id
         && image.is_ready()
     {
-        return detail_image_el(post.id, bounds, image);
+        return detail_image_el(shell, post.id, bounds, image);
     }
     if let Some(image) = shell.detail.images.get(&post.id)
         && image.is_ready()
     {
-        return detail_image_el(post.id, bounds, image);
+        return detail_image_el(shell, post.id, bounds, image);
     }
     let progress = shell
         .model()

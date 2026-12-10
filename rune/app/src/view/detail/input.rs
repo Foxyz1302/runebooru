@@ -895,11 +895,17 @@ mod tests {
     }
 
     #[test]
-    fn opening_a_post_animates_the_detail_page_in() {
+    fn opening_a_post_fades_the_media_in() {
         let env = TestEnv::new("navigator-open");
         let mut shell = env.shell_with_posts(20);
         shell.grid.viewport_width = 1280.0;
         shell.relayout();
+        // Pre-decode post 0 so the detail image mounts on the open commit.
+        let post0 = shell.model().and_then(|m| m.post_at(0)).expect("post");
+        let cache = shell.grid.cache.clone().expect("cache");
+        let image = cache.rgba(64, 64, [200, 80, 80, 255].repeat(64 * 64));
+        image.wait().expect("decodes");
+        shell.store_detail_image(post0.id, image);
         let mut rt = Runtime::new(shell, view, (1280.0, 800.0), Env::new(true, 1.0));
         rt.poll = Some(crate::app::poll);
         rt.frame(0.0);
@@ -923,30 +929,34 @@ mod tests {
         rt.frame(0.0);
 
         assert!(
-            rt.find("root").is_some(),
-            "the grid stays mounted under the detail overlay"
+            rt.find("root").is_none(),
+            "the page swaps instantly (no crossfade paint cost)"
         );
+        let image_key = format!("detail-image-{}", post0.id);
         let entering = rt
             .elements()
             .into_iter()
-            .find(|e| e.key.as_deref() == Some("detail-root"))
-            .expect("detail mounts on open");
+            .find(|e| e.key.as_deref() == Some(image_key.as_str()))
+            .expect("detail image mounts on open");
         assert!(
             entering.opacity < 0.99,
-            "the detail page fades in instead of popping, opacity {}",
+            "the media fades in instead of popping, opacity {}",
             entering.opacity
         );
         frame(&mut rt, 40);
         let settled = rt
             .elements()
             .into_iter()
-            .find(|e| e.key.as_deref() == Some("detail-root"))
-            .expect("detail stays mounted");
-        assert!(settled.opacity > 0.99, "the entrance completes");
+            .find(|e| e.key.as_deref() == Some(image_key.as_str()))
+            .expect("detail image stays mounted");
+        assert!(settled.opacity > 0.99, "the media fade completes");
     }
 
     #[test]
-    fn closing_a_post_animates_the_detail_page_out() {
+    fn closing_a_post_unmounts_immediately() {
+        // No page exit transition: crossfading two full trees re-encodes an
+        // isolated layer per frame (35-45 ms frames on device). The swap
+        // is instant; the dismiss swipe still animates out by sliding.
         let env = TestEnv::new("navigator-close");
         let mut rt = detail_runtime(&env);
         frame(&mut rt, 40);
@@ -965,27 +975,9 @@ mod tests {
         rt.frame(0.0);
 
         assert!(rt.find("root").is_some(), "the grid mounts on close");
-        let leaving = rt
-            .elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some("detail-root"))
-            .expect("detail stays mounted while its exit plays");
-        assert!(leaving.exiting, "detail is exiting, not popped");
-        frame(&mut rt, 3);
-        let leaving = rt
-            .elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some("detail-root"))
-            .expect("detail is still exiting a few frames in");
-        assert!(
-            leaving.opacity < 0.99,
-            "the exit fade is under way, opacity {}",
-            leaving.opacity
-        );
-        frame(&mut rt, 40);
         assert!(
             rt.find("detail-root").is_none(),
-            "detail unmounts once the exit completes"
+            "detail unmounts at once (no exit transition)"
         );
     }
 

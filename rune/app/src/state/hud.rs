@@ -32,6 +32,7 @@ pub(crate) struct FrameStats {
     /// (whose host never fires the hook).
     pub(crate) samples: std::collections::VecDeque<f64>,
     pub(crate) last_poll_now: f64,
+    pub(crate) last_publish_now: f64,
 }
 
 impl FrameStats {
@@ -129,6 +130,7 @@ impl HudAccumulator {
             enabled: true,
             samples: self.samples.iter().rev().take(90).rev().copied().collect(),
             last_poll_now: 0.0,
+            last_publish_now: 0.0,
         })
     }
 
@@ -276,6 +278,22 @@ pub(crate) fn note_poll_frame(stats: &mut FrameStats, now: f64) -> bool {
 /// `on_frame_encoded`, it samples frames the app draws anyway and freezes
 /// when idle, instead of manufacturing vsync ticks that burn battery and
 /// measure poll intervals rather than presented frames.
+/// Poll-publish cadence (seconds). Publishing on every recorded sample made
+/// `poll` report changed at vsync forever while the HUD was on — a
+/// self-sustaining redraw loop on an idle screen. 100 ms keeps the graph
+/// lively during real activity without manufacturing frames when static.
+pub(crate) const POLL_PUBLISH_SECS: f64 = 0.1;
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn take_poll_publish(stats: &mut FrameStats, now: f64) -> bool {
+    if now - stats.last_publish_now >= POLL_PUBLISH_SECS {
+        stats.last_publish_now = now;
+        true
+    } else {
+        false
+    }
+}
+
 pub(crate) fn wants_frame_pump(loading_spinner_visible: bool, animated_image_visible: bool) -> bool {
     loading_spinner_visible || animated_image_visible
 }
@@ -318,9 +336,15 @@ mod tests {
         assert!(stats.enabled);
         assert!(!note_poll_frame(&mut stats, 11.0), "an idle gap is not a frame");
         assert_eq!(stats.frames, 1);
-        // Every recorded sample publishes (app::poll commits on `true`): the
-        // HUD graph updates at display rate even while the grid is idle.
         assert!(note_poll_frame(&mut stats, 11.0 + 1.0 / 120.0));
         assert_eq!(stats.frames, 2);
+
+        // Publishing is throttled: committing per sample would keep the
+        // host redrawing at vsync on an idle screen.
+        let mut stats = FrameStats::default();
+        assert!(!take_poll_publish(&mut stats, 0.05));
+        assert!(take_poll_publish(&mut stats, 0.1));
+        assert!(!take_poll_publish(&mut stats, 0.15));
+        assert!(take_poll_publish(&mut stats, 0.2));
     }
 }

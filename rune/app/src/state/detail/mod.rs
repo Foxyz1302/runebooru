@@ -4,6 +4,7 @@ mod ambient;
 mod media;
 mod video;
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 
@@ -54,6 +55,9 @@ pub(crate) struct DetailState {
     /// Large non-video posts the user tapped to load past the size gate,
     /// for this detail session.
     pub(crate) large_approved: HashSet<PostId>,
+    /// The next media element to mount (image/video) fades in; set on
+    /// open, consumed by the first media build (see `media_enter_transition`).
+    pub(crate) media_fade_pending: Cell<bool>,
     pub(crate) requests: HashMap<PostId, u64>,
     pub(crate) next_request: u64,
     /// The attached session; only the UI thread owns it.
@@ -148,6 +152,7 @@ impl Default for DetailState {
             full_image: None,
             full_ready_seen: false,
             large_approved: HashSet::new(),
+            media_fade_pending: Cell::new(false),
             requests: HashMap::new(),
             next_request: 1,
             video: None,
@@ -202,6 +207,7 @@ impl Shell {
         self.detail.dismiss.reset();
         self.detail.ambient.clear();
         self.detail.large_approved.clear();
+        self.detail.media_fade_pending.set(true);
         self.detail.zoom.reset();
         self.detail.pager.set_count(count);
         self.detail.pager.set_scale_factor(self.ui.scale.get());

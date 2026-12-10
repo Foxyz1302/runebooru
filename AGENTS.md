@@ -113,17 +113,16 @@ Source-only repo for now; no releases yet.
   (native-size AHBs; see `docs/21-MPV-ANDROID-EXPERIMENT.md`).
 - `ensure_detail_media` waits for a real detail size on Android; `on_layout`
   retries. Opening a video before layout creates a 2×2 reader.
-- Detail is an overlay over the always-mounted grid (`app-root` > grid +
-  detail child, detail pinned absolute): open/close crossfade+scale via
-  presence transitions. Swapping the whole root popped instantly, and
-  remounting the virtual grid on return flashed tile-by-tile. No hero
-  flight: `matched` was tried (examples/matched pattern) but the flight
-  stayed confined by the virtual tile/pager slot and read as noise. The
-  poll `open_request` and dismiss-close paths call `tx.animated()` (poll
-  commits are unprompted and would unmount at once); dismiss keeps its
-  travelled offset into the exit so the slide continues off-screen. Do
-  not put `.modal()` on the detail root: it shrinks its presented rect.
-  `grid_key` guards on `page == Grid` since the grid stays mounted.
+- Page swaps are instant under one stable `app-root` (grid XOR detail
+  child); only the detail *media* fades in on open (`media_fade_pending`
+  consumed by the first media element). Full-window crossfades were tried
+  three ways (root swap, overlay-over-mounted-grid, scale) and all cost
+  35-48 ms/frame on Adreno: an opacity/scale transition invalidates the
+  whole isolated layer every frame (Flutter transforms cached layers;
+  Rune re-encodes). Tracked upstream as anomalyco/rune#5572. Dismiss
+  keeps its travelled offset into the close so the slide continues
+  off-screen. Do not put `.modal()` on the detail root: it shrinks its
+  presented rect.
 - Detail preloads full media for neighbours within `preload_neighbors`
   (Settings slider, default 1, 0-5) through the download registry without
   Latest waiters. Non-video posts over `large_image_mb` (default 20 MB,
@@ -134,7 +133,6 @@ Source-only repo for now; no releases yet.
   release dismisses (media only; ambient fades with the dismiss offset).
   Pinch commits are `Tx::instant()` so zoom tracks fingers 1:1.
   Ambient is one 64 px box-blurred `Pixels` texture — no `El::blur`/dissolve.
-  Detail root cross-fades/blurs in and out (`Transition::blur(1.5)`).
 - Credentials live in the local config in plain text; never log them.
 - Fixtures are synthetic by design; never commit real-post media as fixtures.
   README screenshots are owner-provided device captures and may show real
