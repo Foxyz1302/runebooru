@@ -448,6 +448,10 @@ pub fn app() -> App<Shell> {
     let app = App::new(spec())
         .app_id("dev.foxyz.leafbooru.rune")
         .titlebar(Titlebar::new(44.0).own_frame(true))
+        // Desktop only: the transparent clear colour lets the rounded root
+        // clip show the desktop through the corners. Android evaluates to
+        // the opaque default, so its RuneView stays opaque.
+        .transparent(!cfg!(target_os = "android"))
         .on_close(flush_settings)
         .on_quit(flush_settings);
     let handle = app.handle();

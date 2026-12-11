@@ -19,10 +19,72 @@ use grid::grid_view;
 use settings::settings_panel;
 use top_bar::top_bar;
 
-/// The root fill is also Rune's clear colour. On Android the window is full-screen and has no
-/// client-side corners, so paint the colour through the clear instead of a full-screen quad.
+/// Fill for the inner page roots, painted inside their rounded clip. On
+/// Android the window is full-screen and has no client-side corners, so the
+/// opaque clear colour provides the background instead of this quad.
 pub(super) fn root_fill(bg: rune::Color) -> rune::Color {
     if cfg!(target_os = "android") { bg.alpha(0.0) } else { bg }
+}
+
+/// Fill for the outermost `app-root`: never paints. On Android Rune derives
+/// the opaque clear colour from its RGB (alpha ignored); on desktop the
+/// transparent clear colour leaves the corners showing the desktop, and
+/// the inner roots paint the background inside the clip.
+fn app_root_fill(bg: rune::Color) -> rune::Color {
+    bg.alpha(0.0)
+}
+
+const WINDOW_CORNER_RADIUS: f32 = 12.0;
+
+/// Apply the desktop window corners to a page root. Radii are
+/// `[top_left, top_right, bottom_right, bottom_left]`: maximized or
+/// fullscreen squares every corner, and a tiled corner squares when
+/// either adjacent edge is tiled (`cx.tiled_edges()`, reported on Linux
+/// Wayland/X11; `None` elsewhere and headless keeps the radius).
+/// Android has no client-side corners and gets none. Rune's retained
+/// layer morphs radii over a few frames after a state change; settled
+/// values are exact, so don't fight the morph.
+pub(crate) fn window_corners(el: El, cx: &Cx<Shell>) -> El {
+    if cfg!(target_os = "android") {
+        return el;
+    }
+    let radii = if cx.is_maximized() || cx.is_full_screen() {
+        [0.0; 4]
+    } else {
+        match cx.tiled_edges() {
+            Some(tiled) => [
+                if tiled.top || tiled.left {
+                    0.0
+                } else {
+                    WINDOW_CORNER_RADIUS
+                },
+                if tiled.top || tiled.right {
+                    0.0
+                } else {
+                    WINDOW_CORNER_RADIUS
+                },
+                if tiled.bottom || tiled.right {
+                    0.0
+                } else {
+                    WINDOW_CORNER_RADIUS
+                },
+                if tiled.bottom || tiled.left {
+                    0.0
+                } else {
+                    WINDOW_CORNER_RADIUS
+                },
+            ],
+            None => [WINDOW_CORNER_RADIUS; 4],
+        }
+    };
+    if radii == [0.0; 4] {
+        el
+    } else if radii == [WINDOW_CORNER_RADIUS; 4] {
+        el.radius(WINDOW_CORNER_RADIUS)
+            .clip_rounded(WINDOW_CORNER_RADIUS)
+    } else {
+        el.corners(radii).clip_corners(radii)
+    }
 }
 
 /// Debug HUD overlay (graph + frame/thumb/video lines), shown on both pages
@@ -134,13 +196,11 @@ pub fn view(shell: &Shell, cx: &mut Cx<Shell>) -> El {
                 view_start.elapsed().as_secs_f64() * 1000.0
             );
         }
-        // The clear colour derives from this outermost fill, so fill it
-        // even though the detail root paints its own background.
         return el()
             .key("app-root")
             .w_full()
             .h_full()
-            .fill(root_fill(theme.bg))
+            .fill(app_root_fill(theme.bg))
             .child(detail);
     }
     let [top, right, bottom, left] = cx.safe_area();
@@ -301,9 +361,7 @@ pub fn view(shell: &Shell, cx: &mut Cx<Shell>) -> El {
         .pb(root_bottom)
         .pl(left)
         .fill(root_fill(theme.bg));
-    if !cfg!(target_os = "android") {
-        root = root.radius(12.0).clip_rounded(12.0);
-    }
+    root = window_corners(root, cx);
     root = root.child(body).child(top_bar(
         shell,
         &theme,
@@ -327,22 +385,9 @@ pub fn view(shell: &Shell, cx: &mut Cx<Shell>) -> El {
             view_start.elapsed().as_secs_f64() * 1000.0
         );
     }
-    // Desktop: paint the app background behind the root's rounded clip so
-    // the window corners read as background, not black clear color squares.
-    let page = if cfg!(target_os = "android") {
-        root
-    } else {
-        col().key("root-bg")
-            .w_full()
-            .h_full()
-            .fill(theme.bg)
-            .child(root)
-    };
-    // Outermost fill: Rune derives the clear colour from it, so the
-    // rounded corners clear to theme.bg instead of opaque black.
     el().key("app-root")
         .w_full()
         .h_full()
-        .fill(root_fill(theme.bg))
-        .child(page)
+        .fill(app_root_fill(theme.bg))
+        .child(root)
 }

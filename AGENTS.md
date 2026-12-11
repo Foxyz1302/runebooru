@@ -222,15 +222,22 @@ Source-only repo for now; no releases yet.
   never receives backdrop pixels and `system_material` falls back to fill
   on Android. Frost capsule/chips/sheet/video-bar only after on-phone
   measurement (moving backdrop re-blurs every frame); scrims stay plain dim.
-- Desktop corners: `Titlebar::own_frame(true)` makes Rune square and
-  shadowless by design, and the clear colour comes from the outermost
-  `app-root` fill. Interim fix landed: both `app-root` returns fill
-  `root_fill(theme.bg)` (desktop opaque; Android alpha-0, clear ignores
-  alpha) so clear colour is theme.bg regardless of wrappers — real-display
-  verification still pending. The proper fix is upstream draft PR #2360
-  (own-titlebar frame with shadow and rounded corners); push/verify there
-  instead of a transparent-window hack (fallback only: no shadow, no
-  tiled-edge API).
+- Desktop corners: transparent window on desktop only
+  (`App::transparent(!cfg!(target_os = "android"))` in `app.rs`; Android
+  stays opaque), outermost `app-root` fill alpha-0 (`app_root_fill`),
+  inner roots paint `theme.bg` inside the rounded clip
+  (`window_corners` in `view/mod.rs`), so corners show the desktop
+  (headless-verified alpha 0; real-display pending user check). Radii
+  fold per corner: square when maximized/fullscreen
+  (`cx.is_maximized()` / `cx.is_full_screen()`) or when either adjacent
+  edge is tiled (`cx.tiled_edges()` — Linux Wayland xdg_toplevel ≥v2 /
+  X11 `_GTK_EDGE_CONSTRAINTS`; `None` on macOS/Windows/headless keeps
+  the radius, so snapped corners there stay transparent). Radii morph
+  over a few frames after a state change; settled values are exact.
+  No shadow with transparent + `own_frame(true)`; X11 needs an ARGB
+  visual + compositing WM else opaque fallback. Upstream draft PR
+  #2360 (own-frame with shadow/rounded corners) is still open; if it
+  lands, revisit/revert this workaround.
 - A shared `CARGO_TARGET_DIR` across worktrees can silently relink stale
   artifacts (identical binary hash despite source changes; `touch` does not
   always fix it). After a suspicious rebuild, verify with sha256/`strings`
