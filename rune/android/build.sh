@@ -11,13 +11,16 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"            # rune/
 REPO="$(cd "$ROOT/.." && pwd)"            # repository root
-# dev 1ecebea: #5022 (Android AHardwareBuffer external-texture import) and #5006 (reuse
-# isolated layer targets + pin Vulkan layer composites), on top of #5028/#5027/#5024 and the
-# 2b3fcfdaa set (#4995 pinned shaders/damage, #4997 live image_fast, #4991 idle font eviction,
-# #4993 outline-free Vulkan glyphs, #4986/#4979/#4971). Fallback 2b3fcfdaa lacks the AHB path;
-# c12eb7d0e is merged #4879 (re-add ImageFilter::Nearest if reverting that far).
+# dev 2d495d6 at #6145, on top of fdfcc0b21 (#5594 isolated-layer reuse across
+# presence scale/pipelined submits/per-page uploads), on top of 53432e17f
+# (#5300 direct-sampled Android AHB import + allocation cache), on top of
+# 1ecebea (#5022 AHB import and #5006 layer reuse) and the 2b3fcfdaa set
+# (#4995 pinned shaders/damage, #4997 live image_fast, #4991 idle font
+# eviction, #4993 outline-free Vulkan glyphs, #4986/#4979/#4971).
+# Fallback fdfcc0b21; c12eb7d0e is merged #4879 (re-add
+# ImageFilter::Nearest if reverting that far).
 # `RUNE_SRC` must be a checkout at this rev, not the old ~/sources/rune default.
-PIN="fdfcc0b21db9a108533f60e89ed9603e8d095084"
+PIN="2d495d64dca7a94fc9dab211ffab8bb7b0194e6d"
 RUNE_SRC="${RUNE_SRC:-$HOME/sources/rune}"
 MANIFEST="$HERE/AndroidManifest.xml"
 

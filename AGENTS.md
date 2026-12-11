@@ -42,12 +42,13 @@ Source-only repo for now; no releases yet.
 
 ## Stack
 
-- Rune pinned at `fdfcc0b21db9a108533f60e89ed9603e8d095084` (dev: #5594
-  isolated-layer reuse across presence scale/pipelined submits/per-page
-  uploads, on top of `53432e17f` #5300 direct-sampled Android AHB import +
-  allocation cache, on top of `1ecebea` #5022 AHB import and #5006 layer
-  reuse). `rune/Cargo.toml` is the pin; `build.sh` fails on a `RUNE_SRC`
-  mismatch. Fallback `53432e17f` predates the layer-reuse fixes.
+- Rune pinned at `2d495d64dca7a94fc9dab211ffab8bb7b0194e6d` (dev at #6145,
+  on top of `fdfcc0b21` #5594 isolated-layer reuse across presence
+  scale/pipelined submits/per-page uploads, on top of `53432e17f` #5300
+  direct-sampled Android AHB import + allocation cache, on top of
+  `1ecebea` #5022 AHB import and #5006 layer reuse). `rune/Cargo.toml` is
+  the pin; `build.sh` fails on a `RUNE_SRC` mismatch. Fallback
+  `fdfcc0b21`.
   Downstream patch table: accesskit vendor packages were renamed
   `rune-accesskit-*` upstream and are reached via path deps inside rune —
   no crates-io patches for them; the remaining vendor patches stay git-rev.

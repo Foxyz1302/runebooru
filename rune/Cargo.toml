@@ -11,13 +11,15 @@ publish = false
 
 [workspace.dependencies]
 # Rune is pinned to one rev for the whole port; `dev` is never rewritten.
-# 1ecebea is dev after #5022 (Android AHardwareBuffer external-texture import) and #5006
-# (reuse unchanged isolated layer targets + pin Vulkan layer composites), on top of #5028,
-# #5027, #5024 and the 2b3fcfdaa set (#4995 pinned shaders/damage, #4997 live image_fast,
-# #4991 idle font eviction, #4993 outline-free Vulkan glyphs, #4986/#4979/#4971).
-# Fallback 2b3fcfdaa lacks the AHB path; c12eb7d0e is merged #4879 (re-add
+# 2d495d6 is dev at #6145, on top of fdfcc0b21 (#5594 isolated-layer reuse
+# across presence scale/pipelined submits/per-page uploads), on top of
+# 53432e17f (#5300 direct-sampled Android AHB import + allocation cache), on
+# top of 1ecebea (#5022 AHB import and #5006 layer reuse) and the 2b3fcfdaa
+# set (#4995 pinned shaders/damage, #4997 live image_fast, #4991 idle font
+# eviction, #4993 outline-free Vulkan glyphs, #4986/#4979/#4971).
+# Fallback fdfcc0b21; c12eb7d0e is merged #4879 (re-add
 # ImageFilter::Nearest on grid tiles if reverting that far).
-rune = { git = "https://github.com/anomalyco/rune", rev = "fdfcc0b21db9a108533f60e89ed9603e8d095084", features = ["avif"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "2d495d64dca7a94fc9dab211ffab8bb7b0194e6d", features = ["avif"] }
 # Reused unchanged. `avif-native` (dav1d) is off: Rune decodes AVIF itself.
 leafbooru-core = { path = "../core", default-features = false }
 
@@ -30,10 +32,10 @@ debug = false
 # Cargo does not inherit `[patch.crates-io]` from a git dependency. Every entry below must use the
 # same URL and rev as the `rune` dependency or Cargo builds a second copy / skips a patch.
 [patch.crates-io]
-winit = { git = "https://github.com/anomalyco/rune", rev = "fdfcc0b21db9a108533f60e89ed9603e8d095084" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "fdfcc0b21db9a108533f60e89ed9603e8d095084" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "fdfcc0b21db9a108533f60e89ed9603e8d095084" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "fdfcc0b21db9a108533f60e89ed9603e8d095084" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "fdfcc0b21db9a108533f60e89ed9603e8d095084" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "2d495d64dca7a94fc9dab211ffab8bb7b0194e6d" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "2d495d64dca7a94fc9dab211ffab8bb7b0194e6d" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "2d495d64dca7a94fc9dab211ffab8bb7b0194e6d" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "2d495d64dca7a94fc9dab211ffab8bb7b0194e6d" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "2d495d64dca7a94fc9dab211ffab8bb7b0194e6d" }
 # accesskit vendor packages were renamed rune-accesskit-* upstream and are
 # reached via path deps inside rune itself; no crates-io patch needed.
