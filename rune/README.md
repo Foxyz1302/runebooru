@@ -5,7 +5,7 @@ decodes AVIF itself. This workspace needs its own `[patch.crates-io]` block
 (same URL/rev as the `rune` dependency) because Cargo does not inherit patches
 from a git dependency.
 
-Pinned Rune rev: `53432e17f1d8f8187cfb8d4f9cc91f516a66c175` (**dev**, 2026-12-10: #5300 direct-sampled Android `AHardwareBuffer` import + allocation cache, on top of `1ecebea` #5022 AHB import and #5006 layer reuse). Fallback `1ecebea` uses the copy/blit importer. Bump to a newer `dev` only after re-testing the phone numbers.
+Pinned Rune rev: `2d495d64dca7a94fc9dab211ffab8bb7b0194e6d` (**dev** at #6145, on top of `fdfcc0b21` #5594 isolated-layer reuse, on top of `53432e17f` #5300 direct-sampled Android `AHardwareBuffer` import + allocation cache, on top of `1ecebea` #5022 AHB import and #5006 layer reuse). Fallback `fdfcc0b21`. Bump to a newer `dev` only after re-testing the phone numbers.
 Parity gate: [`../docs/RUNE-PORT-PLAN.md`](../docs/RUNE-PORT-PLAN.md). Rework status and deviations:
 [`../docs/RUNE-REWORK-PLAN.md`](../docs/RUNE-REWORK-PLAN.md) and
 [`../docs/notes/2026-12-07-rune-port.md`](../docs/notes/2026-12-07-rune-port.md).
@@ -90,8 +90,8 @@ script, not the main repository and not `CARGO_TARGET_DIR`.
 
 ```sh
 git -C ~/sources/rune fetch origin dev
-git -C ~/sources/rune worktree add --detach /tmp/opencode/rune-5300 53432e17f1d8f8187cfb8d4f9cc91f516a66c175
-RUNE_SRC=/tmp/opencode/rune-5300 bash rune/android/build.sh --release --abi arm64-v8a
+git -C ~/sources/rune worktree add --detach /tmp/opencode/rune-6145 2d495d64dca7a94fc9dab211ffab8bb7b0194e6d
+RUNE_SRC=/tmp/opencode/rune-6145 bash rune/android/build.sh --release --abi arm64-v8a
 ```
 
 The manifest uses `applicationId dev.foxyz.leafbooru.rune`, minSdk 26. The release APK contains
