@@ -1,5 +1,7 @@
 //! Detail chrome: back, counter, pager arrows, tags button and video controls.
 
+use std::rc::Rc;
+
 use rune::tok::{self, type_};
 use rune::{Curve, Drag, Easing, El, Phase, Transition, Tx, col, el, row, text};
 
@@ -7,7 +9,8 @@ use crate::state::{
     DigitRoll, Shell, TimeLabelFormat, VideoState, format_time_pair, time_label_format,
 };
 use crate::view::controls::{
-    action_chip, caption_backdrop, icon_chip, icon_text, icon_text_chip, icons,
+    action_chip, caption_backdrop, compact_slider_control, icon_chip, icon_text,
+    icon_text_chip, icons, loading_spinner,
 };
 
 const EDGE: f32 = 12.0;
@@ -206,6 +209,47 @@ fn speed_label(speed: f64) -> String {
     }
 }
 
+/// The buffering-stall chip: centred just above where the seek track
+/// sits. It is media state, not chrome — mounted independently of
+/// chrome visibility (a stall while chrome is auto-hidden must still
+/// say so, and the frozen seek fill is off-screen then), with the same
+/// opacity transition the chrome mapping applies (applied here too so
+/// the chrome-hidden early return fades it the same way). Handlerless:
+/// presses pass through to the detail area beneath.
+fn buffering_chip(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -> El {
+    let [safe_top, safe_right, safe_bottom, safe_left] = safe;
+    let content_width = (shell.detail.width - safe_left - safe_right).max(1.0);
+    let content_height = (shell.detail.height - safe_top - safe_bottom).max(1.0);
+    const CHIP_W: f32 = 140.0;
+    const CHIP_H: f32 = 28.0;
+    let x = safe_left + ((content_width - CHIP_W) * 0.5).max(0.0);
+    let y = safe_top + (content_height - CHIP_H - 84.0).max(EDGE);
+    el().key("video-buffering")
+        .label("Buffering")
+        .absolute(x, y)
+        .size(CHIP_W, CHIP_H)
+        .center()
+        .radius(CHIP_H / 2.0)
+        .fill(theme.card.alpha(0.85))
+        .transition(Transition::opacity())
+        .transition_opacity_motion(
+            Curve::tween(0.15, Easing::EASE_OUT),
+            Curve::tween(0.12, Easing::EASE_IN),
+        )
+        .child(
+            row()
+                .gap(6.0)
+                .items_center()
+                .child(loading_spinner(theme.text))
+                .child(
+                    text("Buffering…")
+                        .font(type_::LABEL)
+                        .color(theme.text)
+                        .a11y_hidden(),
+                ),
+        )
+}
+
 pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -> Vec<El> {
     let count = shell.post_count();
     let [safe_top, safe_right, safe_bottom, safe_left] = safe;
@@ -227,6 +271,12 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
         )
     {
         chrome.push(backdrop);
+    }
+    if shell.detail.buffering
+        && matches!(shell.detail.video_state, VideoState::Playing)
+        && shell.current_video_id().is_some()
+    {
+        chrome.push(buffering_chip(shell, theme, safe));
     }
     if count == 0 || !shell.detail.chrome_visible {
         return chrome;
@@ -497,10 +547,13 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
                 .h(40.0)
                 .gap(8.0)
                 .items_center();
+            // Buffering is not an in-bar status: the stall chip above
+            // the seek track carries it (also with chrome hidden), and
+            // the time label below stays, frozen at the stall point.
             let show_status = matches!(
                 state,
                 VideoState::Opening { .. } | VideoState::Failed { .. } | VideoState::Ended
-            ) || shell.detail.buffering;
+            );
             if show_status {
                 controls = controls.child(
                     text(status)
@@ -574,10 +627,20 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
                             settings.video_muted,
                             theme,
                             |s| s.toggle_video_mute(),
-                        ));
-                    if !shell.detail.buffering {
-                        controls = controls.child(video_time_label(shell, theme));
-                    }
+                        ))
+                        .child(compact_slider_control(
+                            "video-volume",
+                            "Volume",
+                            settings.video_volume as f32,
+                            0.0,
+                            100.0,
+                            1.0,
+                            &format!("{}%", settings.video_volume),
+                            theme,
+                            80.0,
+                            Rc::new(|s: &mut Shell, value: f32| s.set_video_volume(value)),
+                        ))
+                        .child(video_time_label(shell, theme));
                 }
                 _ => {}
             }
@@ -1027,6 +1090,131 @@ mod tests {
         assert_eq!(speed_label(1.0), "1×");
         assert_eq!(speed_label(1.5), "1.5×");
         assert_eq!(speed_label(2.0), "2×");
+    }
+
+    #[test]
+    fn buffering_chip_shows_regardless_of_chrome_and_only_while_playing() {
+        let (mut rt, _tree) = video_shell("video-buffering-chip", VideoState::Playing);
+        rt.update(|shell, _| shell.detail.buffering = true);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("video-buffering").is_some(), "chip mounts while stalled");
+        let tree = rt.accessibility_json();
+        let chip = find_a11y(&tree, "video-buffering").expect("chip in the a11y tree");
+        assert_eq!(chip["name"], "Buffering");
+
+        // Media state, not chrome: hiding the chrome (auto-hide) keeps
+        // the chip while the controls bar unmounts.
+        rt.update(|shell, _| shell.set_detail_chrome_visible(false));
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("video-buffering") && !e.exiting),
+            "chip stays mounted with chrome hidden"
+        );
+        assert!(
+            rt.elements()
+                .iter()
+                .all(|e| e.key.as_deref() != Some("video-controls") || e.exiting),
+            "the controls bar hid with the chrome"
+        );
+
+        // Resume unmounts it (after the exit fade settles).
+        rt.update(|shell, _| shell.detail.buffering = false);
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.presented("video-buffering").is_none(), "chip unmounts on resume");
+
+        // Paused intent is never a stall, whatever the flag says.
+        rt.update(|shell, _| {
+            shell.detail.video_state = VideoState::Paused;
+            shell.detail.buffering = true;
+            shell.detail.chrome_visible = true;
+        });
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.find("video-buffering").is_none(),
+            "paused + cache filling shows no stall chip"
+        );
+    }
+
+    #[test]
+    fn video_volume_slider_mounts_and_drag_persists_in_sync() {
+        let env = TestEnv::new("video-volume-slider");
+        let mut shell = env.shell_with_posts(20);
+        let (index, id) = {
+            let tiles = shell.grid.tiles.borrow();
+            tiles
+                .iter()
+                .enumerate()
+                .find(|(_, tile)| tile.video)
+                .map(|(index, tile)| (index, tile.id))
+                .expect("fixture video")
+        };
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/clip.mp4");
+        if !path.exists() {
+            return;
+        }
+        let session = match crate::detail::video::VideoSession::open(
+            crate::detail::video::VideoSource::Path(path),
+            (640, 360),
+            100,
+            false,
+            false,
+            std::sync::Arc::new(|| {}),
+            0,
+        ) {
+            Ok(session) => session,
+            Err(_) => return, // no libmpv on this host (the desktop gate runs it)
+        };
+        shell.page = Page::Detail;
+        shell.detail.index = index;
+        shell.detail.pager.set_count(shell.post_count());
+        shell.detail.video = Some((id, session));
+        shell.detail.video_request = Some((id, 1));
+        shell.detail.video_state = VideoState::Paused;
+        shell.detail.video_duration = 3.0;
+        shell.detail.video_position = 1.0;
+        let model = shell.model().unwrap().clone();
+        let mut rt = Runtime::new(shell, view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        let tree = rt.accessibility_json();
+        let slider = find_a11y(&tree, "video-volume").expect("volume slider in the controls");
+        assert_eq!(slider["role"], "slider");
+        assert_eq!(slider["name"], "Volume");
+        assert_eq!(slider["range"][1], 0.0);
+        assert_eq!(slider["range"][2], 100.0);
+        let ([x, y, w, h], _) = rt.presented("video-volume").expect("slider presented");
+        assert!(w > 60.0 && w < 110.0, "compact ~80 pt slider, got w={w}");
+        let mid = y + h / 2.0;
+        rt.pointer_down(x + w * 0.8, mid);
+        rt.pointer_move(x + w * 0.25, mid);
+        rt.pointer_up(x + w * 0.25, mid);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(
+            model.settings.lock().unwrap().video_volume,
+            25,
+            "the drag persists through the one settings path"
+        );
+        assert_eq!(
+            rt.state.detail.video.as_ref().map(|(_, session)| session.volume()),
+            Some(25),
+            "the live session follows the drag"
+        );
+        // And the rebuilt slider reads the stored value back (the same
+        // source the Settings slider reads).
+        let tree = rt.accessibility_json();
+        let slider = find_a11y(&tree, "video-volume").expect("slider after the drag");
+        assert_eq!(slider["range"][0], 25.0);
     }
 
     fn frost_info<'a>(els: &'a [rune::ElementInfo], key: &str) -> &'a rune::ElementInfo {

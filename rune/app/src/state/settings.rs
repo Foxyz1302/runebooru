@@ -161,9 +161,32 @@ impl Shell {
         self.settings.auth_status = text.into();
     }
 
+    /// The one volume path for both sliders (Settings panel and the
+    /// detail video-controls slider): persist `video_volume`, apply it
+    /// to the live session, and unmute when raised above zero (dragging
+    /// the volume up while muted must be audible). Both surfaces read
+    /// the same stored settings on every build, so they stay in sync.
+    pub(crate) fn set_video_volume(&mut self, volume: f32) {
+        let next = volume.round().clamp(0.0, 100.0) as u8;
+        let unmute = next > 0;
+        self.update_settings(|settings| {
+            settings.video_volume = next;
+            if unmute {
+                settings.video_muted = false;
+            }
+        });
+        if let Some((_, session)) = &mut self.detail.video {
+            session.set_volume(next);
+            if unmute {
+                session.set_muted(false);
+            }
+        }
+        self.arm_chrome_deadline_if_visible();
+    }
+
     pub(crate) fn set_volume(&mut self, volume: f32) {
         let next = volume.round().clamp(0.0, 100.0) as u8;
-        self.update_settings(|settings| settings.video_volume = next);
+        self.set_video_volume(volume);
         self.note(format!("volume {next}%"));
     }
 

@@ -305,6 +305,14 @@ impl VideoSession {
         let _ = self.engine.set_volume(f64::from(self.volume));
     }
 
+    pub fn volume(&self) -> u8 {
+        self.volume
+    }
+
+    pub fn muted(&self) -> bool {
+        self.muted
+    }
+
     pub fn set_muted(&mut self, muted: bool) {
         self.muted = muted;
         let _ = self.engine.set_muted(muted);
@@ -370,10 +378,15 @@ impl VideoSession {
             .filter(|value| value.is_finite() && *value > 0.0)
     }
 
+    /// mpv's `paused-for-cache` FLAG: true only while playback (never a
+    /// user pause) waits on the demuxer cache. It must be read as
+    /// `bool` (`MPV_FORMAT_FLAG`): mpv rejects format-mismatched reads,
+    /// so an `i64` read errors and silently reports "not buffering"
+    /// forever. Streams set `cache-pause=yes`; local files run
+    /// `cache=no` and never report it.
     pub fn buffering(&self) -> bool {
         self.engine
-            .get_property::<i64>("paused-for-cache")
-            .map(|value| value != 0)
+            .get_property::<bool>("paused-for-cache")
             .unwrap_or(false)
     }
 

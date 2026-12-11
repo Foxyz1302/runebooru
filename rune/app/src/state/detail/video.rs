@@ -19,7 +19,8 @@ const VIDEO_OPEN_TIMEOUT_SECS: f64 = 10.0;
 /// Opening has no frames to wake the UI; poll it at this rate until the answer
 /// arrives (or the timeout fires).
 const VIDEO_OPEN_POLL_MS: u64 = 100;
-/// Playing samples position/duration/buffering at this rate. Frames themselves
+/// Playing samples position/duration at this rate (the buffering flag
+/// is read every poll — see `apply_buffering`). Frames themselves
 /// bypass poll through `Pixels`; this timer only keeps a stalled stream alive.
 const VIDEO_SAMPLE_SECS: f64 = 0.5;
 /// While playing with chrome visible, poll ticks at this rate to advance
@@ -52,6 +53,16 @@ pub(crate) enum VideoState {
     Paused,
     Ended,
     Failed { message: String },
+}
+
+/// Whether playback is stalled on the cache: mpv's `paused-for-cache`
+/// while the user intends playback. A user pause is never a buffering
+/// stall (mpv clears/reports cache state separately, and this state
+/// machine stops sampling while `Paused`), so paused-then-filling
+/// stays quiet. A seek into an uncached region reports through the
+/// same flag while intent is playing — equally a wait for data.
+pub(crate) fn buffering_stall(intent_playing: bool, paused_for_cache: bool) -> bool {
+    intent_playing && paused_for_cache
 }
 
 /// Duration of one odometer digit roll in the time label.
@@ -622,6 +633,24 @@ impl Shell {
         .then_some(kind)
     }
 
+    /// Relative seek with the double-tap feedback pill (keyboard
+    /// Left/Right on a video post): show the −10s/+10s pill when the
+    /// seek applies (playing/paused/ended, as on double-tap), then
+    /// seek. Arms only the auto-hide timer, never reveals chrome.
+    pub(crate) fn seek_video_with_feedback(&mut self, delta: f64, now: f64) {
+        let kind = if delta < 0.0 {
+            DetailFeedback::Back10
+        } else if delta > 0.0 {
+            DetailFeedback::Forward10
+        } else {
+            return;
+        };
+        if self.detail_feedback_seek(kind).is_some() {
+            self.show_feedback_toast(kind, DETAIL_FEEDBACK_SECS, now);
+        }
+        self.seek_video(delta);
+    }
+
     /// Desktop activity (keyboard, wheel paging) shows the chrome again and
     /// restarts the timer where auto-hide applies. Wheel zoom must not use
     /// this — it is inspection like a pinch and stays silent. Video commands
@@ -920,12 +949,80 @@ impl Shell {
         self.refresh_time_digits(now);
     }
 
+    /// Fold one mpv `paused-for-cache` reading into the stall flag.
+    /// Onset freezes the extrapolated display position in place (the
+    /// fold runs while extrapolation is still on, so the bar/digits
+    /// stop exactly where they are shown — no advance, no snap-back);
+    /// resume re-anchors the extrapolation clock at the frozen point
+    /// and the next position sample resyncs to mpv's playhead (a hop
+    /// of at most the onset detection lag). Returns whether the stall
+    /// flag flipped.
+    pub(crate) fn apply_buffering(&mut self, paused_for_cache: bool, now: f64) -> bool {
+        let stall = buffering_stall(
+            matches!(self.detail.video_state, VideoState::Playing),
+            paused_for_cache,
+        );
+        if stall == self.detail.buffering {
+            return false;
+        }
+        if stall {
+            self.freeze_display_position(now);
+        } else {
+            self.detail.video_sampled_at = now;
+        }
+        self.detail.buffering = stall;
+        if stall {
+            self.arm_chrome_deadline_if_visible();
+        }
+        true
+    }
+
+    /// Fold one 0.5 s position sample into the display anchors.
+    /// While stalled the frozen anchors stand (mpv's playhead still
+    /// sits at the stall point behind them); duration and the cached
+    /// extent still refresh. Returns whether anything visibly moved.
+    pub(crate) fn apply_video_sample(
+        &mut self,
+        position: f64,
+        duration: f64,
+        buffered: f64,
+        now: f64,
+    ) -> bool {
+        let mut changed = false;
+        self.detail.video_sampled_at = now;
+        if !self.detail.buffering {
+            self.detail.video_position = position;
+            if !self.detail.video_scrubbing {
+                self.detail.video_shown_position = position;
+            }
+        }
+        self.detail.video_duration = duration;
+        let buffered = if duration > 0.0 {
+            buffered.clamp(position, duration)
+        } else {
+            0.0
+        };
+        if (buffered - self.detail.video_buffered).abs() > 0.05 {
+            self.detail.video_buffered = buffered;
+            changed = true;
+        }
+        let text = super::format_time_pair(self.detail.video_shown_position, duration);
+        if text != self.detail.video_ui_text {
+            self.detail.video_ui_text = text;
+            changed = true;
+        }
+        self.refresh_time_digits(now);
+        changed
+    }
+
     /// Whether time digits may roll right now: chrome on screen (a roll
     /// nobody can see only wastes wakes), not scrubbing (digits must
-    /// track the finger exactly), and motion allowed.
+    /// track the finger exactly), not buffering-stalled (the frozen
+    /// digits hold), and motion allowed.
     fn time_roll_allowed(&self) -> bool {
         self.detail.chrome_visible
             && !self.detail.video_scrubbing
+            && !self.detail.buffering
             && !self.ui.reduced_motion.get()
     }
 
@@ -1052,7 +1149,7 @@ impl Shell {
         let last_duration = self.detail.video_duration;
         let last_buffered = self.detail.video_buffered;
         let sampled_at = self.detail.video_sampled_at;
-        let buffering_before = self.detail.buffering;
+        let mut buffering_read = None;
         let mut sample = None;
         let mut ended = None;
         let mut session_error = None;
@@ -1072,14 +1169,23 @@ impl Shell {
                     session.position().unwrap_or(last_position),
                     session.duration().unwrap_or(last_duration),
                 ));
-            } else if playing && now - sampled_at >= VIDEO_SAMPLE_SECS {
-                sample = Some((
-                    session.position().unwrap_or(last_position),
-                    session.duration().unwrap_or(last_duration),
-                    session.buffered().unwrap_or(last_buffered),
-                    session.buffering(),
-                ));
-                stats_sample = Some(session.stats_line());
+            } else if playing {
+                // Buffering flag every poll (50 ms display ticks while
+                // playing with chrome up, the 0.5 s sample wake
+                // otherwise, vsync-paced while stalled): a stall
+                // freezes extrapolation at onset, not at the next
+                // position sample. The position sample itself stays
+                // at 0.5 s. Applied after this block (the session
+                // borrow ends first) at the same `now`.
+                buffering_read = Some(session.buffering());
+                if now - sampled_at >= VIDEO_SAMPLE_SECS {
+                    sample = Some((
+                        session.position().unwrap_or(last_position),
+                        session.duration().unwrap_or(last_duration),
+                        session.buffered().unwrap_or(last_buffered),
+                    ));
+                    stats_sample = Some(session.stats_line());
+                }
             }
         }
 
@@ -1090,35 +1196,18 @@ impl Shell {
             changed = true;
         }
 
-        if let Some((position, duration, buffered, buffering)) = sample {
-            self.detail.video_sampled_at = now;
-            self.detail.video_position = position;
-            if !self.detail.video_scrubbing {
-                self.detail.video_shown_position = position;
-            }
-            self.detail.video_duration = duration;
-            let buffered = if duration > 0.0 {
-                buffered.clamp(position, duration)
-            } else {
-                0.0
-            };
-            if (buffered - self.detail.video_buffered).abs() > 0.05 {
-                self.detail.video_buffered = buffered;
-                changed = true;
-            }
-            if buffering != buffering_before {
-                self.detail.buffering = buffering;
-                changed = true;
-                if buffering {
-                    self.arm_chrome_deadline_if_visible();
-                }
-            }
-            let text = super::format_time_pair(position, duration);
-            if text != self.detail.video_ui_text {
-                self.detail.video_ui_text = text;
-                changed = true;
-            }
-            self.refresh_time_digits(now);
+        let mut buffering_flipped = false;
+        if let Some(paused_for_cache) = buffering_read
+            && self.apply_buffering(paused_for_cache, now)
+        {
+            changed = true;
+            buffering_flipped = true;
+        }
+
+        if let Some((position, duration, buffered)) = sample
+            && self.apply_video_sample(position, duration, buffered, now)
+        {
+            changed = true;
         }
 
         if let Some((id, error)) = session_error {
@@ -1204,7 +1293,9 @@ impl Shell {
         // visibility, ask for an animated commit so the exit/enter
         // transitions play. (Toast expiry marks its own commit animated
         // in `poll_toast`.)
-        if self.detail.chrome_visible != chrome_visible_before {
+        if self.detail.chrome_visible != chrome_visible_before || buffering_flipped {
+            // Buffering flips mount/unmount the buffering chip the same
+            // way; animated commits fade it instead of popping.
             tx.animated();
         }
         changed
@@ -1968,6 +2059,112 @@ mod tests {
         assert_eq!(ones.digit, Some(9));
         assert!(!ones.active, "no roll across a format switch");
         assert_eq!(ones.pos, 9.0);
+    }
+
+    #[test]
+    fn buffering_stall_requires_playing_intent() {
+        assert!(buffering_stall(true, true));
+        assert!(!buffering_stall(true, false));
+        assert!(
+            !buffering_stall(false, true),
+            "user-paused cache fill is not a buffering stall"
+        );
+        assert!(!buffering_stall(false, false));
+    }
+
+    #[test]
+    fn buffering_onset_freezes_extrapolation_and_resume_reanchors() {
+        let mut shell = playing_shell("buffering-freeze");
+        shell.detail.video_duration = 45.0;
+        shell.detail.video_shown_position = 10.0;
+        shell.refresh_time_digits(100.0);
+
+        // A tenths roll in flight at onset (0 -> 1 active).
+        shell.detail.video_shown_position = 10.1;
+        shell.refresh_time_digits(100.1);
+        assert!(shell.detail.elapsed_rolls[0].active, "roll active pre-stall");
+
+        // Stall onset 250 ms after the sample: the extrapolated shown
+        // position folds into the anchor and freezes there.
+        assert!(shell.apply_buffering(true, 100.25));
+        assert!(shell.detail.buffering);
+        assert!(
+            (shell.detail.video_position - 10.25).abs() < 1e-9,
+            "anchor folded to the shown position, got {}",
+            shell.detail.video_position
+        );
+        assert!(
+            (shell.video_display_position(110.0) - 10.25).abs() < 1e-9,
+            "display frozen at the onset value"
+        );
+        // Digits hold at the frozen value (10.25 -> 10.3) and never roll on.
+        assert_eq!(shell.detail.elapsed_rolls[0].digit, Some(3));
+        assert!(!shell.apply_buffering(true, 101.0), "no flip while stalled");
+        shell.refresh_time_digits(101.0);
+        assert_eq!(shell.detail.elapsed_rolls[0].digit, Some(3));
+
+        // Samples while stalled keep the frozen anchors (mpv still sits
+        // at its stall point behind them) but refresh duration/cache.
+        shell.apply_video_sample(10.0, 45.0, 20.0, 101.0);
+        assert!((shell.video_display_position(102.0) - 10.25).abs() < 1e-9);
+        assert_eq!(shell.detail.video_buffered, 20.0);
+        // Poll runs no display tick while stalled: shown stays frozen.
+        let mut tx = Tx::default();
+        shell.poll_video(102.0, &mut tx);
+        assert!(
+            (shell.detail.video_shown_position - 10.25).abs() < 1e-9,
+            "shown frozen through poll, got {}",
+            shell.detail.video_shown_position
+        );
+
+        // Resume re-anchors the clock at the frozen point: no leap by
+        // the stall duration, extrapolation continues 1:1.
+        assert!(shell.apply_buffering(false, 110.0));
+        assert!(!shell.detail.buffering);
+        assert!((shell.video_display_position(110.0) - 10.25).abs() < 1e-9);
+        assert!((shell.video_display_position(110.25) - 10.5).abs() < 1e-9);
+        // The next clean sample resyncs to mpv's playhead.
+        shell.apply_video_sample(10.1, 45.0, 45.0, 110.5);
+        assert!((shell.video_display_position(110.5) - 10.1).abs() < 1e-9);
+    }
+
+    #[test]
+    fn paused_intent_never_enters_a_buffering_stall() {
+        let mut shell = playing_shell("buffering-paused");
+        shell.detail.video_state = VideoState::Paused;
+        assert!(!shell.apply_buffering(true, 100.25));
+        assert!(!shell.detail.buffering);
+        assert!(
+            (shell.detail.video_position - 10.0).abs() < 1e-9,
+            "anchors untouched while paused"
+        );
+    }
+
+    #[test]
+    fn volume_setter_is_the_shared_persisted_path() {
+        let env = TestEnv::new("volume-shared");
+        let mut shell = env.shell_with_posts(20);
+        let model = shell.model().unwrap().clone();
+        let state = || {
+            let locked = model.settings.lock().unwrap();
+            (locked.video_volume, locked.video_muted)
+        };
+        shell.set_video_volume(42.0);
+        assert_eq!(state(), (42, false));
+        // The Settings-slider path shares it (adds only its note).
+        shell.set_volume(10.0);
+        assert_eq!(state(), (10, false));
+        // Raising the volume while muted unmutes on the same path.
+        shell.update_settings(|settings| settings.video_muted = true);
+        shell.set_video_volume(50.0);
+        assert_eq!(state(), (50, false), "raising volume unmutes");
+        // Zero leaves the mute state as it was.
+        shell.update_settings(|settings| settings.video_muted = true);
+        shell.set_video_volume(0.0);
+        assert_eq!(state(), (0, true));
+        // Fractional drags round like the settings slider always did.
+        shell.set_video_volume(33.6);
+        assert_eq!(state().0, 34);
     }
 
     #[test]

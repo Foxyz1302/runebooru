@@ -17,7 +17,7 @@ use super::controls::{action_chip, modal_layer, slider_row, toggle};
 const SHORTCUT_ROWS: [(&str, &str); 10] = [
     (
         "Arrows PgUp/PgDn",
-        "move on the grid · prev/next in detail (Home/End: first/last)",
+        "move on the grid · detail: ←/→ seek ∓10 s on video, prev/next on images · ↑/↓ prev/next post · PgUp/PgDn prev/next · Home/End first/last",
     ),
     (
         "Enter / Space",

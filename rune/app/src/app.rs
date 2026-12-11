@@ -452,7 +452,11 @@ pub fn poll(shell: &mut Shell, now: f64, tx: &mut Tx) -> bool {
     let spinner_visible = crate::view::detail::media::detail_spinner_visible(shell)
         || shell.copy_download_visible();
     let animated_visible = crate::view::detail::media::animated_image_visible(shell);
-    if hud::wants_frame_pump(spinner_visible, animated_visible) {
+    // A buffering stall pumps like the loading spinner: its chip arc
+    // rotates on the animation clock, and poll must keep reading
+    // `paused-for-cache` so resume lands promptly.
+    let buffering_stalled = shell.page == Page::Detail && shell.detail.buffering;
+    if hud::wants_frame_pump(spinner_visible || buffering_stalled, animated_visible) {
         tx.wake_after(std::time::Duration::ZERO);
     }
     changed
@@ -513,6 +517,20 @@ pub(crate) fn on_key(shell: &mut Shell, key: &rune::KeyEvent, tx: &mut Tx) -> bo
     if let Some(action) = shell.detail_shortcut_for(key, tx.text_focused()) {
         return shell.apply_detail_shortcut(action, tx);
     }
+    // Detail arrows (see `DetailArrow`): Left/Right seek on video,
+    // page on images; Up/Down page everywhere. An undecided arrow
+    // (text field focused, settings open) is not ours — return false
+    // so the focused editor/modal keeps it instead of paging/seeking
+    // behind it. PgUp/PgDn/Home/End below page on every post.
+    if matches!(
+        key.key,
+        rune::Key::Left | rune::Key::Right | rune::Key::Up | rune::Key::Down
+    ) {
+        return match shell.detail_arrow_for(key, tx.text_focused()) {
+            Some(action) => shell.apply_detail_arrow(action, tx),
+            None => false,
+        };
+    }
     match &key.key {
         rune::Key::Escape => {
             if shell.detail.zoom.is_zoomed() {
@@ -524,11 +542,11 @@ pub(crate) fn on_key(shell: &mut Shell, key: &rune::KeyEvent, tx: &mut Tx) -> bo
             }
             true
         }
-        rune::Key::Left | rune::Key::PageUp => {
+        rune::Key::PageUp => {
             shell.step_detail(-1);
             true
         }
-        rune::Key::Right | rune::Key::PageDown => {
+        rune::Key::PageDown => {
             shell.step_detail(1);
             true
         }
