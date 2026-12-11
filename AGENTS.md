@@ -934,6 +934,13 @@ Pending on-device checks, accumulated 2026-12-11:
   in line with the above, not a regression vs it), detail swipe 93 Hz,
   dismiss 75 Hz, details sheet 35 Hz, settings sheet 45 Hz. Sheets at
   ~22–28 ms are the outlier class (also see profile-pass findings).
+  Pin 6c7ae55 re-measure (2026-12-11): grid 60 Hz @3col / 73 Hz @2col —
+  unchanged vs 58/71 on 2d495d6; upstream scroll/paint fixes (#6267,
+  #6270, #6301) do not move steady-state scroll. Appearance/cold-vs-warm
+  also measured no effect by owner (decode ruled out). Remaining
+  suspect class: per-frame repaint/re-upload of visible tiles while
+  scrolling (desktop PaintKeep misses >> hits mid-scroll) + GPU encode
+  at device res — Perfetto decides.
 - **Grid "regression" verdict (2026-12-11, branch `grid-regression`;
   golden = 46fdc45)**: there is **no post-golden code regression in the
   grid scroll path**. The contemporaneous device record above puts
