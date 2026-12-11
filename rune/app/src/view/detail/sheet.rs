@@ -2,7 +2,7 @@
 
 use leafbooru_core::models::{Post, Tag, TagKind};
 use rune::tok::{self, type_};
-use rune::{Curve, Easing, El, ScrollSpec, Transition, Tx, col, el, row, text};
+use rune::{Curve, Easing, El, ScrollPos, ScrollSpec, Transition, Tx, col, el, row, text};
 
 use crate::state::Shell;
 use crate::util::format::{compact_duration, format_bytes};
@@ -16,7 +16,9 @@ use crate::view::controls::frost_blur;
 /// scale 2.4 instead of 7 / 9), but the added passes run at the deepest
 /// mip (region/16+ texels), i.e. fixed overhead over negligible texel
 /// work. Under reduced transparency the blur is skipped and the
-/// translucent fill draws alone.
+/// translucent fill draws alone. While the sheet's own scroll is moving
+/// the panel drops to σ0 (see `detail_sheet` and `Shell.detail.sheet_moving`):
+/// re-blurring per scroll frame measured +6-8 ms on the phone GPU.
 const SHEET_BLUR_SIGMA: f32 = 20.0;
 const SHEET_FILL_ALPHA: f32 = 0.72;
 
@@ -68,6 +70,16 @@ pub(crate) fn detail_sheet(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) ->
     let height = sheet_height(content_height);
     let inner_width = (width - 32.0).max(1.0);
     let fact_cols = sheet_fact_columns(inner_width);
+    // Frost gate: while the sheet's own scroll is moving, the panel drops
+    // to σ0 (fill unchanged) — re-blurring the backdrop every scroll
+    // frame measured +6-8 ms on the phone GPU (owner, 2026-12-11), and
+    // the pyramid is cheap again once poll restores it at rest. The flag
+    // is set by the scroll callback below and cleared by poll's settle
+    // timer (`SHEET_FROST_SETTLE_SECS`).
+    let frost_on = shell.frosted_glass() && !shell.detail.sheet_moving.get();
+    let sheet_offset = std::rc::Rc::clone(&shell.detail.sheet_offset);
+    let sheet_moving = std::rc::Rc::clone(&shell.detail.sheet_moving);
+    let sheet_wake = shell.ui.waker.clone();
     let mut sheet = col()
         .key("detail-sheet")
         .absolute(safe_left + 12.0, safe_top + content_height - height - 12.0)
@@ -76,7 +88,7 @@ pub(crate) fn detail_sheet(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) ->
         .padding(16.0)
         .gap(8.0)
         .radius(16.0)
-        .backdrop_blur(frost_blur(shell.frosted_glass(), SHEET_BLUR_SIGMA))
+        .backdrop_blur(frost_blur(frost_on, SHEET_BLUR_SIGMA))
         .fill(theme.card.alpha(SHEET_FILL_ALPHA))
         .shadow(-2.0, 16.0, rune::Color::BLACK.alpha(0.35))
         // Presence slide: up from below + fade on open, reverse on close.
@@ -89,6 +101,18 @@ pub(crate) fn detail_sheet(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) ->
         )
         .scroll(ScrollSpec {
             stick_bottom: false,
+        })
+        .on_scroll_offset(move |pos: ScrollPos| {
+            // No `&mut Shell`/`Tx` here: record the offset, raise the
+            // frost gate, and wake poll (which rebuilds at σ0 and owns
+            // the settle restore), mirroring the grid scroll callback.
+            if (pos.offset[1] - sheet_offset.get()).abs() > 0.01 {
+                sheet_offset.set(pos.offset[1]);
+                sheet_moving.set(true);
+                if let Some(wake) = &sheet_wake {
+                    wake();
+                }
+            }
         })
         .child(
             row()
@@ -1072,6 +1096,76 @@ mod tests {
             frost_info(&rt.elements(), "detail-sheet").backdrop_blur,
             super::SHEET_BLUR_SIGMA,
             "the toggle back on restores the sheet sigma"
+        );
+    }
+
+    #[test]
+    fn sheet_frost_gates_while_sheet_scrolls_and_restores_at_rest() {
+        // Phone measurement (owner, 2026-12-11): sheet scroll costs
+        // +6-8 ms/frame frosted (σ20 pyramid re-blur per scroll frame).
+        // The panel drops to σ0 while its own scroll is moving and poll
+        // restores the blur after the settle window; the fill is unchanged
+        // either way.
+        let env = TestEnv::new("sheet-frost-gate");
+        let mut shell = env.shell_with_posts(20);
+        shell.open_detail(0);
+        shell.detail.sheet = true;
+        // Short window: the sheet (62% of 400) is far shorter than its
+        // content, so the wheel actually scrolls it (the
+        // `wheel_over_sheet_scrolls_sheet` staging).
+        shell.detail.width = 1280.0;
+        shell.detail.height = 400.0;
+        let mut rt = Runtime::new(shell, view, (1280.0, 400.0), Env::new(true, 1.0));
+        rt.poll = Some(crate::app::poll);
+        frame(&mut rt, 3);
+        assert_eq!(
+            frost_info(&rt.elements(), "detail-sheet").backdrop_blur,
+            super::SHEET_BLUR_SIGMA,
+            "at rest the panel is frosted"
+        );
+        assert!(!rt.state.detail.sheet_moving.get(), "not moving at rest");
+
+        let sheet = presented(&rt, "detail-sheet");
+        rt.wheel(
+            sheet[0] + sheet[2] * 0.5,
+            sheet[1] + sheet[3] * 0.5,
+            -300.0,
+        );
+        frame(&mut rt, 3);
+        assert!(
+            rt.state.detail.sheet_moving.get(),
+            "the wheel scroll sets the moving flag"
+        );
+        assert_eq!(
+            frost_info(&rt.elements(), "detail-sheet").backdrop_blur,
+            0.0,
+            "while the sheet scrolls the panel drops its backdrop blur"
+        );
+        let sheet_alpha = {
+            let els = rt.elements();
+            let sheet_el = frost_info(&els, "detail-sheet");
+            sheet_el.effective_fill.unwrap_or(sheet_el.fill).a
+        };
+        assert!(
+            (sheet_alpha - super::SHEET_FILL_ALPHA).abs() < 1e-4,
+            "the translucent fill is unchanged while gated: alpha {sheet_alpha}"
+        );
+
+        // Poll's settle timer restores σ once the offset sits still.
+        for _ in 0..30 {
+            rt.frame(0.05);
+            if !rt.state.detail.sheet_moving.get() {
+                break;
+            }
+        }
+        assert!(
+            !rt.state.detail.sheet_moving.get(),
+            "the gate clears after the settle window"
+        );
+        assert_eq!(
+            frost_info(&rt.elements(), "detail-sheet").backdrop_blur,
+            super::SHEET_BLUR_SIGMA,
+            "at rest the frosted panel is back"
         );
     }
 }

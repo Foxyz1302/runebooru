@@ -106,6 +106,12 @@ pub(crate) fn animated_image_visible(shell: &Shell) -> bool {
             .get(&post.id)
             .is_some_and(|image| image.is_ready() && image.is_animated());
     }
+    // The velocity gate froze the band transport: frames do not advance,
+    // so the vsync pump would spin for nothing. Poll's settle path owns
+    // the resume (and re-arms this pump by clearing the flag).
+    if shell.grid.band_anim_paused.get() {
+        return false;
+    }
     let band = shell.grid.band.get();
     let tiles = shell.grid.tiles.borrow();
     let last = band.last.min(tiles.len());

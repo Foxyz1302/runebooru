@@ -318,6 +318,29 @@ pub fn poll(shell: &mut Shell, now: f64, tx: &mut Tx) -> bool {
         if shell.poll_video(now, tx) {
             changed = true;
         }
+        // Sheet frost gate, settle half: the sheet's scroll callback sets
+        // `sheet_moving` (panel at σ0) on every offset change and wakes
+        // poll; here poll tracks stillness and restores the blur once the
+        // offset has sat still for the settle window. While moving, keep
+        // poll turning at vsync pace (frames are presenting anyway) so
+        // the restore lands promptly; bounded by the settle window.
+        if shell.detail.sheet_moving.get() {
+            let offset = shell.detail.sheet_offset.get();
+            if (offset - shell.detail.sheet_last_offset).abs() > 0.01 {
+                shell.detail.sheet_last_offset = offset;
+                shell.detail.sheet_last_move_at = now;
+                changed = true;
+            }
+            if now - shell.detail.sheet_last_move_at >= crate::state::SHEET_FROST_SETTLE_SECS {
+                shell.detail.sheet_moving.set(false);
+                changed = true;
+            } else {
+                tx.wake_after(std::time::Duration::ZERO);
+            }
+        } else {
+            shell.detail.sheet_last_offset = shell.detail.sheet_offset.get();
+            shell.detail.sheet_last_move_at = now;
+        }
     }
 
     let dt = (now - shell.ui.last_now).clamp(0.0, 0.05);
@@ -444,6 +467,29 @@ pub fn poll(shell: &mut Shell, now: f64, tx: &mut Tx) -> bool {
         // Thumbnails follow the band, a new page or an explicit invalidate; an
         // unchanged band costs one cheap comparison.
         shell.refresh_band();
+        // Animated-band velocity gate, settle half: `GridItems::scrolled`
+        // pauses playback on fast scroll events and resumes it when they
+        // slow down, but a dead stop produces no more events. Track the
+        // offset here and resume once it has sat still for the settle
+        // window; while paused, keep poll turning at vsync pace so the
+        // resume (and its first animated frame) lands promptly — bounded
+        // by the settle window after the last movement.
+        if shell.grid.band_anim_paused.get() {
+            let offset = shell.grid.offset.get();
+            if (offset - shell.grid.band_anim_last_offset).abs() > 0.01 {
+                shell.grid.band_anim_last_offset = offset;
+                shell.grid.band_anim_last_move_at = now;
+            }
+            if now - shell.grid.band_anim_last_move_at >= crate::state::BAND_ANIM_SETTLE_SECS {
+                shell.grid.band_anim_paused.set(false);
+                shell.grid.band_anim_control.play();
+            } else {
+                tx.wake_after(std::time::Duration::ZERO);
+            }
+        } else {
+            shell.grid.band_anim_last_offset = shell.grid.offset.get();
+            shell.grid.band_anim_last_move_at = now;
+        }
     }
     if frame_log() && frame_dt > 0.0 {
         eprintln!(
@@ -592,6 +638,16 @@ pub fn spec() -> AppSpec<Shell> {
 pub fn app() -> App<Shell> {
     let hud = hud::install();
     let app = App::new(spec())
+        // Compile the effect pipelines this shell actually draws
+        // (backdrop-blur frost, isolated presence layers) in the
+        // background after the first frames, so the first frame that
+        // shows one never stalls on a synchronous driver compile. This
+        // covers first use after launch only — it cannot (and must not
+        // try to) keep clocks warm across idle; the post-idle spike is
+        // DVFS/PowerHAL territory (upstream ADPF workload-reset hints
+        // already fire at the pin) and needs the owner's Perfetto
+        // capture, see AGENTS.md phone backlog.
+        .prewarm_effects(rune::PrewarmEffects::BACKDROP_BLUR | rune::PrewarmEffects::ISOLATION)
         .app_id("dev.foxyz.leafbooru.rune")
         .titlebar(Titlebar::new(44.0).own_frame(true))
         // Desktop only: the transparent clear colour lets the rounded root

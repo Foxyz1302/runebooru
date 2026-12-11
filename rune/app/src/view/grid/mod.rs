@@ -745,4 +745,145 @@ mod tests {
             "only the first press may open; no second open or index jump"
         );
     }
+
+    /// 1x1, 3-frame animated GIF (the detail-media fixture bytes).
+    const BAND_GIF: &[u8] = &[
+        0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x91, 0x00, 0x00, 0xFF, 0x00,
+        0x00, 0x00, 0xFF, 0x00, 0x00, 0x00, 0xFF, 0x00, 0x00, 0x00, 0x21, 0xFF, 0x0B, b'N', b'E',
+        b'T', b'S', b'C', b'A', b'P', b'E', b'2', b'.', b'0', 0x03, 0x01, 0x00, 0x00, 0x00, 0x21,
+        0xF9, 0x04, 0x00, 0x0A, 0x00, 0x00, 0x00, 0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01,
+        0x00, 0x00, 0x02, 0x02, 0x44, 0x01, 0x00, 0x21, 0xF9, 0x04, 0x00, 0x0A, 0x00, 0x00, 0x00,
+        0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x02, 0x02, 0x4C, 0x01, 0x00,
+        0x21, 0xF9, 0x04, 0x00, 0x0A, 0x00, 0x00, 0x00, 0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00,
+        0x01, 0x00, 0x00, 0x02, 0x02, 0x54, 0x01, 0x00, 0x3B,
+    ];
+
+    #[test]
+    fn band_animation_pauses_on_fast_scroll_and_resumes_at_rest() {
+        // Phone measurement (owner, 2026-12-11): real-content grid fling
+        // costs 15-19 ms/frame at 120 Hz while the fixture grid (still
+        // thumbs) costs ~8 ms; every animated band thumbnail advancing
+        // uploads a new frame per tile per tick. The band now paints
+        // through one shared transport that the velocity gate pauses on
+        // fast scroll and resumes at rest.
+        let env = TestEnv::new("band-anim-gate");
+        let mut shell = env.shell_with_posts(20);
+        shell.grid.viewport_width = 1280.0;
+        shell.relayout();
+        let post = shell
+            .model()
+            .and_then(|m| m.post_at(0))
+            .expect("fixture post");
+        let gif = {
+            let cache = shell.grid.cache.clone().expect("image cache");
+            let image = cache.load(BAND_GIF.to_vec());
+            image.wait().expect("gif decodes");
+            assert!(image.is_animated(), "the fixture gif keeps its motion");
+            image
+        };
+        let thumb_path = shell
+            .model()
+            .expect("model")
+            .media_path(
+                post.id,
+                leafbooru_core::models::MediaVariant::Thumbnail,
+                post.is_video(),
+            )
+            .expect("fixture thumbnail");
+        {
+            let tile = shell.tile_index_of(post.id).expect("tile");
+            let mut tiles = shell.grid.tiles.borrow_mut();
+            tiles[tile].animated = true;
+            tiles[tile].thumb_path = Some(thumb_path);
+            tiles[tile].state = crate::grid::tile::TileState::Ready;
+        }
+        shell.grid.images.borrow_mut().insert(post.id, gif);
+        shell.bump_grid();
+        let mut rt = rune::Runtime::new(
+            shell,
+            crate::view::view,
+            (1280.0, 800.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.poll = Some(crate::app::poll);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        assert!(
+            !rt.state.grid.band_anim_paused.get(),
+            "band animation plays at rest"
+        );
+        assert!(
+            rt.state.grid.band_anim_control.is_playing(),
+            "the shared transport is playing"
+        );
+        assert!(
+            crate::view::detail::media::animated_image_visible(&rt.state),
+            "the frame pump wakes for the animated band thumb"
+        );
+
+        let items = rt.state.grid_items().expect("grid items");
+        // A slow deliberate scroll keeps animating.
+        items.scrolled(0.5, 800.0);
+        items.scrolled(1.0, 800.0);
+        assert!(
+            !rt.state.grid.band_anim_paused.get(),
+            "a slow scroll does not pause the band"
+        );
+        assert!(rt.state.grid.band_anim_control.is_playing());
+
+        // A fling-sized delta pauses the transport and stops the pump.
+        for offset in [80.0, 240.0, 480.0] {
+            items.scrolled(offset, 800.0);
+        }
+        assert!(
+            rt.state.grid.band_anim_paused.get(),
+            "fast scroll pauses band animation"
+        );
+        assert!(
+            !rt.state.grid.band_anim_control.is_playing(),
+            "the shared transport is paused mid-fling"
+        );
+        assert!(
+            !crate::view::detail::media::animated_image_visible(&rt.state),
+            "no vsync pump spins while the band is frozen"
+        );
+
+        // Once the scroll settles, poll resumes playback.
+        for _ in 0..40 {
+            rt.frame(0.05);
+            if !rt.state.grid.band_anim_paused.get() {
+                break;
+            }
+        }
+        assert!(
+            !rt.state.grid.band_anim_paused.get(),
+            "band animation resumes after the scroll settles"
+        );
+        assert!(
+            rt.state.grid.band_anim_control.is_playing(),
+            "the shared transport is playing again"
+        );
+
+        // Back to the top: the animated tile re-enters the band and the
+        // pump re-arms (the return scroll pauses again en route, then
+        // the settle resumes at rest).
+        for i in (0..12).rev() {
+            items.scrolled(i as f32 * 40.0, 800.0);
+        }
+        for _ in 0..40 {
+            rt.frame(0.05);
+            if !rt.state.grid.band_anim_paused.get() {
+                break;
+            }
+        }
+        assert!(
+            !rt.state.grid.band_anim_paused.get(),
+            "band animation resumes at the top too"
+        );
+        assert!(
+            crate::view::detail::media::animated_image_visible(&rt.state),
+            "the frame pump wakes for the band again"
+        );
+    }
 }

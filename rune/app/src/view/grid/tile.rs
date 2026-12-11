@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use rune::tok::{self, type_};
 use rune::{
-    Anim, Curve, Drag, Easing, El, Image, SurfaceFit, TextStyle, Transition, Tx, el, row, text,
+    Anim, Curve, Drag, Easing, El, Pixels, SurfaceFit, TextStyle, Transition, Tx, el, row, text,
 };
 
 use crate::grid::drag::DragScroll;
@@ -26,7 +26,10 @@ pub(crate) fn tile_el(
     selected: bool,
     highlighted: bool,
     highlight_reduced: bool,
-    image: Option<&Image>,
+    // The tile's decoded pixels: plain for stills, the shared band
+    // transport (`Image::controlled`) for animated thumbnails, so the
+    // scroll velocity gate can freeze/resume the whole band at once.
+    pixels: Option<&Pixels>,
     // `None` = fade setting off (image paints on the card, as before);
     // `Some(true)` = this mount is the post's first ready appearance and
     // the wrapper fades in; `Some(false)` = settled wrapper.
@@ -37,7 +40,7 @@ pub(crate) fn tile_el(
     no_overlays: bool,
 ) -> El {
     let rect = tile.rect;
-    let image = if env::no_images() { None } else { image };
+    let pixels = if env::no_images() { None } else { pixels };
     let mut card = el()
         .key(format!("tile-{}", tile.id))
         .absolute(rect.x + gutter, rect.y)
@@ -72,7 +75,7 @@ pub(crate) fn tile_el(
             drag_scroll.step_tile(drag, tx);
         });
     }
-    if let Some(image) = image {
+    if let Some(pixels) = pixels {
         match image_fade {
             // The fade rides a container wrapper, never the image leaf:
             // the card stays mounted from Loading, the wrapper mounts
@@ -97,10 +100,10 @@ pub(crate) fn tile_el(
                         Anim::INSTANT,
                     );
                 }
-                card = card.child(wrap.pixels_fit(image.pixels(), SurfaceFit::Fill));
+                card = card.child(wrap.pixels_fit(pixels, SurfaceFit::Fill));
             }
             None => {
-                card = card.pixels_fit(image.pixels(), SurfaceFit::Fill);
+                card = card.pixels_fit(pixels, SurfaceFit::Fill);
             }
         }
     } else {
