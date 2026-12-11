@@ -78,7 +78,7 @@ Source-only repo for now; no releases yet.
 
 ## Commands
 
-- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (439; +9 `leaf-pasteboard`, +4 `leaf-ui`; core via `core/Cargo.toml`, its `avif_media_decodes_for_ui_shells` fails pre-existing under the rune workspace's `default-features = false` core build, unrelated).
+- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (440; +9 `leaf-pasteboard`, +4 `leaf-ui`; core via `core/Cargo.toml`, its `avif_media_decodes_for_ui_shells` fails pre-existing under the rune workspace's `default-features = false` core build, unrelated).
 - Compiler cache: `kache` via `rustc-wrapper` in `~/.cargo/config.toml`
   (machine-global, wrapper line only — do not run `kache init`: no fish
   shims, daemon, or auto-delete wanted). Content-addressed store with
@@ -221,7 +221,15 @@ Source-only repo for now; no releases yet.
   sheet is a bottom sheet over a dim scrim: tap scrim closes it and sheet
   drags never page/dismiss behind it. It slides up from 32 pt below with a
   fade on open and reverses on close (200/180 ms ease-out/in, presence-only —
-  drag-to-close physics unchanged; reduced motion is fade-only). Facts keep
+  drag-to-close physics unchanged; reduced motion is fade-only). Scrim and
+  panel mount as direct siblings under `detail-root` — never wrap them in an
+  ancestor element: a wrapper mounting with the sheet plays the default
+  presence fade, and an ancestor below full opacity is a Backdrop Root
+  (`el/backdrop.rs`), so the panel's `backdrop_blur` samples only the
+  wrapper's empty layer and frost pops in at rest instead of sliding in
+  blurred (verified by bisect: the wrapper alone reproduces it, its removal
+  fixes rest + mid-slide; the panel's own fade is fine — its blur record
+  emits ahead of its own layer). Facts keep
   the responsive grid (`sheet_fact_columns`: 2/3/4 at <640 / 640+ / 980+ pt
   inner width). Tags are chips in a wrapping row per group at every width:
   kind-colour dot + tint/border, count inside the chip only when > 0, each
