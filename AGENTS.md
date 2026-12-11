@@ -78,7 +78,7 @@ Source-only repo for now; no releases yet.
 
 ## Commands
 
-- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (357; +9 `leaf-pasteboard`, +4 `leaf-ui`).
+- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (373; +9 `leaf-pasteboard`, +4 `leaf-ui`).
 - Compiler cache: `kache` via `rustc-wrapper` in `~/.cargo/config.toml`
   (machine-global, wrapper line only — do not run `kache init`: no fish
   shims, daemon, or auto-delete wanted). Content-addressed store with
@@ -191,10 +191,21 @@ Source-only repo for now; no releases yet.
   `bottom_ui` (Settings: controls at bottom) the search capsule docks to the
   bottom and detail back/tags mirror to bottom-left/bottom-right. The tags
   sheet is a bottom sheet over a dim scrim: tap scrim closes it and sheet
-  drags never page/dismiss behind it. Sheet columns follow the sheet's
-  inner width (`sheet_column_counts`): facts 2/3/4 across and tags
-  single-list/2/3 column chunks at <640 / 640+ / 980+ pt (phone layout
-  unchanged). Mid/bottom chrome hugs the screen
+  drags never page/dismiss behind it. It slides up from 32 pt below with a
+  fade on open and reverses on close (200/180 ms ease-out/in, presence-only —
+  drag-to-close physics unchanged; reduced motion is fade-only). Facts keep
+  the responsive grid (`sheet_fact_columns`: 2/3/4 at <640 / 640+ / 980+ pt
+  inner width). Tags are chips in a wrapping row per group at every width:
+  kind-colour dot + tint/border, count inside the chip only when > 0, each
+  group sorted by count descending (stable, so zero-count sources keep
+  source order). Tap pushes a search frame as before; long-press (touch
+  hold, Rune claims it at 0.5 s and suppresses the tap) or right-click opens
+  the tag menu (Add tag — hidden against an empty live query / Exclude tag /
+  Copy tag): add/exclude mutate the live query in place and replace the top
+  frame via `submit` (no push, frame below loses its origin return), copying
+  goes through leaf-pasteboard with a "Tag copied" toast. The tag menu owns
+  the keyboard while open (arrows/Enter/Space/digits, Esc first — before
+  sheet/detail, also the Android back route). Mid/bottom chrome hugs the screen
   edges; only the top counter respects the titlebar trailing reserve.
   Desktop mouse movement reveals chrome over a playing video
   (movement-gated so the synthetic post-release hover refresh cannot).
@@ -427,7 +438,8 @@ Source-only repo for now; no releases yet.
   fullscreen/mute/loop chip paths (video, sheet-closed), Ctrl+F or `/`
   focuses the search capsule. Precedence: settings modal first (Esc
   close), then the copy menu when open (Esc closes it before the detail
-  stack; Android back lands here), then a focused text field keeps native
+  stack; Android back lands here), then the tag-chip menu when open (same
+  Esc-first rule, before the sheet), then a focused text field keeps native
   edit/copy (Rune's editor consumes edit commands before the focused
   `on_key`; `Tx::text_focused` guards the rest); detail Esc stack
   (zoom > sheet > close) and grid Esc stack-pop are unchanged. Toasts
@@ -492,9 +504,10 @@ grid but is not a content change: `close_detail` arms a one-shot
 suppress so that mount is transitionless (page crossfade only) —
 content animation fires only on push/replace/pop landings. A source switch clears the
 whole stack; frames keep their loaded posts regardless of later
-page-size changes. Long-press add/exclude is still open (audit #3):
-when wired it mutates the current query in place, no push. Tests:
-`tests::search_stack_*`.
+page-size changes. Tag-chip long-press add/exclude (audit #3, landed):
+they mutate the current query in place via the typed-submit replace
+(`state::tag_menu`), no push — see the detail-chrome bullet. Tests:
+`tests::search_stack_*`, `tests::tag_menu_*`, `state::tag_menu::tests::*`.
 
 ## Phone test backlog (batched; phone is intermittent — see Testing split)
 

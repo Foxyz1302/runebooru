@@ -5,6 +5,7 @@ pub(crate) mod copy_menu;
 pub(crate) mod input;
 pub(crate) mod media;
 pub(crate) mod sheet;
+pub(crate) mod tag_menu;
 
 use rune::tok::{self, type_};
 use rune::{Cx, El, col, el, text};
@@ -126,6 +127,11 @@ pub(crate) fn detail_view(shell: &Shell, cx: &mut Cx<Shell>, theme: &tok::Theme)
     // sheet and its scrim so they paint and take presses there.
     if let Some(overlay) = media::detail_media_overlay(shell, theme, [top, right, bottom, left]) {
         root = root.child(overlay);
+    }
+    // The tag-chip menu mounts above the sheet it opened from (its own
+    // scrim dims the sheet beneath it), below the copy menu.
+    if let Some(menu) = tag_menu::tag_menu_layer(shell, theme, [top, right, bottom, left]) {
+        root = root.child(menu);
     }
     // The copy menu is topmost interactive chrome: above the sheet and
     // the media affordances, below only the toast that reports its copy.

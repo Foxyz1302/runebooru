@@ -18,7 +18,7 @@ use crate::grid::tile::{TileState, tiles_from_posts};
 use crate::model::{AppModel, PAGE_SIZE, SourceChoice};
 use crate::state::hud::{FrameStats, Hud, HudAccumulator};
 use crate::state::tasks::AuthAnswer;
-use crate::state::{AuthPhase, ContentAnim, Page, Shell};
+use crate::state::{AuthPhase, ContentAnim, Page, Shell, TagMenuAction};
 use crate::util::cli::PendingIntent;
 use crate::view::view;
 
@@ -2241,6 +2241,10 @@ fn top_bar_and_detail_chrome_respect_the_safe_area() {
 
     rt.update(|s: &mut Shell, _| s.detail.sheet = true);
     rt.frame(1.0 / 60.0);
+    // The sheet's enter slide offsets the presented rect mid-flight;
+    // settle it before measuring layout (same as the detail area above).
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
     let (sheet, _) = rt.presented("detail-sheet").expect("detail sheet");
     assert!(
         sheet[0] >= 8.0 - 0.5 && sheet[0] + sheet[2] <= 390.0 - 16.0 + 0.5,
@@ -2684,6 +2688,64 @@ fn search_stack_typed_submit_replaces_current_frame() {
         "with the return cleared, back lands on the grid, not the post"
     );
     assert_eq!(model.query(), "cats");
+}
+
+#[test]
+fn tag_menu_add_and_exclude_replace_the_top_frame() {
+    let env = TestEnv::new("tag-menu-stack");
+    let mut shell = shell_with_cats(&env);
+    let model = shell.model().expect("fixture model").clone();
+
+    // Push from detail so the frame below carries an origin return.
+    shell.open_detail(1);
+    shell.detail.sheet = true;
+    shell.push_search("dogs".to_owned());
+    land_top_page(&mut shell, "dogs", 101..=120, 0, false, None);
+    assert_eq!(shell.search_stack.len(), 1);
+    assert!(
+        shell.search_stack[0].return_to.is_some(),
+        "the push from detail captured an origin"
+    );
+
+    // Add from a detail opened on the pushed frame: the live query is
+    // mutated in place, no new frame, and the frame below loses its
+    // origin return (the user took over, like a typed submit).
+    shell.open_detail(0);
+    shell.detail.sheet = true;
+    assert_eq!(shell.grid.last_query, "dogs");
+    assert!(shell.open_tag_menu("birds".to_owned()));
+    let mut tx = rune::Tx::default();
+    assert!(shell.apply_tag_menu_action(TagMenuAction::Add, &mut tx));
+    assert_eq!(
+        shell.search_stack.len(),
+        1,
+        "add replaces the top frame instead of pushing"
+    );
+    assert_eq!(shell.grid.last_query, "dogs birds");
+    assert_eq!(model.query(), "dogs birds");
+    assert_eq!(
+        shell.search_stack[0].core.query, "cats",
+        "the frame below is untouched, so back still returns to it"
+    );
+    assert!(
+        shell.search_stack[0].return_to.is_none(),
+        "add clears the frame below's origin return"
+    );
+
+    // Exclude does the same with the `-tag` shape.
+    land_top_page(&mut shell, "dogs birds", 201..=220, 0, false, None);
+    shell.open_detail(0);
+    shell.detail.sheet = true;
+    assert!(shell.open_tag_menu("fish".to_owned()));
+    assert!(shell.apply_tag_menu_action(TagMenuAction::Exclude, &mut tx));
+    assert_eq!(
+        shell.search_stack.len(),
+        1,
+        "exclude also replaces in place"
+    );
+    assert_eq!(shell.grid.last_query, "dogs birds -fish");
+    assert_eq!(model.query(), "dogs birds -fish");
+    assert_eq!(shell.search_stack[0].core.query, "cats");
 }
 
 #[test]

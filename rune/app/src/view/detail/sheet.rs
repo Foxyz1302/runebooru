@@ -2,7 +2,7 @@
 
 use leafbooru_core::models::{Post, Tag, TagKind};
 use rune::tok::{self, type_};
-use rune::{El, ScrollSpec, Tx, col, el, row, text};
+use rune::{Curve, Easing, El, ScrollSpec, Transition, Tx, col, el, row, text};
 
 use crate::state::Shell;
 use crate::util::format::{compact_duration, format_bytes};
@@ -13,23 +13,42 @@ use crate::util::format::{compact_duration, format_bytes};
 const SHEET_BLUR_SIGMA: f32 = 16.0;
 const SHEET_FILL_ALPHA: f32 = 0.72;
 
+/// Presence travel for the sheet: it enters from this far below its rest
+/// place (and exits back there), fading with the travel. 200 ms in /
+/// 180 ms out ease curves below match the grid-content motion language.
+const SHEET_SLIDE_PT: f32 = 32.0;
+const SHEET_ENTER_SECS: f32 = 0.20;
+const SHEET_EXIT_SECS: f32 = 0.18;
+
+/// The sheet panel's presence transition. Normal motion slides up from
+/// below while fading in (and reverses on close); reduced motion is the
+/// plain fade only. Rune also collapses spatial presence tracks under
+/// reduced motion, so the travel never plays there either way.
+fn sheet_transition(reduced_motion: bool) -> Transition {
+    if reduced_motion {
+        Transition::opacity()
+    } else {
+        Transition::offset(0.0, SHEET_SLIDE_PT).combined(Transition::opacity())
+    }
+}
+
 /// Sheet height for a content height: 62% of the window, clamped so the
 /// card always leaves a strip of media visible above it.
 pub(crate) fn sheet_height(content_height: f32) -> f32 {
     (content_height * 0.62).min((content_height - 24.0).max(160.0))
 }
 
-/// `(fact columns, tag columns)` for a sheet inner width (after padding).
-/// Phone widths keep the original 2-column facts / single tag list; wider
-/// sheets fan facts and tags across the width instead of leaving the
-/// right half empty.
-pub(crate) fn sheet_column_counts(inner_width: f32) -> (usize, usize) {
+/// Fact columns for a sheet inner width (after padding). Phone widths
+/// keep the original 2-column facts; wider sheets fan facts across the
+/// width instead of leaving the right half empty. Tags no longer take
+/// columns: they flow as wrapping chips at every width.
+pub(crate) fn sheet_fact_columns(inner_width: f32) -> usize {
     if inner_width >= 980.0 {
-        (4, 3)
+        4
     } else if inner_width >= 640.0 {
-        (3, 2)
+        3
     } else {
-        (2, 1)
+        2
     }
 }
 
@@ -40,7 +59,8 @@ pub(crate) fn detail_sheet(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) ->
     let content_height = (shell.detail.height - safe_top - safe_bottom).max(1.0);
     let width = (content_width - 24.0).max(120.0);
     let height = sheet_height(content_height);
-    let (fact_cols, tag_cols) = sheet_column_counts((width - 32.0).max(1.0));
+    let inner_width = (width - 32.0).max(1.0);
+    let fact_cols = sheet_fact_columns(inner_width);
     let mut sheet = col()
         .key("detail-sheet")
         .absolute(safe_left + 12.0, safe_top + content_height - height - 12.0)
@@ -52,7 +72,14 @@ pub(crate) fn detail_sheet(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) ->
         .backdrop_blur(SHEET_BLUR_SIGMA)
         .fill(theme.card.alpha(SHEET_FILL_ALPHA))
         .shadow(-2.0, 16.0, rune::Color::BLACK.alpha(0.35))
-        .transition(rune::Transition::opacity())
+        // Presence slide: up from below + fade on open, reverse on close.
+        // Drag-to-close physics are the detail pager's, not this track's;
+        // the sheet's own scroll/drag consumption is unchanged.
+        .transition(sheet_transition(shell.ui.reduced_motion.get()))
+        .transition_motion(
+            Curve::tween(SHEET_ENTER_SECS, Easing::EASE_OUT),
+            Curve::tween(SHEET_EXIT_SECS, Easing::EASE_IN),
+        )
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
@@ -115,42 +142,28 @@ pub(crate) fn detail_sheet(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) ->
                     .color(theme.text_secondary),
             ),
     );
+    // Tags flow as chips in a wrapping row per group (Flutter's
+    // `Wrap(spacing: 6, runSpacing: 6)`), at every width: Rune's
+    // `flex_wrap` packs the shrink-to-content chips into lines and
+    // breaks before one that would cross the sheet's inner width, so no
+    // manual text measuring is needed here.
     let groups = tag_groups(&post);
-    if tag_cols <= 1 {
-        // Narrow/phone: the original single sequential list.
-        let mut index = 0usize;
-        for (kind, tags) in &groups {
-            sheet = sheet.child(tag_header(*kind, theme));
-            for tag in tags {
-                sheet = sheet.child(tag_row(tag, index, theme));
-                index += 1;
-            }
+    let mut index = 0usize;
+    for (kind, tags) in &groups {
+        sheet = sheet.child(tag_header(*kind, theme));
+        let mut chips = row()
+            .key(format!(
+                "detail-tag-chips-{}",
+                kind_label(*kind).to_ascii_lowercase()
+            ))
+            .w_full()
+            .flex_wrap()
+            .gaps(6.0, 6.0);
+        for tag in tags {
+            chips = chips.child(tag_chip(tag, index, theme, inner_width));
+            index += 1;
         }
-    } else {
-        // Wide: groups flow down column chunks (a header never lands as a
-        // column's last entry) so the tags use the full sheet width.
-        let columns = tag_columns(&groups, tag_cols);
-        let mut columns_row = row().key("detail-tag-columns").w_full().gap(16.0);
-        let mut index = 0usize;
-        for (column_index, column) in columns.iter().enumerate() {
-            let mut column_el = col()
-                .key(format!("detail-tag-col-{column_index}"))
-                .grow(1.0)
-                .gap(2.0);
-            for entry in column {
-                match entry {
-                    TagColumnEntry::Header(kind) => {
-                        column_el = column_el.child(tag_header(*kind, theme));
-                    }
-                    TagColumnEntry::Tag(tag) => {
-                        column_el = column_el.child(tag_row(tag, index, theme));
-                        index += 1;
-                    }
-                }
-            }
-            columns_row = columns_row.child(column_el);
-        }
-        sheet = sheet.child(columns_row);
+        sheet = sheet.child(chips);
     }
     // Dimmed scrim behind the card: tap closes the sheet, and its empty
     // drag handler keeps sheet-area drags from paging/dismissing behind.
@@ -162,7 +175,17 @@ pub(crate) fn detail_sheet(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) ->
         .w_full()
         .h_full()
         .fill(rune::Color::BLACK.alpha(0.45))
-        .on_press(|s: &mut Shell| s.detail.sheet = false)
+        // The scrim keeps its plain fade, timed with the panel's slide so
+        // both finish together.
+        .transition(Transition::opacity())
+        .transition_opacity_motion(
+            Curve::tween(SHEET_ENTER_SECS, Easing::EASE_OUT),
+            Curve::tween(SHEET_EXIT_SECS, Easing::EASE_IN),
+        )
+        .on_press(|s: &mut Shell| {
+            s.detail.sheet = false;
+            s.detail.tag_menu = None;
+        })
         .on_drag(|_: &mut Shell, _: &mut rune::Drag, _: &mut Tx| {});
     Some(
         el().key("detail-sheet-root")
@@ -181,111 +204,85 @@ fn tag_header(kind: TagKind, theme: &tok::Theme) -> El {
         .pt(6.0)
 }
 
-fn tag_row(tag: &Tag, index: usize, theme: &tok::Theme) -> El {
+/// One tag chip, sized by its text (Flutter's `_TagChip` look adapted to
+/// the theme): kind-colour dot, tint fill and border in the kind colour
+/// at Flutter's alphas, the proportional-font name, and the post count
+/// inside the chip when the source reports one. Tap pushes the tag as a
+/// new search frame (unchanged stack behaviour); long-press (touch /
+/// mouse hold) and secondary-press (right-click) open the tag menu —
+/// Rune's hold claims the touch at its 0.5 s threshold and suppresses
+/// the tap, so a hold never scrolls the sheet or searches by accident.
+/// `max_w` is the sheet's inner width: a very long tag caps there and
+/// its name truncates instead of overflowing the row.
+fn tag_chip(tag: &Tag, index: usize, theme: &tok::Theme, max_w: f32) -> El {
+    let color = kind_color(tag.kind);
     let name = tag.name.clone();
+    let long_name = tag.name.clone();
+    let secondary_name = tag.name.clone();
     let mut chip = row()
-        .key(format!("tag-row-{index}"))
-        .w_full()
+        .key(format!("tag-chip-{index}"))
         .h(30.0)
-        .px(8.0)
-        .gap(8.0)
-        .justify_between()
+        .px(10.0)
+        .gap(6.0)
         .items_center()
-        .radius(8.0)
+        .radius(6.0)
+        .fill(color.alpha(0.14))
+        .border(1.0, color.alpha(0.40))
         .role("button")
-        .label(format!("search {}", name))
+        .label(format!("search {name}"))
         .cursor(rune::Cursor::Pointer)
+        .max_w(max_w)
         .on_press(move |s: &mut Shell| {
             s.query.text = name.clone();
             s.push_search(name.clone());
         })
-        .child(
-            el().size(7.0, 7.0)
-                .radius(2.0)
-                .fill(kind_color(tag.kind))
-                .a11y_hidden(),
-        )
+        .on_long_press(move |s: &mut Shell, _press, _tx| {
+            s.open_tag_menu(long_name.clone());
+        })
+        .on_secondary_press(move |s: &mut Shell, _press, _tx| {
+            s.open_tag_menu(secondary_name.clone());
+        })
+        .hover(color.alpha(0.24))
+        .child(el().size(7.0, 7.0).radius(2.0).fill(color).a11y_hidden())
         .child(
             text(tag.name.clone())
                 .font(type_::LABEL)
                 .color(theme.text)
-                .grow(1.0)
                 .truncate(),
         );
-    // Some sources report every count as 0; a column of misleading
-    // zeroes is worse than no count at all.
+    // Some sources report every count as 0; a chip of misleading zeroes
+    // is worse than no count at all, so zero counts stay hidden.
     if tag.count > 0 {
         chip = chip.child(
             text(format!("{}", tag.count))
                 .font(type_::MONO_CAPTION)
-                .color(theme.text_secondary),
+                .color(color.alpha(0.85)),
         );
     }
     chip
 }
 
-/// Ordered tags (the first 60, as before) grouped by kind, in group order.
+/// Ordered tags (the first 60, as before) grouped by kind, in group
+/// order, each group sorted by count descending. The sort is stable, so
+/// equal counts (including a source's all-zero counts) keep their
+/// source order. Empty names never render a chip (Flutter's grouping
+/// skips them too).
 fn tag_groups(post: &Post) -> Vec<(TagKind, Vec<&Tag>)> {
     let mut groups: Vec<(TagKind, Vec<&Tag>)> = Vec::new();
-    for tag in ordered_tags(post).into_iter().take(60) {
+    for tag in ordered_tags(post)
+        .into_iter()
+        .filter(|tag| !tag.name.is_empty())
+        .take(60)
+    {
         match groups.last_mut() {
             Some((kind, tags)) if *kind == tag.kind => tags.push(tag),
             _ => groups.push((tag.kind, vec![tag])),
         }
     }
+    for (_, tags) in &mut groups {
+        tags.sort_by(|a, b| b.count.cmp(&a.count));
+    }
     groups
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum TagColumnEntry<'a> {
-    Header(TagKind),
-    Tag(&'a Tag),
-}
-
-/// Flow grouped tags into at most `ncols` balanced column chunks. A group
-/// header is never left as a column's last entry (it moves to the next
-/// column with its first tag); a long group may continue at the top of
-/// the next column, identified by its rows' kind dots.
-pub(crate) fn tag_columns<'a>(
-    groups: &[(TagKind, Vec<&'a Tag>)],
-    ncols: usize,
-) -> Vec<Vec<TagColumnEntry<'a>>> {
-    let total: usize = groups.iter().map(|(_, tags)| tags.len() + 1).sum();
-    if total == 0 || ncols == 0 {
-        return Vec::new();
-    }
-    let fill = |capacity: usize| -> Vec<Vec<TagColumnEntry<'a>>> {
-        let mut columns: Vec<Vec<TagColumnEntry<'a>>> = vec![Vec::new()];
-        for (kind, tags) in groups {
-            let current = columns.last_mut().expect("column");
-            if !current.is_empty() && current.len() + 1 >= capacity {
-                columns.push(Vec::new());
-            }
-            columns
-                .last_mut()
-                .expect("column")
-                .push(TagColumnEntry::Header(*kind));
-            for tag in tags {
-                if columns.last().expect("column").len() >= capacity {
-                    columns.push(Vec::new());
-                }
-                columns
-                    .last_mut()
-                    .expect("column")
-                    .push(TagColumnEntry::Tag(tag));
-            }
-        }
-        columns.retain(|column| !column.is_empty());
-        columns
-    };
-    let mut capacity = (total + ncols - 1) / ncols;
-    loop {
-        let columns = fill(capacity.max(2));
-        if columns.len() <= ncols || capacity >= total {
-            return columns;
-        }
-        capacity += 1;
-    }
 }
 
 fn kind_label(kind: TagKind) -> &'static str {
@@ -504,95 +501,82 @@ mod tests {
     }
 
     #[test]
-    fn sheet_column_counts_follow_inner_width() {
-        assert_eq!(super::sheet_column_counts(320.0), (2, 1), "phone: unchanged");
-        assert_eq!(super::sheet_column_counts(639.0), (2, 1));
-        assert_eq!(super::sheet_column_counts(640.0), (3, 2));
-        assert_eq!(super::sheet_column_counts(979.0), (3, 2));
-        assert_eq!(super::sheet_column_counts(980.0), (4, 3));
-        assert_eq!(super::sheet_column_counts(1600.0), (4, 3));
+    fn sheet_fact_columns_follow_inner_width() {
+        assert_eq!(super::sheet_fact_columns(320.0), 2, "phone: unchanged");
+        assert_eq!(super::sheet_fact_columns(639.0), 2);
+        assert_eq!(super::sheet_fact_columns(640.0), 3);
+        assert_eq!(super::sheet_fact_columns(979.0), 3);
+        assert_eq!(super::sheet_fact_columns(980.0), 4);
+        assert_eq!(super::sheet_fact_columns(1600.0), 4);
     }
 
     #[test]
-    fn tag_columns_balance_without_orphaning_headers() {
+    fn sheet_transition_slides_normally_and_fades_only_when_reduced() {
+        assert_eq!(
+            super::sheet_transition(true),
+            rune::Transition::opacity(),
+            "reduced motion: plain fade, no travel"
+        );
+        assert_eq!(
+            super::sheet_transition(false),
+            rune::Transition::offset(0.0, super::SHEET_SLIDE_PT)
+                .combined(rune::Transition::opacity()),
+            "normal motion: up from below with a fade"
+        );
+    }
+
+    #[test]
+    fn tag_groups_sort_by_count_descending_stably() {
         use leafbooru_core::models::{Tag, TagKind};
 
-        let stored: Vec<Tag> = [
-            ("artist_a", TagKind::Artist),
-            ("gen_1", TagKind::General),
-            ("gen_2", TagKind::General),
-            ("gen_3", TagKind::General),
-            ("gen_4", TagKind::General),
-            ("gen_5", TagKind::General),
-            ("gen_6", TagKind::General),
-            ("meta_1", TagKind::Meta),
-            ("meta_2", TagKind::Meta),
-        ]
-        .into_iter()
-        .map(|(name, kind)| Tag {
+        let env = TestEnv::new("tag-group-sort");
+        let shell = env.shell_with_posts(20);
+        let mut post: Post = shell
+            .model()
+            .and_then(|model| model.post_at(0))
+            .expect("fixture post");
+        let tag = |name: &str, kind: TagKind, count: u32| Tag {
             name: name.to_owned(),
             kind,
-            count: 7,
-        })
-        .collect();
-        let groups = vec![
-            (TagKind::Artist, vec![&stored[0]]),
-            (
-                TagKind::General,
-                stored[1..7].iter().collect::<Vec<_>>(),
-            ),
-            (
-                TagKind::Meta,
-                stored[7..9].iter().collect::<Vec<_>>(),
-            ),
+            count,
+        };
+        post.tags = vec![
+            tag("gen_b", TagKind::General, 5),
+            tag("gen_a", TagKind::General, 5),
+            tag("gen_c", TagKind::General, 0),
+            tag("gen_d", TagKind::General, 9),
+            tag("gen_e", TagKind::General, 0),
+            tag("artist_low", TagKind::Artist, 1),
+            tag("artist_high", TagKind::Artist, 50),
+            tag("", TagKind::Meta, 999),
         ];
-
-        let columns = super::tag_columns(&groups, 3);
-        assert!(
-            columns.len() >= 2 && columns.len() <= 3,
-            "three requested columns yield 2-3 chunks: {}",
-            columns.len()
-        );
-        assert!(
-            matches!(columns[0].first(), Some(super::TagColumnEntry::Header(_))),
-            "the first column opens with its group header"
-        );
-        for column in &columns[..columns.len() - 1] {
-            assert!(
-                !matches!(column.last(), Some(super::TagColumnEntry::Header(_))),
-                "no header is orphaned at a column bottom: {column:?}"
-            );
-        }
-        let names: Vec<&str> = columns
-            .iter()
-            .flatten()
-            .filter_map(|entry| match entry {
-                super::TagColumnEntry::Tag(tag) => Some(tag.name.as_str()),
-                super::TagColumnEntry::Header(_) => None,
-            })
-            .collect();
+        let groups = super::tag_groups(&post);
+        let kinds: Vec<TagKind> = groups.iter().map(|(kind, _)| *kind).collect();
         assert_eq!(
-            names,
-            [
-                "artist_a", "gen_1", "gen_2", "gen_3", "gen_4", "gen_5", "gen_6", "meta_1",
-                "meta_2"
-            ],
-            "every tag appears once, in group order"
+            kinds,
+            [TagKind::Artist, TagKind::General],
+            "group order stands and the empty meta name is skipped: {kinds:?}"
         );
-
-        let single = super::tag_columns(&groups, 1);
-        assert_eq!(single.len(), 1, "narrow keeps one column");
-        assert_eq!(
-            single[0]
+        let names = |kind: TagKind| -> Vec<&str> {
+            groups
                 .iter()
-                .filter(|entry| matches!(entry, super::TagColumnEntry::Tag(_)))
-                .count(),
-            9
+                .find(|(checked, _)| *checked == kind)
+                .expect("group present")
+                .1
+                .iter()
+                .map(|tag| tag.name.as_str())
+                .collect()
+        };
+        assert_eq!(names(TagKind::Artist), ["artist_high", "artist_low"]);
+        assert_eq!(
+            names(TagKind::General),
+            ["gen_d", "gen_b", "gen_a", "gen_c", "gen_e"],
+            "count descending; equal counts (5s and 0s) keep source order"
         );
     }
 
     #[test]
-    fn wide_sheet_fans_facts_and_tags_across_the_width() {
+    fn wide_sheet_fans_facts_and_flows_tag_chips() {
         let env = TestEnv::new("sheet-wide");
         let mut shell = env.shell_with_posts(20);
         shell.open_detail(0);
@@ -617,42 +601,65 @@ mod tests {
             "facts march across the row: {score:?} {dimensions:?} {file:?} {ext:?}"
         );
         let rating = presented(&rt, "fact-rating");
-        assert!(rating[1] > score[1] + 5.0, "the fifth fact wraps: {rating:?}");
+        assert!(
+            rating[1] > score[1] + 5.0,
+            "the fifth fact wraps: {rating:?}"
+        );
 
-        let col0 = presented(&rt, "detail-tag-col-0");
-        let col1 = presented(&rt, "detail-tag-col-1");
-        let col2 = presented(&rt, "detail-tag-col-2");
+        assert!(rt.find("detail-tag-columns").is_none(), "no tag column row");
+        assert!(rt.find("detail-tag-col-0").is_none(), "no tag columns");
         assert!(
-            col0[0] < col1[0] && col1[0] < col2[0],
-            "tag columns sit side by side: {col0:?} {col1:?} {col2:?}"
+            rt.find("detail-tag-chips-artist").is_some(),
+            "the artist chips wrap element mounts"
         );
+        // Chip indices follow group order then count-descending order:
+        // 0 artist, 1 copyright, 2 character, 3-4 general, 5-6 meta
+        // (synthetic 1000 before fixture 900).
+        let sheet = presented(&rt, "detail-sheet");
+        for index in 0..7 {
+            let chip = presented(&rt, &format!("tag-chip-{index}"));
+            assert!(
+                chip[0] >= sheet[0] - 1.0 && chip[0] + chip[2] <= sheet[0] + sheet[2] + 1.0,
+                "chip {index} stays inside the sheet: {chip:?} vs {sheet:?}"
+            );
+        }
+        let artist = presented(&rt, "tag-chip-0");
+        let copyright = presented(&rt, "tag-chip-1");
+        let character = presented(&rt, "tag-chip-2");
         assert!(
-            (col1[1] - col0[1]).abs() < 1.0 && (col2[1] - col0[1]).abs() < 1.0,
-            "tag columns share their top edge"
+            artist[1] < copyright[1] && copyright[1] < character[1],
+            "groups stack vertically, header over chips: {artist:?} {copyright:?} {character:?}"
         );
-        let first_tag = presented(&rt, "tag-row-0");
-        let last_tag = presented(&rt, "tag-row-6");
+        let gen_a = presented(&rt, "tag-chip-3");
+        let gen_b = presented(&rt, "tag-chip-4");
         assert!(
-            first_tag[0] < col1[0],
-            "the first tag starts in column 0: {first_tag:?}"
+            (gen_b[1] - gen_a[1]).abs() < 1.0 && gen_b[0] > gen_a[0] + 5.0,
+            "both general chips share one wrap row at wide widths: {gen_a:?} {gen_b:?}"
         );
+        let meta_a = presented(&rt, "tag-chip-5");
+        let meta_b = presented(&rt, "tag-chip-6");
         assert!(
-            last_tag[0] >= col1[0],
-            "later tags flow into the columns to the right: {last_tag:?} vs {col1:?}"
+            (meta_b[1] - meta_a[1]).abs() < 1.0 && meta_b[0] > meta_a[0] + 5.0,
+            "meta chips share one wrap row, highest count first: {meta_a:?} {meta_b:?}"
         );
 
         // Tag tap still pushes a search from the wide layout.
-        rt.pointer_down(first_tag[0] + first_tag[2] / 2.0, first_tag[1] + first_tag[3] / 2.0);
-        rt.pointer_up(first_tag[0] + first_tag[2] / 2.0, first_tag[1] + first_tag[3] / 2.0);
+        rt.pointer_down(artist[0] + artist[2] / 2.0, artist[1] + artist[3] / 2.0);
+        rt.pointer_up(artist[0] + artist[2] / 2.0, artist[1] + artist[3] / 2.0);
         frame(&mut rt, 3);
         assert_eq!(
             rt.state.query.text, "artist_01",
             "tapping the first wide tag searches it"
         );
+        assert_eq!(
+            rt.state.search_stack.len(),
+            1,
+            "a chip tap still pushes a frame (not a replace)"
+        );
     }
 
     #[test]
-    fn narrow_sheet_keeps_the_single_column_layout() {
+    fn narrow_sheet_keeps_phone_facts_and_wraps_chips_inside_the_sheet() {
         let env = TestEnv::new("sheet-narrow");
         let mut shell = env.shell_with_posts(20);
         shell.open_detail(0);
@@ -673,11 +680,232 @@ mod tests {
             rt.find("detail-tag-columns").is_none(),
             "no tag column row at phone width"
         );
-        let first = presented(&rt, "tag-row-0");
-        let second = presented(&rt, "tag-row-1");
+        let sheet = presented(&rt, "detail-sheet");
+        for index in 0..7 {
+            let chip = presented(&rt, &format!("tag-chip-{index}"));
+            assert!(
+                chip[0] >= sheet[0] - 1.0 && chip[0] + chip[2] <= sheet[0] + sheet[2] + 1.0,
+                "chip {index} stays inside the sheet at phone width: {chip:?} vs {sheet:?}"
+            );
+        }
+        let artist = presented(&rt, "tag-chip-0");
+        let copyright = presented(&rt, "tag-chip-1");
+        let character = presented(&rt, "tag-chip-2");
         assert!(
-            (second[0] - first[0]).abs() < 1.0 && second[1] > first[1] + 5.0,
-            "phone tags stay a single vertical list: {first:?} {second:?}"
+            artist[1] < copyright[1] && copyright[1] < character[1],
+            "phone groups still stack: {artist:?} {copyright:?} {character:?}"
+        );
+        let gen_a = presented(&rt, "tag-chip-3");
+        let gen_b = presented(&rt, "tag-chip-4");
+        let same_row = (gen_b[1] - gen_a[1]).abs() < 1.0 && gen_b[0] > gen_a[0] + 5.0;
+        let wrapped = gen_b[1] > gen_a[1] + 5.0 && gen_b[0] <= gen_a[0] + 1.0;
+        assert!(
+            same_row || wrapped,
+            "the second general chip sits right of or below-left of the first: {gen_a:?} {gen_b:?}"
+        );
+    }
+
+    #[test]
+    fn chips_wrap_into_rows_and_cap_at_the_row_width() {
+        use leafbooru_core::models::{Tag, TagKind};
+        use rune::tok;
+
+        fn stage(_shell: &Shell, _cx: &mut rune::Cx<Shell>) -> rune::El {
+            let theme = tok::theme(true);
+            let tag = |name: &str, count: u32| Tag {
+                name: name.to_owned(),
+                kind: TagKind::General,
+                count,
+            };
+            rune::col().key("chip-wrap-stage").size(200.0, 300.0).child(
+                rune::row()
+                    .key("chip-wrap-row")
+                    .w_full()
+                    .flex_wrap()
+                    .gaps(6.0, 6.0)
+                    .child(super::tag_chip(
+                        &tag("aaaa_long_tag", 500),
+                        0,
+                        &theme,
+                        200.0,
+                    ))
+                    .child(super::tag_chip(&tag("bbbb_tag", 400), 1, &theme, 200.0))
+                    .child(super::tag_chip(&tag("cccc", 0), 2, &theme, 200.0))
+                    .child(super::tag_chip(
+                        &tag("dddddddddddddddddddddddddddd_long", 300),
+                        3,
+                        &theme,
+                        200.0,
+                    )),
+            )
+        }
+
+        let env = TestEnv::new("chip-wrap-stage");
+        let shell = env.shell();
+        let mut rt = Runtime::new(shell, stage, (200.0, 300.0), Env::new(true, 1.0));
+        frame(&mut rt, 2);
+
+        let first = presented(&rt, "tag-chip-0");
+        let second = presented(&rt, "tag-chip-1");
+        let third = presented(&rt, "tag-chip-2");
+        let long = presented(&rt, "tag-chip-3");
+        for (label, chip) in [
+            ("first", first),
+            ("second", second),
+            ("third", third),
+            ("long", long),
+        ] {
+            assert!(
+                chip[0] >= -1.0 && chip[0] + chip[2] <= 201.0,
+                "{label} chip fits the 200 pt row: {chip:?}"
+            );
+        }
+        assert!(
+            second[1] > first[1] + 5.0 && second[0] <= first[0] + 1.0,
+            "the second chip wraps to the next row's left edge: {first:?} {second:?}"
+        );
+        assert!(
+            (third[1] - second[1]).abs() < 1.0 && third[0] > second[0] + 5.0,
+            "the small third chip fills the second row beside it: {second:?} {third:?}"
+        );
+        assert!(
+            long[2] <= 200.0,
+            "an over-long tag caps at the row width instead of overflowing: {long:?}"
+        );
+    }
+
+    fn sheet_runtime(name: &str, width: f32, height: f32) -> (TestEnv, Runtime<Shell>) {
+        let env = TestEnv::new(name);
+        let mut shell = env.shell_with_posts(20);
+        shell.open_detail(0);
+        shell.detail.sheet = true;
+        shell.detail.width = width;
+        shell.detail.height = height;
+        shell.grid.last_query = "foo".to_owned();
+        shell.query.text = "foo".to_owned();
+        let mut rt = Runtime::new(shell, view, (width, height), Env::new(true, 1.0));
+        // Let the sheet's enter slide settle so chip rects are at rest.
+        frame(&mut rt, 20);
+        (env, rt)
+    }
+
+    #[test]
+    fn touch_hold_on_a_chip_opens_the_tag_menu_without_tapping() {
+        let (_env, mut rt) = sheet_runtime("sheet-long-press", 390.0, 844.0);
+        let chip = presented(&rt, "tag-chip-0");
+        let (x, y) = (chip[0] + chip[2] / 2.0, chip[1] + chip[3] / 2.0);
+
+        rt.touch(1, rune::TouchPhase::Started, x, y, 0.0);
+        rt.frame(0.7);
+        let menu = rt
+            .state
+            .detail
+            .tag_menu
+            .clone()
+            .expect("a touch hold opens the tag menu");
+        assert_eq!(menu.tag, "artist_01", "the held chip's tag");
+        assert!(rt.find("tag-menu").is_some(), "the menu card mounts");
+
+        rt.touch(1, rune::TouchPhase::Ended, x, y, 0.75);
+        frame(&mut rt, 3);
+        assert_eq!(
+            rt.state.query.text, "foo",
+            "lifting after the hold does not tap-search the chip"
+        );
+        assert_eq!(rt.state.search_stack.len(), 0, "no push from a hold");
+        assert_eq!(
+            rt.state.page,
+            crate::state::Page::Detail,
+            "still in detail after the hold"
+        );
+    }
+
+    #[test]
+    fn right_click_on_a_chip_opens_the_tag_menu() {
+        let (_env, mut rt) = sheet_runtime("sheet-secondary-press", 390.0, 844.0);
+        let chip = presented(&rt, "tag-chip-0");
+        let (x, y) = (chip[0] + chip[2] / 2.0, chip[1] + chip[3] / 2.0);
+
+        rt.button_down(x, y, rune::PointerButton::Secondary);
+        frame(&mut rt, 1);
+        rt.button_up(x, y, rune::PointerButton::Secondary);
+        frame(&mut rt, 2);
+
+        let menu = rt
+            .state
+            .detail
+            .tag_menu
+            .clone()
+            .expect("a right-click opens the tag menu");
+        assert_eq!(menu.tag, "artist_01");
+        assert_eq!(rt.state.query.text, "foo", "no search from a right-click");
+        assert_eq!(rt.state.search_stack.len(), 0);
+    }
+
+    #[test]
+    fn sheet_slides_up_on_open_and_fades_in_place_under_reduced_motion() {
+        fn run(name: &str, reduced: bool) -> ([f32; 4], [f32; 4], f32) {
+            let env = TestEnv::new(name);
+            let mut shell = env.shell_with_posts(20);
+            shell.open_detail(0);
+            shell.detail.width = 1280.0;
+            shell.detail.height = 800.0;
+            let mut rt = Runtime::new(shell, view, (1280.0, 800.0), Env::new(true, 1.0));
+            if reduced {
+                rt.set_system_reduced_motion(true);
+            }
+            rt.frame(0.0);
+            frame(&mut rt, 3);
+            assert!(rt.find("detail-sheet").is_none(), "the sheet starts closed");
+
+            // Open, let the enter finish, and record the settled rect.
+            rt.update(|shell, tx| {
+                shell.detail.sheet = true;
+                tx.animated();
+            });
+            frame(&mut rt, 30);
+            let settled = presented(&rt, "detail-sheet");
+
+            // Close fully, reopen, and sample the first entering frame.
+            rt.update(|shell, tx| {
+                shell.detail.sheet = false;
+                tx.animated();
+            });
+            frame(&mut rt, 30);
+            rt.update(|shell, tx| {
+                shell.detail.sheet = true;
+                tx.animated();
+            });
+            rt.frame(0.0);
+            let entering = presented(&rt, "detail-sheet");
+            let opacity = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("detail-sheet") && !e.exiting)
+                .expect("the entering sheet is mounted")
+                .opacity;
+            drop(env);
+            (settled, entering, opacity)
+        }
+
+        let (settled, entering, opacity) = run("sheet-slide", false);
+        assert!(
+            opacity < 0.99,
+            "the entering sheet is still fading in: opacity {opacity}"
+        );
+        assert!(
+            entering[1] > settled[1] + 10.0,
+            "the entering sheet starts below its rest place: entering {entering:?} settled {settled:?}"
+        );
+
+        let (settled, entering, opacity) = run("sheet-slide-reduced", true);
+        assert!(
+            opacity < 0.99,
+            "under reduced motion the sheet still fades in: opacity {opacity}"
+        );
+        assert!(
+            (entering[1] - settled[1]).abs() < 2.0,
+            "under reduced motion there is no slide travel: entering {entering:?} settled {settled:?}"
         );
     }
 
@@ -702,8 +930,8 @@ mod tests {
             rune::col()
                 .key("tag-count-stage")
                 .size(300.0, 100.0)
-                .child(super::tag_row(&zero, 0, &theme))
-                .child(super::tag_row(&counted, 1, &theme))
+                .child(super::tag_chip(&zero, 0, &theme, 300.0))
+                .child(super::tag_chip(&counted, 1, &theme, 300.0))
         }
 
         fn collect_names(value: &Value, names: &mut Vec<String>) {

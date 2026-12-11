@@ -7,6 +7,7 @@ pub(crate) mod hud;
 mod search_stack;
 mod settings;
 pub(crate) mod shortcuts;
+mod tag_menu;
 pub(crate) mod tasks;
 mod toast;
 
@@ -27,12 +28,13 @@ use hud::FrameStats;
 
 use detail::DetailState;
 pub(crate) use detail::{
-    CopyMenuState, DetailFeedback, DigitRoll, TimeLabelFormat, VideoState, format_time_pair,
-    time_label_format,
+    CopyMenuState, DetailFeedback, DigitRoll, TagMenuState, TimeLabelFormat, VideoState,
+    format_time_pair, time_label_format,
 };
 use grid::GridState;
 pub(crate) use settings::AuthPhase;
 use settings::SettingsState;
+pub(crate) use tag_menu::{TagMenuAction, TagMenuItem};
 use tasks::Tasks;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
