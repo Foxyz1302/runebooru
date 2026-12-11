@@ -230,7 +230,14 @@ Source-only repo for now; no releases yet.
   verification still pending. The proper fix is upstream draft PR #2360
   (own-titlebar frame with shadow and rounded corners); push/verify there
   instead of a transparent-window hack (fallback only: no shadow, no
-  tiled-edge API).
+  tiled-edge API). Rune draws the own-frame caption glyphs itself
+  (transparent fill, OS-scheme polarity) over app content, so white glyphs
+  vanished over bright posts: `view::controls::caption_backdrop` paints a
+  dark pill sized to the `ChromeInsets` reserve behind them on grid+detail
+  (stays when detail chrome hides; handlerless, so presses pass through and
+  the later-painted caption row wins), and `view` pins
+  `cx.caption_color(theme.text)` since the app theme is always dark. Gated
+  on non-zero insets, so it is absent headless/native-frame/full-screen.
 - A shared `CARGO_TARGET_DIR` across worktrees can silently relink stale
   artifacts (identical binary hash despite source changes; `touch` does not
   always fix it). After a suspicious rebuild, verify with sha256/`strings`
