@@ -78,7 +78,7 @@ Source-only repo for now; no releases yet.
 
 ## Commands
 
-- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (381; +9 `leaf-pasteboard`, +4 `leaf-ui`; core via `core/Cargo.toml`).
+- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (389; +9 `leaf-pasteboard`, +4 `leaf-ui`; core via `core/Cargo.toml`, its `avif_media_decodes_for_ui_shells` fails pre-existing under the rune workspace's `default-features = false` core build, unrelated).
 - Compiler cache: `kache` via `rustc-wrapper` in `~/.cargo/config.toml`
   (machine-global, wrapper line only — do not run `kache init`: no fish
   shims, daemon, or auto-delete wanted). Content-addressed store with
@@ -140,7 +140,15 @@ Source-only repo for now; no releases yet.
   file's size. Over the 32 MiB format cap or on encode failure it falls back
   to Rune `copy_image_then` and the toast omits size (`bytes: None`, never
   estimated). Large re-encodes (>1 MP) and file reads run on the crate's
-  `Latest` worker, settled by `poll_pasteboard`. Toasts are leaf-ui
+  `Latest` worker, settled by `poll_pasteboard`. Exception — animated
+  images (GIF / animated WebP / APNG, proven by byte-sniff or an animated
+  decode, never by extension alone): direct Ctrl+C copies the downloaded
+  file's original bytes (`copy_file_bytes`, the menu's original-file
+  semantics) and the toast names the delivered format from the settled
+  outcome (`GIF copied · {size}`, `WebP copied · …`, `APNG copied · …`);
+  on Android the plan delivers a decoded PNG instead and the toast
+  honestly says `PNG copied`. Still-image Ctrl+C is unchanged (measured
+  PNG). Toasts are leaf-ui
   `ToastState` + pill (`state/toast.rs` is the thin adapter). Android image
   copy needs the `RuneClipboardProvider` manifest declaration (literal
   authority `<package>.rune.clipboard` — Gradle-free aapt2 packaging does
@@ -351,15 +359,27 @@ Source-only repo for now; no releases yet.
   the anchored tile at the same fraction; another column's tile may
   also cross the edge after a re-pack.
 - Search capsule (`view/top_bar.rs`): one layout at every width — [back chip when the stack is non-empty] leading search/submit chip, flexible field, clear chip only while the query is non-empty (clears the draft, keeps field focus, never submits), settings gear; width is available − 40 pt (20 pt a side inside the safe + titlebar-trailing reserve) capped at 720 pt and centred, <360 pt available slims padding/gaps and makes back icon-only, Android chips are 44 pt. Display name is `runebooru` (window title, launcher label, `--version`); `leafbooru` stays only in internal identifiers (crate/package/config+cache dir/env names) that must not change.
-- Animated detail images decode the Native tier on every platform
-  (`ImageCache::file` keeps motion; `file_scaled` decodes frame 0 only — that
-  was the Android GIF freeze). Stills stay Display on Android even zoomed.
-  Animated decodes are current-post-only in retention. Exception: an
-  animated (or zoomed desktop still) source whose reported dims exceed
-  Rune's output caps (side > 8192 or > 67,108,864 px) takes the Large
-  tier — a scaled first frame at up to 8192 px delivered — because a
-  Native decode there can only settle "Image size exceeds limit";
-  motion is lost only where Native was impossible anyway.
+- Animated images decode motion-capable on every platform: the detail
+  Native tier (`ImageCache::file_with_limits` streaming past a 64 MiB eager
+  budget) and, in the grid band, animated-classified tiles via
+  `file_scaled_with_limits(stream_animations_over(4 MiB))` — plain
+  `file_scaled` decodes frame 0 only, which was the animated-WebP freeze
+  (GIF grid thumbs were frozen the same way). Classification is core
+  (`Post::is_animated_image`: extension or any media URL naming
+  gif/webp/apng/avif — a still WebP matches, an APNG-as-`png` does not);
+  the detail tier additionally sniffs the downloaded bytes
+  (`sniff_animated_image_file`: GIF loop ext, WebP VP8X-flag/`ANMF`, APNG
+  `acTL`, `avis`) before the first decode, which is how APNGs reach Native.
+  Rune's codec at the pin decodes animated WebP/APNG/GIF (verified);
+  animated AVIF is rejected by Rune and falls back to a scaled still.
+  Exception: an animated (or zoomed desktop still) source whose reported
+  dims exceed Rune's output caps (side > 8192 or > 67,108,864 px) takes
+  the Large tier — a scaled first frame at up to 8192 px delivered —
+  because a Native decode there can only settle "Image size exceeds
+  limit"; motion is lost only where Native was impossible anyway.
+  Stills stay Display on Android even zoomed. Animated decodes are
+  current-post-only in retention. The frame pump wakes on the decoded
+  image's `is_animated()` (grid band included), never on classification.
 - Icons are Lucide glyphs from the bundled subset font
   (`rune/app/assets/lucide.ttf`, registered via `AppSpec::fonts`, family
   `"lucide"`); glyph constants and `icon_chip`/`icon_text_chip` helpers live in
@@ -501,6 +521,7 @@ Source-only repo for now; no releases yet.
   grid/settings/text fields stay native). Ctrl/Cmd+C (`KeyEvent::is_command`)
   copies the ready detail image through leaf-pasteboard (PNG re-encode with
   the exact delivered size in the toast — see the clipboard bullet above;
+  animated images copy original bytes instead;
   preview-only/still-loading images toast "Still loading…" and never copy
   a lesser tier) and the selected post's link (file URL, then post URL) on
   the grid. Plain Ctrl+C on a video and Ctrl/Cmd+Shift+C on either kind
@@ -595,15 +616,17 @@ Pending on-device checks, accumulated 2026-12-11:
   image and video posts); text-field first-press blur behaviour.
 - Copy/menu/pasteboard: Android image copy paste into another app
   (provider declared), toast size vs pasted size; menu row set on Android
-  (no original-file/frame rows expected); GIF copy format after fix.
+  (no original-file/frame rows expected); animated copy formats (GIF
+  original bytes on desktop, honest PNG toast on Android).
 - Video/media regression after pin bump: fixture 4K60 landscape
   (baseline p50 17.6/p95 34.0) and capped vertical (16.7/25.3) re-measure;
-  animated WebP playback; huge-panorama (>8192px) decode after fix;
-  retuned zoom ceilings feel on device (small image stops ~3x,
-  panorama goes past the old 16x stop, double-tap lands on delivered
-  1:1). Video round 2: stall a streamed video (Buffering chip with chrome
-  hidden, frozen seek/digits, no snap-back on resume); volume slider
-  drag audibility + persistence; touch-dragging the 80 pt slider.
+  animated WebP/APNG playback in grid band + detail; huge-panorama
+  (>8192px) decode after fix; retuned zoom ceilings feel on device
+  (small image stops ~3x, panorama goes past the old 16x stop,
+  double-tap lands on delivered 1:1). Video round 2: stall a streamed
+  video (Buffering chip with chrome hidden, frozen seek/digits, no
+  snap-back on resume); volume slider drag audibility + persistence;
+  touch-dragging the 80 pt slider.
 - Grid: real rotation anchor; tile fade-in cost at 120 Hz (toggle off
   comparison), stack-pop restore fade and return-ring visibility (~1 s,
   ring+halo+flash) on busy thumbnails; dynamic zoom pinch feel on

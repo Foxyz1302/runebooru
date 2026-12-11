@@ -3215,7 +3215,17 @@ fn search_stack_esc_pops_one_frame_and_back_chip_restores() {
     rt.update(|shell, _| shell.push_search("fixture".to_owned()));
     land(&mut rt);
     assert_eq!(rt.state.search_stack.len(), 1);
+    // Settle first: inserting the chip re-layouts the capsule and drawn
+    // rects lag layout while the retained layer morphs (the search chip's
+    // presented rect can still overlap the back chip's for a few frames).
+    frame(&mut rt, 30);
     let (rect, _) = rt.presented("search-back").expect("the back chip shows");
+    if let Some((search_rect, _)) = rt.presented("search") {
+        assert!(
+            search_rect[0] >= rect[0] + rect[2] - 0.5,
+            "settled capsule chips must not overlap: back {rect:?} search {search_rect:?}"
+        );
+    }
     rt.pointer_down(rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
     rt.pointer_up(rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
     frame(&mut rt, 5);

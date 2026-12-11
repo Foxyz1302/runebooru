@@ -218,7 +218,7 @@ impl Shell {
     }
 
     pub(crate) fn detail_post_animated(&self, id: PostId) -> bool {
-        self.tile_index_of(id)
+        if let Some(animated) = self.tile_index_of(id)
             .and_then(|index| {
                 self.grid
                     .tiles
@@ -226,7 +226,31 @@ impl Shell {
                     .get(index)
                     .map(|tile| tile.animated)
             })
-            .unwrap_or(false)
+            .filter(|animated| *animated)
+        {
+            return animated;
+        }
+        // Extension evidence from the post itself (the tile is built from
+        // the same post, so this only adds the model-side fallback when no
+        // tile resolves).
+        if let Some(index) = self.tile_index_of(id)
+            && let Some(post) = self.model().and_then(|model| model.post_at(index))
+            && post.is_animated_image()
+        {
+            return true;
+        }
+        // Bytes are the only APNG evidence: an APNG post reports `png`, so
+        // it classifies still until the downloaded file is sniffed. Sniff
+        // only before a decode exists — the tier is chosen at decode time,
+        // and re-reading the prefix on every poll would be pure waste. A
+        // stored animated decode also settles it truthfully.
+        if let Some(image) = self.detail.images.get(&id) {
+            return image.is_animated();
+        }
+        match self.detail.paths.get(&id) {
+            Some(Ok(path)) => leafbooru_core::models::sniff_animated_image_file(path).is_some(),
+            _ => false,
+        }
     }
 
     fn drop_full_image(&mut self) -> bool {
@@ -847,6 +871,48 @@ mod tests {
             !Arc::ptr_eq(&entry, &model.detail_download(id_a).expect("new entry")),
             "the retry entry is a new registry entry, not the failed one"
         );
+    }
+
+    /// 16x12, 3-frame APNG generated with PIL (100 ms frames). Its post
+    /// reports a plain `png` extension, so only the byte sniff can route it
+    /// to the motion-capable Native tier.
+    const ANIMATED_APNG_HEX: &str = "89504e470d0a1a0a0000000d49484452000000100000000c08060000006be73d81000000086163544c0000000300000000ceedbac00000001a6663544c00000000000000100000000c00000000000000000001000a000062d1f98e0000002249444154789c63fccfc0f09f8102c04489e651032080898142c0346a0003c561000034e3021654ade42b0000001a6663544c00000001000000100000000c00000000000000000001000a0000f9a2135a000000266664415400000002789c6364f8cff09f8102c04489e651032080898142c0346a0003c561000033e40216ed146b5a0000001a6663544c00000003000000100000000c00000000000000000001000a00001434c0b3000000266664415400000004789c636460f8ff9f8102c04489e651032080898142c0346a0003c561000032e502164a4c51a20000000049454e44ae426082";
+
+    #[test]
+    fn apng_post_sniffs_animated_and_decodes_on_the_native_tier() {
+        let env = TestEnv::new("detail-apng-sniff");
+        let mut shell = env.shell_with_posts(20);
+        let [(index, id), _] = image_posts(&shell);
+        shell.open_detail(index);
+        assert!(
+            !shell.detail_post_animated(id),
+            "fixture png post: no animation evidence before the download lands"
+        );
+
+        let bytes: Vec<u8> = (0..ANIMATED_APNG_HEX.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&ANIMATED_APNG_HEX[i..i + 2], 16).expect("hex"))
+            .collect();
+        let path =
+            std::env::temp_dir().join(format!("leafbooru-detail-apng-{}.png", std::process::id()));
+        std::fs::write(&path, &bytes).expect("apng fixture writes");
+        let cleanup = path.clone();
+        shell.store_detail_path(id, Ok(path));
+
+        assert!(
+            shell.detail_post_animated(id),
+            "the downloaded APNG bytes sniff animated despite the png extension"
+        );
+        shell.ensure_detail_media();
+        let image = shell
+            .detail
+            .images
+            .get(&id)
+            .expect("the APNG decoded for detail")
+            .clone();
+        image.wait().expect("apng decodes");
+        assert!(image.is_animated(), "the Native tier keeps APNG motion");
+        let _ = std::fs::remove_file(&cleanup);
     }
 
     #[test]

@@ -428,9 +428,14 @@ impl AppState {
 /// Shrink oversized static images before they are cached.
 ///
 /// Only JPEG and PNG are re-encoded; animated formats (GIF/WebP/AVIF) and
-/// videos are left byte-for-byte intact. Failures return the original bytes,
-/// so this can never lose media.
+/// videos are left byte-for-byte intact. An APNG wears a `png` extension,
+/// so the sniff — not the extension — keeps it intact too: decoding it
+/// here would re-encode frame 0 and silently freeze the animation.
+/// Failures return the original bytes, so this can never lose media.
 fn downscale_media(bytes: Vec<u8>, extension: &str, max_dim: u32) -> Vec<u8> {
+    if crate::models::sniff_animated_image(&bytes) {
+        return bytes;
+    }
     let is_png = matches!(extension, "png");
     if !is_png && !matches!(extension, "jpg" | "jpeg") {
         return bytes;
@@ -479,5 +484,26 @@ mod downscale_tests {
     fn animated_formats_are_never_reencoded() {
         let bytes = b"GIF89a-not-really".to_vec();
         assert_eq!(downscale_media(bytes.clone(), "gif", 64), bytes);
+    }
+
+    /// A 16x12, 3-frame APNG generated with PIL (`save_all`, 100 ms frames).
+    /// It wears a `png` extension, so only the byte sniff can keep the
+    /// oversized re-encode from freezing it to frame 0.
+    const ANIMATED_APNG_HEX: &str = "89504e470d0a1a0a0000000d49484452000000100000000c08060000006be73d81000000086163544c0000000300000000ceedbac00000001a6663544c00000000000000100000000c00000000000000000001000a000062d1f98e0000002249444154789c63fccfc0f09f8102c04489e651032080898142c0346a0003c561000034e3021654ade42b0000001a6663544c00000001000000100000000c00000000000000000001000a0000f9a2135a000000266664415400000002789c6364f8cff09f8102c04489e651032080898142c0346a0003c561000033e40216ed146b5a0000001a6663544c00000003000000100000000c00000000000000000001000a00001434c0b3000000266664415400000004789c636460f8ff9f8102c04489e651032080898142c0346a0003c561000032e502164a4c51a20000000049454e44ae426082";
+
+    fn hex_bytes(hex: &str) -> Vec<u8> {
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("hex fixture"))
+            .collect()
+}
+
+    #[test]
+    fn apng_bytes_are_never_reencoded_even_over_the_cap() {
+        let bytes = hex_bytes(ANIMATED_APNG_HEX);
+        assert!(crate::models::sniff_animated_image(&bytes), "fixture is an APNG");
+        // 16x12 exceeds an 8 px cap: a still PNG would shrink; the APNG
+        // must come back byte-for-byte so its frames survive the cache.
+        assert_eq!(downscale_media(bytes.clone(), "png", 8), bytes);
     }
 }

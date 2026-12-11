@@ -776,9 +776,32 @@ fn normalize_extension(raw: &str) -> Option<String> {
     }
 }
 
+/// Extension named by a source-reported `file_type`: a MIME type
+/// (`image/gif` → `gif`, `video/mp4` → `mp4`) or a bare extension token
+/// (`webp`). Anything else (unknown MIME families, junk) is `None`, so a
+/// garbage field can never invent an extension.
+fn extension_from_file_type(raw: &str) -> Option<String> {
+    let token = raw.trim();
+    let token = token.split(';').next().unwrap_or(token).trim();
+    let ext = match token.split('/').next_back() {
+        Some(part) if token.contains('/') => match part.trim().to_ascii_lowercase().as_str() {
+            "png" => "png",
+            "jpeg" | "jpg" => "jpg",
+            "gif" => "gif",
+            "webp" => "webp",
+            "avif" => "avif",
+            "mp4" => "mp4",
+            "webm" => "webm",
+            _ => return None,
+        },
+        _ => return normalize_extension(token),
+    };
+    Some(ext.to_owned())
+}
+
 /// Extension from a URL path, or `None` when it has no usable suffix.
 fn extension_from_url(url: &str) -> Option<String> {
-    let path = url.split('?').next().unwrap_or(url);
+    let path = url.split(['?', '#']).next().unwrap_or(url);
     let last = path.rsplit('/').next()?;
     let (_, ext) = last.rsplit_once('.')?;
     normalize_extension(ext)
@@ -893,7 +916,13 @@ fn parse_gelbooru_post(value: &Value) -> Post {
             count: 0,
         })
         .collect();
-    let extension = file_url.as_deref().and_then(extension_from_url);
+    // Gelbooru reports no `file_ext`; the file URL's suffix is primary and
+    // its `file_type` field (when present) covers suffix-less URLs, so an
+    // animated WebP/GIF keeps the extension the shell classifies on.
+    let extension = file_url
+        .as_deref()
+        .and_then(extension_from_url)
+        .or_else(|| str_field(value, "file_type").and_then(|raw| extension_from_file_type(&raw)));
     let created_at = opt_i64_field(value, "change")
         .map(unix_seconds_to_rfc3339)
         .or_else(|| str_field(value, "created_at"));
@@ -959,6 +988,9 @@ fn parse_sankaku_post(value: &Value) -> Post {
         .unwrap_or_default();
     let extension = str_field(value, "file_ext")
         .and_then(|raw| normalize_extension(&raw))
+        .or_else(|| {
+            str_field(value, "file_type").and_then(|raw| extension_from_file_type(&raw))
+        })
         .or_else(|| file_url.as_deref().and_then(extension_from_url));
     let kind = if is_video_post(
         str_field(value, "file_type").as_deref(),
@@ -1613,6 +1645,55 @@ mod tests {
             full_media_url(&video).map(String::as_str),
             Some("https://example.invalid/clip.mp4")
         );
+    }
+
+    #[test]
+    fn parsers_take_the_extension_from_file_type_when_the_url_has_none() {
+        // Gelbooru: a suffix-less file URL still classifies by file_type, so
+        // an animated WebP/GIF reaches the shell as an animated-capable
+        // extension on both sources.
+        let gel_webp = parse_gelbooru_post(&serde_json::json!({
+            "id": "10",
+            "file_url": "https://example.invalid/images/ab12cd",
+            "file_type": "webp"
+        }));
+        assert_eq!(gel_webp.extension.as_deref(), Some("webp"));
+        assert!(gel_webp.is_animated_image());
+        assert!(!gel_webp.is_video());
+
+        let gel_gif = parse_gelbooru_post(&serde_json::json!({
+            "id": "11",
+            "file_url": "https://example.invalid/images/ef34gh",
+            "file_type": "image/gif"
+        }));
+        assert_eq!(gel_gif.extension.as_deref(), Some("gif"));
+        assert!(gel_gif.is_animated_image());
+
+        // The file URL's own suffix wins over file_type when both are present.
+        let gel_still = parse_gelbooru_post(&serde_json::json!({
+            "id": "12",
+            "file_url": "https://example.invalid/pic.jpg?token=1",
+            "file_type": "image/webp"
+        }));
+        assert_eq!(gel_still.extension.as_deref(), Some("jpg"));
+        assert!(!gel_still.is_animated_image());
+
+        // Sankaku: file_ext wins; file_type covers its absence as well.
+        let sank_webp = parse_sankaku_post(&serde_json::json!({
+            "id": "13",
+            "file_url": "https://example.invalid/images/ij56kl",
+            "file_type": "image/webp"
+        }));
+        assert_eq!(sank_webp.extension.as_deref(), Some("webp"));
+        assert!(sank_webp.is_animated_image());
+
+        // Junk file_type values invent nothing.
+        for raw in ["image/x-weird", "", "   ", "application/json"] {
+            assert_eq!(extension_from_file_type(raw), None, "{raw:?}");
+        }
+        assert_eq!(extension_from_file_type("image/jpeg").as_deref(), Some("jpg"));
+        assert_eq!(extension_from_file_type("video/mp4").as_deref(), Some("mp4"));
+        assert_eq!(extension_from_file_type("WEBM").as_deref(), Some("webm"));
     }
 
     #[test]

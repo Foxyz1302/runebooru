@@ -1,4 +1,4 @@
-use std::io;
+use std::io::{self, Read};
 
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {
@@ -187,9 +187,204 @@ pub struct Post {
     pub has_children: Option<bool>,
 }
 
+/// An image format that can carry animation. Classification by extension
+/// alone cannot tell an animated WebP from a still one (or an APNG from a
+/// still PNG); it only says the post *may* animate, which is enough to pick
+/// a motion-capable decode tier. Byte-level truth is
+/// [`sniff_animated_image_format`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnimatedImageFormat {
+    Gif,
+    WebP,
+    Apng,
+    Avif,
+}
+
+impl AnimatedImageFormat {
+    /// Short delivered-format label for copy toasts (`GIF`, `WebP`, …).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Gif => "GIF",
+            Self::WebP => "WebP",
+            Self::Apng => "APNG",
+            Self::Avif => "AVIF",
+        }
+    }
+
+    /// Lowercase extension naming the format.
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Gif => "gif",
+            Self::WebP => "webp",
+            Self::Apng => "png",
+            Self::Avif => "avif",
+        }
+    }
+
+    /// The format an extension names, when it can carry animation. `png`
+    /// names none here: a still PNG and an APNG share it, so APNG is only
+    /// decidable from the bytes.
+    pub fn from_extension(extension: &str) -> Option<Self> {
+        match extension.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
+            "gif" => Some(Self::Gif),
+            "webp" => Some(Self::WebP),
+            "apng" => Some(Self::Apng),
+            "avif" => Some(Self::Avif),
+            _ => None,
+        }
+    }
+}
+
+/// Whether `extension` names a format that may carry animation.
+pub fn is_animated_image_extension(extension: &str) -> bool {
+    AnimatedImageFormat::from_extension(extension).is_some()
+}
+
+/// Extension from a URL's last path segment; query strings and fragments
+/// must not hide it (`clip.webp?token=…`, `still.png#frag`).
+pub fn extension_from_url_path(url: &str) -> Option<String> {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let last = path.rsplit('/').next()?;
+    let (_, extension) = last.rsplit_once('.')?;
+    let extension = extension.trim().trim_start_matches('.').to_ascii_lowercase();
+    (!extension.is_empty()).then_some(extension)
+}
+
+/// How far into a downloaded file the animation sniff reads. Every marker
+/// it looks for lives near the front: a GIF's looping extension follows
+/// the header/global palette, a WebP's `VP8X`/`ANIM`/`ANMF` chunks lead the
+/// RIFF, an APNG's `acTL` precedes the first `IDAT`, and an animated AVIF
+/// declares itself in the `ftyp` brand.
+pub const ANIMATED_SNIFF_PREFIX_BYTES: u64 = 256 * 1024;
+
+/// Sniff animation from encoded bytes (a whole file or its prefix): a GIF
+/// with a `NETSCAPE2.0` looping extension, an extended WebP whose `VP8X`
+/// flags byte carries the animation bit or that holds an `ANMF` chunk, a
+/// PNG whose `acTL` chunk (before the first `IDAT`) declares more than one
+/// frame, or an `avis` AVIF sequence. Still images match nothing.
+pub fn sniff_animated_image_format(bytes: &[u8]) -> Option<AnimatedImageFormat> {
+    if (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"))
+        && bytes.windows(11).any(|window| window == b"NETSCAPE2.0")
+    {
+        return Some(AnimatedImageFormat::Gif);
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        // Walk the RIFF chunks present in the slice.
+        let mut offset = 12usize;
+        while offset + 8 <= bytes.len() {
+            let kind = &bytes[offset..offset + 4];
+            let size = u32::from_le_bytes([
+                bytes[offset + 4],
+                bytes[offset + 5],
+                bytes[offset + 6],
+                bytes[offset + 7],
+            ]) as usize;
+            let payload = offset + 8;
+            if kind == b"ANMF" {
+                return Some(AnimatedImageFormat::WebP);
+            }
+            if kind == b"VP8X"
+                && payload < bytes.len()
+                && bytes[payload] & 0x02 != 0
+            {
+                return Some(AnimatedImageFormat::WebP);
+            }
+            // A still WebP's only chunk is VP8 /VP8L; nothing can animate after it.
+            if kind == b"VP8 " || kind == b"VP8L" {
+                return None;
+            }
+            offset = payload.saturating_add(size).saturating_add(size & 1);
+        }
+        return None;
+    }
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let mut offset = 8usize;
+        while offset + 8 <= bytes.len() {
+            let size = u32::from_be_bytes([
+                bytes[offset],
+                bytes[offset + 1],
+                bytes[offset + 2],
+                bytes[offset + 3],
+            ]) as usize;
+            let kind = &bytes[offset + 4..offset + 8];
+            if kind == b"IDAT" || kind == b"IEND" {
+                return None;
+            }
+            if kind == b"acTL" {
+                let payload = offset + 8;
+                if payload + 4 <= bytes.len() {
+                    let frames = u32::from_be_bytes([
+                        bytes[payload],
+                        bytes[payload + 1],
+                        bytes[payload + 2],
+                        bytes[payload + 3],
+                    ]);
+                    if frames > 1 {
+                        return Some(AnimatedImageFormat::Apng);
+                    }
+                }
+                return None;
+            }
+            offset = offset.saturating_add(12).saturating_add(size);
+        }
+        return None;
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" && &bytes[8..12] == b"avis" {
+        return Some(AnimatedImageFormat::Avif);
+    }
+    None
+}
+
+/// Whether `bytes` sniff as an animation (see [`sniff_animated_image_format`]).
+pub fn sniff_animated_image(bytes: &[u8]) -> bool {
+    sniff_animated_image_format(bytes).is_some()
+}
+
+/// Sniff a downloaded file's animation format from its prefix. `None` when
+/// the file cannot be read or sniffs as a still.
+pub fn sniff_animated_image_file(
+    path: &std::path::Path,
+) -> Option<AnimatedImageFormat> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut prefix = Vec::new();
+    file.take(ANIMATED_SNIFF_PREFIX_BYTES)
+        .read_to_end(&mut prefix)
+        .ok()?;
+    sniff_animated_image_format(&prefix)
+}
+
 impl Post {
     pub fn is_video(&self) -> bool {
         self.kind == MediaKind::Video
+    }
+
+    /// The animated-capable format this post's reported extension or media
+    /// URLs name, when any does. Extension-only evidence: a still WebP
+    /// matches just like an animated one, and an APNG (extension `png`)
+    /// matches nothing — both need the bytes (see
+    /// [`sniff_animated_image_format`]) to settle.
+    pub fn animated_image_format(&self) -> Option<AnimatedImageFormat> {
+        self.extension
+            .as_deref()
+            .and_then(AnimatedImageFormat::from_extension)
+            .or_else(|| {
+                [
+                    self.file_url.as_deref(),
+                    self.sample_url.as_deref(),
+                    self.preview_url.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                .filter_map(extension_from_url_path)
+                .find_map(|extension| AnimatedImageFormat::from_extension(&extension))
+            })
+    }
+
+    /// Whether this post may be an animated image by its reported
+    /// extension or media URLs (see [`Post::animated_image_format`]).
+    /// Videos never match: their extensions name video formats.
+    pub fn is_animated_image(&self) -> bool {
+        !self.is_video() && self.animated_image_format().is_some()
     }
 
     /// Some sources return posts with no preview, sample or file URL (for
@@ -345,6 +540,155 @@ mod tests {
         );
         let kinds: Vec<TagKind> = badges.iter().map(|badge| badge.kind).collect();
         assert_eq!(kinds, [TagKind::Meta, TagKind::Copyright, TagKind::Artist]);
+    }
+
+    fn post_with(ext: Option<&str>, file_url: Option<&str>) -> Post {
+        Post {
+            id: 1,
+            source_id: "1".to_owned(),
+            width: 16,
+            height: 12,
+            tags: Vec::new(),
+            kind: MediaKind::Image,
+            score: 0,
+            preview_url: None,
+            sample_url: None,
+            file_url: file_url.map(str::to_owned),
+            post_url: None,
+            rating: None,
+            file_size: None,
+            duration_ms: None,
+            created_at: None,
+            uploader: None,
+            source_url: None,
+            extension: ext.map(str::to_owned),
+            parent_id: None,
+            has_children: None,
+        }
+    }
+
+    #[test]
+    fn animated_extension_classification_covers_gif_webp_apng_avif_not_stills() {
+        for ext in ["gif", "GIF", ".webp", " WebP ", "apng", "avif"] {
+            assert!(is_animated_image_extension(ext), "{ext:?}");
+        }
+        for ext in ["png", "jpg", "jpeg", "mp4", "webm", "", "bin"] {
+            assert!(!is_animated_image_extension(ext), "{ext:?}");
+        }
+        assert_eq!(
+            AnimatedImageFormat::from_extension("webp"),
+            Some(AnimatedImageFormat::WebP)
+        );
+        assert_eq!(AnimatedImageFormat::WebP.label(), "WebP");
+        assert_eq!(AnimatedImageFormat::Apng.extension(), "png");
+        // png names no format by extension alone: still PNGs and APNGs share it.
+        assert_eq!(AnimatedImageFormat::from_extension("png"), None);
+    }
+
+    #[test]
+    fn post_animated_classification_uses_extension_then_any_media_url() {
+        // Reported extension wins, case-insensitively.
+        assert!(post_with(Some("WEBP"), None).is_animated_image());
+        assert!(post_with(Some("gif"), None).is_animated_image());
+        assert!(post_with(Some("apng"), None).is_animated_image());
+        // A `.webp` file URL under a query string counts even with no
+        // reported extension, as does a fragment-suffixed `.gif`.
+        assert!(
+            post_with(None, Some("https://cdn.example/a.webp?token=1")).is_animated_image()
+        );
+        assert!(post_with(None, Some("https://cdn.example/a.gif#t=1")).is_animated_image());
+        // A still-suffixed file URL with an animated preview still classifies
+        // animated (the first URL does not veto the rest).
+        let mut post = post_with(Some("jpg"), Some("https://cdn.example/a.jpg"));
+        post.preview_url = Some("https://cdn.example/a.webp".to_owned());
+        assert!(post.is_animated_image());
+        // PNG by extension is undecidable here, and stills never match.
+        assert!(!post_with(Some("png"), Some("https://cdn.example/a.png")).is_animated_image());
+        assert!(!post_with(Some("jpg"), Some("https://cdn.example/a.jpg")).is_animated_image());
+        // Videos never classify as animated images.
+        let mut video = post_with(Some("webp"), Some("https://cdn.example/a.webp"));
+        video.kind = MediaKind::Video;
+        assert!(!video.is_animated_image());
+    }
+
+    #[test]
+    fn animated_sniff_reads_the_container_markers() {
+        // GIF: looping extension present vs absent.
+        let animated_gif = b"GIF89a\x10\x00\x0c\x00\x81\x00\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x21\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00";
+        assert_eq!(
+            sniff_animated_image_format(animated_gif),
+            Some(AnimatedImageFormat::Gif)
+        );
+        let still_gif = b"GIF89a\x10\x00\x0c\x00\x81\x00\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x21\xf9\x04\x00\x0a\x00\x00\x00";
+        assert_eq!(sniff_animated_image_format(still_gif), None);
+
+        // WebP: VP8X animation flag (0x02) and ANMF chunks.
+        let mut webp = b"RIFF\0\0\0\0WEBPVP8X".to_vec();
+        webp.extend([10, 0, 0, 0, 0x02, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            sniff_animated_image_format(&webp),
+            Some(AnimatedImageFormat::WebP)
+        );
+        // An ANMF chunk animates even without the flag byte.
+        let mut webp = b"RIFF\0\0\0\0WEBPANIM".to_vec();
+        webp.extend([6, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        webp.extend(b"ANMF");
+        webp.extend([0, 0, 0, 0]);
+        assert_eq!(
+            sniff_animated_image_format(&webp),
+            Some(AnimatedImageFormat::WebP)
+        );
+        // Still WebP: VP8 chunk and no animation markers.
+        let mut still = b"RIFF\0\0\0\0WEBPVP8 ".to_vec();
+        still.extend([4, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(sniff_animated_image_format(&still), None);
+        assert!(!sniff_animated_image(&still));
+
+        // APNG: acTL before IDAT with more than one frame.
+        let apng = |frames: u32| {
+            let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+            png.extend([0, 0, 0, 13]);
+            png.extend(b"IHDR");
+            png.extend([0; 13]);
+            png.extend([0, 0, 0, 0]);
+            png.extend([0, 0, 0, 8]);
+            png.extend(b"acTL");
+            png.extend(frames.to_be_bytes());
+            png.extend([0, 0, 0, 0]);
+            png.extend([0, 0, 0, 0]);
+            png.extend([0, 0, 0, 0]);
+            png.extend(b"IDAT");
+            png
+        };
+        assert_eq!(
+            sniff_animated_image_format(&apng(3)),
+            Some(AnimatedImageFormat::Apng)
+        );
+        assert_eq!(sniff_animated_image_format(&apng(1)), None, "acTL of 1 is a still");
+        // acTL after IDAT is not an APNG animation starter.
+        let mut late = b"\x89PNG\r\n\x1a\n".to_vec();
+        late.extend([0, 0, 0, 0]);
+        late.extend(b"IDAT");
+        late.extend([0, 0, 0, 8]);
+        late.extend(b"acTL");
+        late.extend(3u32.to_be_bytes());
+        assert_eq!(sniff_animated_image_format(&late), None);
+
+        // Animated AVIF brand; still AVIF and garbage match nothing.
+        let mut avis = vec![0u8; 4];
+        avis.extend(b"ftyp");
+        avis.extend(b"avis");
+        assert_eq!(
+            sniff_animated_image_format(&avis),
+            Some(AnimatedImageFormat::Avif)
+        );
+        let mut avif = vec![0u8; 4];
+        avif.extend(b"ftyp");
+        avif.extend(b"avif");
+        assert_eq!(sniff_animated_image_format(&avif), None);
+        assert_eq!(sniff_animated_image_format(b"definitely not an image"), None);
+        assert_eq!(sniff_animated_image_format(&[]), None);
+        assert_eq!(sniff_animated_image_format(b"GIF89a"), None);
     }
 
     #[test]

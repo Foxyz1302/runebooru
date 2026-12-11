@@ -9,6 +9,7 @@ use leafbooru_core::models::PostId;
 use rune::tok;
 use rune::{El, Image, ImageCache, VirtualItems, Waker, el};
 
+use crate::detail::media::GRID_ANIMATED_STREAM_BYTES;
 use crate::grid::drag::DragScroll;
 use crate::grid::layout::{self, Band};
 use crate::grid::tile::{Tile, TileState};
@@ -134,12 +135,31 @@ impl GridItems {
         if let Some(image) = self.images.borrow().get(&tile.id).cloned() {
             return Some(image);
         }
-        let image = self.cache.file_scaled_with_limits(
-            path,
-            self.tile_width.get(),
-            self.scale.get(),
-            crate::detail::media::detail_source_limits(),
-        );
+        // Animated-classified tiles decode through Rune's scaled-animation
+        // path: plain `file_scaled` keeps frame 0 only, while opting into
+        // streaming over the grid budget keeps the motion (eager for small
+        // thumb animations, streamed for large ones) in the mounted band.
+        // A still preview under an animated classification decodes as a
+        // still either way. The poll frame pump wakes on the decoded
+        // image's own `is_animated()`. Both paths carry the raised source
+        // budget so an oversized thumb-fallback source downscales instead
+        // of failing.
+        let image = if tile.animated {
+            self.cache.file_scaled_with_limits(
+                path,
+                self.tile_width.get(),
+                self.scale.get(),
+                crate::detail::media::detail_source_limits()
+                    .with_stream_animations_over(GRID_ANIMATED_STREAM_BYTES),
+            )
+        } else {
+            self.cache.file_scaled_with_limits(
+                path,
+                self.tile_width.get(),
+                self.scale.get(),
+                crate::detail::media::detail_source_limits(),
+            )
+        };
         self.images.borrow_mut().insert(tile.id, image.clone());
         let mut lru = self.lru.borrow_mut();
         if let Some(position) = lru.iter().position(|id| *id == tile.id) {
