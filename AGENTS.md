@@ -78,7 +78,7 @@ Source-only repo for now; no releases yet.
 
 ## Commands
 
-- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (438; +9 `leaf-pasteboard`, +4 `leaf-ui`; clone merge netted −9 vs 440 before this batch. Core via `core/Cargo.toml`, its `avif_media_decodes_for_ui_shells` fails pre-existing under the rune workspace's `default-features = false` core build, unrelated). Opt-in `--features profile` adds frame-profile logging (default off; +3 collector tests, +3 ignored manual harnesses).
+- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (439; +9 `leaf-pasteboard`, +4 `leaf-ui`; clone merge netted −9 vs 440 before this batch. Core via `core/Cargo.toml`, its `avif_media_decodes_for_ui_shells` fails pre-existing under the rune workspace's `default-features = false` core build, unrelated). Opt-in `--features profile` adds frame-profile logging (default off; +3 collector tests, +3 ignored manual harnesses).
 - Compiler cache: `kache` via `rustc-wrapper` in `~/.cargo/config.toml`
   (machine-global, wrapper line only — do not run `kache init`: no fish
   shims, daemon, or auto-delete wanted). Content-addressed store with
@@ -348,16 +348,26 @@ Source-only repo for now; no releases yet.
 - Debug HUD (`settings.perf_hud`, `view::hud_overlay` on grid and detail):
   frame graph + p50/p95 line plus thumb stats, or two video lines while
   playing (`VideoSession::stats_lines`: line 1 codec · hwdec · src→render,
-  line 2 measured fps · vo drops · decoder drops · pushes; the overlay
-  widens to 360 pt in video mode, `hud_video_width`). The fps is the
-  app-measured presented rate (desktop `frame_seq`, Android bridge pushes,
-  over wall time — `PresentedRate`), NOT mpv `estimated-vf-fps`, which reads
-  the source rate straight through stalls; `display-fps` is unavailable
-  under the software renderer and `vo-drop-frame-count`/`frame-count` do
-  not exist in this libmpv build (pinned against the fixture in
-  `worker::tests::hud_stat_properties_exist_with_the_expected_types`): the
-  drop counters are INT64 `frame-drop-count` + `decoder-frame-drop-count`,
-  per session. mpv's codec string is verbose (`H.264 / AVC / …`) and is
+  line 2 `{presented:.1}/{source:.0} fps` · vo drops · decoder drops ·
+  pushes; the overlay widens to 366 pt in video mode, `hud_video_width` —
+  widen the box for readability, never drop HUD fields instead; the
+  worst-case pair line draws unelided at 390 pt, PaintTextRun-asserted in
+  `hud_video_lines_fit_a_phone_width_window`). The presented side is the
+  app-measured rate (desktop `frame_seq`, Android bridge pushes, over
+  wall time — `PresentedRate`), which falls toward 0 through a stall;
+  the source side is mpv `estimated-vf-fps` (DOUBLE, 24.0 on the fixture;
+  the decoded stream's rate) with `container-fps` (also DOUBLE 24.0) as
+  fallback and the last known rate held across starved samples
+  (`SourceRate` — `?` only when never read), so a stall reads
+  presented→0 against a steady source instead of flickering. There is
+  no bare `fps` property in this libmpv build; `display-fps` is
+  unavailable under the software renderer and
+  `vo-drop-frame-count`/`frame-count` do not exist (all pinned against
+  the fixture in `worker::tests::hud_stat_properties_exist_with_the_expected_types`;
+  note mpv coerces INT64↔DOUBLE reads, so the FLAG read is the type
+  discriminator for DOUBLE properties, unlike `paused-for-cache` where
+  INT64 is rejected): the drop counters are INT64 `frame-drop-count` +
+  `decoder-frame-drop-count`, per session. mpv's codec string is verbose (`H.264 / AVC / …`) and is
   shortened to its first segment. Desktop samples come from
   `App::on_frame_encoded`; the
   Android host never fires it, so poll intervals are sampled instead

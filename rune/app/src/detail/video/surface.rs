@@ -10,7 +10,7 @@ use std::time::Instant;
 use mpv_engine::Engine;
 use rune::{NativeSurface, Pixels, Waker};
 
-use super::{PresentedRate, VideoSource, VideoStats, format_stats_lines};
+use super::{PresentedRate, SourceRate, VideoSource, VideoStats, format_stats_lines};
 use crate::util::env::detail_log;
 
 pub struct VideoSession {
@@ -40,6 +40,9 @@ pub struct VideoSession {
     push_baseline: u64,
     /// App-measured presented rate for the HUD (see `PresentedRate`).
     presented_rate: PresentedRate,
+    /// Last-known source rate for the HUD's presented/source pair
+    /// (see `SourceRate`).
+    source_rate: SourceRate,
 }
 
 impl VideoSession {
@@ -166,6 +169,7 @@ impl VideoSession {
                 leafbooru_video_android::pushed_frames(),
                 Instant::now(),
             ),
+            source_rate: SourceRate::new(),
         })
     }
 
@@ -263,16 +267,21 @@ impl VideoSession {
     }
 
     /// Two-line playback stats for the debug HUD (read at poll cadence).
-    /// The fps is the app-measured presented rate (native-surface pushes
-    /// over wall time), not mpv's `estimated-vf-fps`, which describes the
-    /// decoded stream and would keep reading the source rate through a
-    /// stall. Drop counters are mpv's per-session INT64
+    /// Line 2 leads with the presented/source fps pair: the presented
+    /// side is the app-measured rate (native-surface pushes over wall
+    /// time), which falls toward 0 through a stall, and the source side
+    /// is mpv's `estimated-vf-fps` (decoded-stream rate, kept last-known
+    /// via `SourceRate` when a stall starves it) with `container-fps` as
+    /// the fallback. Drop counters are mpv's per-session INT64
     /// `frame-drop-count` (vo) and `decoder-frame-drop-count` (decoder).
     /// Pushes are this session's delta of the process-global bridge
     /// counter.
     pub fn stats_lines(&mut self) -> VideoStats {
         let presented = leafbooru_video_android::pushed_frames();
         let presented_fps = self.presented_rate.sample(presented, Instant::now());
+        let estimated = self.engine.get_property::<f64>("estimated-vf-fps").ok();
+        let container = self.engine.get_property::<f64>("container-fps").ok();
+        let source_fps = self.source_rate.sample(estimated, container);
         let vo_drops = self
             .engine
             .get_property::<i64>("frame-drop-count")
@@ -299,6 +308,7 @@ impl VideoSession {
             self.size,
             self.surface_size,
             presented_fps,
+            source_fps,
             vo_drops,
             decoder_drops,
             presented.wrapping_sub(self.push_baseline),

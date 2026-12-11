@@ -35,8 +35,9 @@ pub use size::{MAX_RENDER_HEIGHT, MAX_RENDER_WIDTH, fit_render_size};
 use std::time::Instant;
 
 /// Two-line debug-HUD video stats. Line 1 is what the stream/engine is;
-/// line 2 is what the user actually got: the app-measured presented rate
-/// plus mpv's own drop counters for this session.
+/// line 2 is what the user actually got against what the stream should
+/// be: the `{presented}/{source} fps` pair (app-measured presented rate
+/// over mpv's source rate) plus mpv's own drop counters for this session.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VideoStats {
     pub line1: String,
@@ -68,13 +69,19 @@ pub fn short_codec(codec: &str) -> String {
 /// Format the two HUD lines from one stats sample. Kept pure so the
 /// no-truncation budget is unit-testable without mpv: at the HUD's 12 pt
 /// font the lines must stay well under the video-mode overlay's inner
-/// width (360 pt box − 16 pt padding) on a 390 pt phone.
+/// width (366 pt box − 16 pt padding) on a 390 pt phone. Line 2 leads
+/// with the presented/source fps pair (`{presented:.1}/{source:.0} fps`):
+/// the owner reads what the user actually got against what the stream
+/// should be (a stall drops presented toward 0 while source stays), so
+/// both rates show — dropping a field for width is not the fix, the
+/// box widens / the font budget is re-measured instead.
 pub fn format_stats_lines(
     codec: &str,
     hwdec: &str,
     source_size: (u32, u32),
     render_size: (u32, u32),
     presented_fps: f64,
+    source_fps: Option<f64>,
     vo_drops: i64,
     decoder_drops: i64,
     pushes: u64,
@@ -92,11 +99,19 @@ pub fn format_stats_lines(
             source_size.0, source_size.1, render_size.0, render_size.1
         )
     };
+    let presented = if presented_fps.is_finite() {
+        presented_fps.max(0.0)
+    } else {
+        0.0
+    };
+    let source = match source_fps {
+        Some(v) if v.is_finite() && v > 0.0 => format!("{v:.0}"),
+        _ => "?".to_owned(),
+    };
     VideoStats {
         line1: format!("{} · {hwdec} · {sizes}", short_codec(codec)),
         line2: format!(
-            "{:.0} fps · vo {} · dec {} · push {pushes}",
-            presented_fps.max(0.0),
+            "{presented:.1}/{source} fps · vo {} · dec {} · push {pushes}",
             vo_drops.max(0),
             decoder_drops.max(0),
         ),
@@ -166,6 +181,49 @@ impl PresentedRate {
     }
 }
 
+/// Pick the source rate from one sample's readings: mpv's
+/// `estimated-vf-fps` (the decoded stream's rate, 24.0 on the fixture)
+/// wins; the container's `container-fps` is the fallback (there is no
+/// bare `fps` property in this libmpv — not in `--list-properties`, and
+/// the pin test asserts the read fails). Zero/NaN/absurd readings count
+/// as unavailable: `estimated-vf-fps` reads 0.0 before the filter graph
+/// exists, and a stall can starve it — the caller keeps the last known
+/// rate instead of flickering to `?`.
+pub fn pick_source_fps(estimated: Option<f64>, container: Option<f64>) -> Option<f64> {
+    [estimated, container]
+        .into_iter()
+        .flatten()
+        .find(|v| v.is_finite() && *v > 0.0 && *v <= 1000.0)
+}
+
+/// Last-known source rate for the HUD's presented/source pair. Sampled
+/// alongside `PresentedRate` at the HUD cadence; a sample where neither
+/// mpv reading lands keeps the previous value, so a stall shows
+/// presented → 0 against a steady source instead of `?`. Only a session
+/// that never read a rate formats as `?`.
+#[derive(Clone, Debug, Default)]
+pub struct SourceRate {
+    fps: Option<f64>,
+}
+
+impl SourceRate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Fold one pair of mpv readings; returns the rate to show.
+    pub fn sample(&mut self, estimated: Option<f64>, container: Option<f64>) -> Option<f64> {
+        if let Some(v) = pick_source_fps(estimated, container) {
+            self.fps = Some(v);
+        }
+        self.fps
+    }
+
+    pub fn fps(&self) -> Option<f64> {
+        self.fps
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -183,25 +241,32 @@ mod tests {
 
     #[test]
     fn stats_lines_fit_the_phone_hud_budget() {
-        // Worst realistic sample: longest hwdec name, 4K→1080p, five-digit
-        // drop counters and push counts. 12 pt sans averages well under
-        // 7.5 pt/char for this alphabet; the budget asserts that bound
-        // against the video-mode overlay inner width (360 − 16 padding).
+        // Worst realistic sample: longest hwdec name, 4K→1080p, a 120 fps
+        // presented/source pair, five-digit drop counters and push counts.
+        // The 7.0 pt/char bound is the measured one: this exact pair of
+        // strings is drawn unelided at 390 pt in
+        // `hud_video_lines_fit_a_phone_width_window` (PaintTextRun
+        // `display` asserts), against the video-mode overlay inner width
+        // (366 − 16 padding).
         let stats = format_stats_lines(
             "H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10",
             "mediacodec-copy",
             (3840, 2160),
             (1920, 1080),
-            24.0,
+            120.0,
+            Some(120.0),
             12345,
             6789,
             123456,
         );
         assert_eq!(stats.line1, "H.264 · mediacodec-copy · 3840x2160→1920x1080");
-        assert_eq!(stats.line2, "24 fps · vo 12345 · dec 6789 · push 123456");
+        assert_eq!(
+            stats.line2,
+            "120.0/120 fps · vo 12345 · dec 6789 · push 123456"
+        );
         for line in [&stats.line1, &stats.line2] {
             assert!(
-                line.chars().count() as f32 * 7.5 <= 360.0 - 16.0,
+                line.chars().count() as f32 * 7.0 <= 366.0 - 16.0,
                 "line overflows the video HUD at 390 pt: {line:?}"
             );
         }
@@ -209,9 +274,61 @@ mod tests {
 
     #[test]
     fn stats_lines_collapse_equal_sizes_and_sw_hwdec() {
-        let stats = format_stats_lines("vp9", "no", (640, 360), (640, 360), 0.0, -3, 0, 7);
+        let stats = format_stats_lines(
+            "vp9",
+            "no",
+            (640, 360),
+            (640, 360),
+            0.0,
+            Some(24.0),
+            -3,
+            0,
+            7,
+        );
         assert_eq!(stats.line1, "vp9 · sw · 640x360");
-        assert_eq!(stats.line2, "0 fps · vo 0 · dec 0 · push 7");
+        assert_eq!(stats.line2, "0.0/24 fps · vo 0 · dec 0 · push 7");
+        // A session that never read a source rate shows `?`, and a
+        // stalled presented rate reads 0.0 against the steady source.
+        let stats = format_stats_lines("vp9", "no", (640, 360), (640, 360), 0.0, None, 0, 0, 7);
+        assert_eq!(stats.line2, "0.0/? fps · vo 0 · dec 0 · push 7");
+        let stats = format_stats_lines(
+            "vp9",
+            "no",
+            (640, 360),
+            (640, 360),
+            0.04,
+            Some(23.976),
+            1,
+            2,
+            7,
+        );
+        assert_eq!(stats.line2, "0.0/24 fps · vo 1 · dec 2 · push 7");
+    }
+
+    #[test]
+    fn source_rate_prefers_estimated_holds_last_known() {
+        // The decoded-stream estimate wins over the container rate.
+        assert_eq!(pick_source_fps(Some(23.976), Some(24.0)), Some(23.976));
+        // A 0.0 estimate (no filter graph yet) falls through to the
+        // container rate instead of showing 0.
+        assert_eq!(pick_source_fps(Some(0.0), Some(24.0)), Some(24.0));
+        assert_eq!(pick_source_fps(None, Some(60.0)), Some(60.0));
+        assert_eq!(pick_source_fps(Some(f64::NAN), Some(30.0)), Some(30.0));
+        assert_eq!(pick_source_fps(Some(0.0), None), None);
+        assert_eq!(pick_source_fps(None, None), None);
+        assert_eq!(pick_source_fps(Some(5000.0), None), None);
+
+        let mut rate = SourceRate::new();
+        assert_eq!(rate.fps(), None);
+        assert_eq!(rate.sample(None, None), None);
+        assert_eq!(rate.sample(Some(24.0), Some(24.0)), Some(24.0));
+        // A stall starves both readings: the last known rate stands, so
+        // the HUD pair reads presented→0 against a steady source.
+        assert_eq!(rate.sample(None, None), Some(24.0));
+        assert_eq!(rate.sample(Some(0.0), None), Some(24.0));
+        // A fresh reading replaces it.
+        assert_eq!(rate.sample(Some(60.0), None), Some(60.0));
+        assert_eq!(rate.fps(), Some(60.0));
     }
 
     #[test]
