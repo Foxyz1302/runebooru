@@ -1,9 +1,9 @@
 //! Detail chrome: back, counter, pager arrows, tags button and video controls.
 
 use rune::tok::{self, type_};
-use rune::{Curve, Drag, Easing, El, Phase, Transition, Tx, el, row, text};
+use rune::{Curve, Drag, Easing, El, Phase, Transition, Tx, col, el, row, text};
 
-use crate::state::{Shell, VideoState};
+use crate::state::{DigitRoll, Shell, VideoState};
 use crate::view::controls::{action_chip, icon_chip, icon_text, icon_text_chip, icons};
 
 const EDGE: f32 = 12.0;
@@ -38,6 +38,96 @@ fn seek_extents(position: f64, buffered: f64, duration: f64) -> (f32, f32, f32) 
     let played = (position / duration).clamp(0.0, 1.0) as f32;
     let cached = (buffered / duration).clamp(played as f64, 1.0) as f32;
     (played, (cached - played).max(0.0), (1.0 - cached).max(0.0))
+}
+
+/// One odometer digit cell: a clipped, line-height window over a column
+/// of glyphs ordered `9, 0..9, 0`, shifted by the roll's continuous
+/// position so ±1 steps (including the 9→0 carry and 0→9 borrow) roll
+/// through the duplicate end rows. Blank leading places render a plain
+/// space at mono advance width, matching the old padded text. The mono
+/// family keeps every digit (and the blank) the same advance width in
+/// every state, so columns never jitter horizontally.
+fn digit_cell(roll: &DigitRoll, key: String, theme: &tok::Theme) -> El {
+    let font = type_::MONO_CAPTION.mono();
+    let height = type_::MONO_CAPTION.line_px();
+    match roll.digit {
+        None => el()
+            .key(key)
+            .h(height)
+            .center()
+            .a11y_hidden()
+            .child(text(" ").font(font).color(theme.text_secondary)),
+        Some(_) => {
+            let mut column = col().offset(0.0, -(roll.pos + 1.0) * height);
+            for digit in [9u8, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0] {
+                column = column.child(
+                    el().h(height)
+                        .center()
+                        .a11y_hidden()
+                        .child(
+                            text(digit.to_string())
+                                .font(font)
+                                .color(theme.text_secondary),
+                        ),
+                );
+            }
+            el().key(key)
+                .h(height)
+                .clip_soft(0.0)
+                .a11y_hidden()
+                .child(column)
+        }
+    }
+}
+
+/// One side (elapsed or total) of the rolling time label: integer digit
+/// cells most-significant first, the point, then the tenths cell. Place
+/// indices run from the right (1 = ones … 0 = tenths) so cells keep
+/// their identity when a new leading place appears at 10/100/… seconds.
+fn time_side(rolls: &[DigitRoll], prefix: &str, theme: &tok::Theme) -> El {
+    let font = type_::MONO_CAPTION.mono();
+    // At least three integer places, matching the old `{:5.1}` padding,
+    // so the label width is stable until a fourth place really appears.
+    let top = (1..rolls.len())
+        .rev()
+        .find(|&index| rolls[index].digit.is_some())
+        .unwrap_or(1)
+        .max(3)
+        .min(rolls.len() - 1);
+    let mut side = row().key(prefix.to_owned()).gap(0.0).items_center();
+    for index in (1..=top).rev() {
+        side = side.child(digit_cell(
+            &rolls[index],
+            format!("{prefix}-{index}"),
+            theme,
+        ));
+    }
+    side = side.child(
+        text(".")
+            .key(format!("{prefix}-point"))
+            .font(font)
+            .color(theme.text_secondary),
+    );
+    side = side.child(digit_cell(&rolls[0], format!("{prefix}-0"), theme));
+    side
+}
+
+fn video_time_label(shell: &Shell, theme: &tok::Theme) -> El {
+    row()
+        .key("video-time")
+        .gap(0.0)
+        .items_center()
+        .child(time_side(
+            &shell.detail.elapsed_rolls,
+            "video-time-elapsed",
+            theme,
+        ))
+        .child(
+            text(" / ")
+                .font(type_::MONO_CAPTION.mono())
+                .color(theme.text_secondary),
+        )
+        .child(time_side(&shell.detail.total_rolls, "video-time-total", theme))
 }
 
 fn speed_label(speed: f64) -> String {
@@ -203,11 +293,6 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
             .video_display_position(shell.ui.now)
             .clamp(0.0, duration.max(0.0));
         let has_session = shell.detail.video.is_some();
-        let time_label = if shell.detail.video_ui_text.is_empty() {
-            format!("{position:5.1} / {duration:5.1}")
-        } else {
-            shell.detail.video_ui_text.clone()
-        };
         let status = if let VideoState::Failed { message } = state {
             shell
                 .detail
@@ -353,11 +438,8 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
                         theme,
                         |s: &mut Shell| s.replay_video(),
                     ));
-                    controls = controls.child(
-                        text(time_label)
-                            .font(type_::MONO_CAPTION)
-                            .color(theme.text_secondary),
-                    );
+                    controls =
+                        controls.child(video_time_label(shell, theme));
                 }
                 VideoState::Playing | VideoState::Paused if has_session => {
                     let paused = matches!(state, VideoState::Paused);
@@ -403,11 +485,7 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
                             |s| s.toggle_video_mute(),
                         ));
                     if !shell.detail.buffering {
-                        controls = controls.child(
-                            text(time_label)
-                                .font(type_::MONO_CAPTION)
-                                .color(theme.text_secondary),
-                        );
+                        controls = controls.child(video_time_label(shell, theme));
                     }
                 }
                 _ => {}
@@ -689,6 +767,33 @@ mod tests {
         assert!(find_a11y(&tree, "video-seek").is_none());
         let status = find_a11y(&tree, "video-status").expect("status label");
         assert_eq!(status["name"], "failed · video playback failed");
+    }
+
+    #[test]
+    fn video_time_label_renders_digit_cells_for_each_place() {
+        // Ended renders the label without a session (playing/paused gate
+        // theirs on a live session).
+        let (mut rt, _tree) = video_shell("video-time-cells", VideoState::Ended);
+        rt.update(|shell, _tx| {
+            shell.detail.video_shown_position = 1.0;
+            shell.refresh_time_digits(10.0);
+        });
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        for key in [
+            "video-time-elapsed-1",
+            "video-time-elapsed-2",
+            "video-time-elapsed-3",
+            "video-time-elapsed-0",
+            "video-time-total-1",
+            "video-time-total-0",
+        ] {
+            assert!(rt.find(key).is_some(), "digit cell {key} is mounted");
+        }
+        assert!(
+            rt.find("video-time-elapsed-4").is_none(),
+            "no fourth integer place at 1.0 s"
+        );
     }
 
     #[test]

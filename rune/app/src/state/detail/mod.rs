@@ -22,6 +22,27 @@ use super::Shell;
 
 pub(crate) use video::VideoState;
 
+/// Digit places tracked by the rolling time label: index 0 is tenths,
+/// 1 is ones, then tens/hundreds/... — 8 places cover any real runtime.
+pub(crate) const TIME_ROLL_PLACES: usize = 8;
+
+/// One odometer digit cell of the video time label. `pos` is the column's
+/// continuous digit position (resting values are whole digits; a roll
+/// animates `from → target`, which may be -1 or 10 across a 9↔0 wrap —
+/// the view's column has duplicate 9/0 rows at both ends for exactly
+/// that). `digit` is the place's current digit (`None` = blank leading
+/// place). Rolls are ticked manually in poll like the pager, so they
+/// play identically in instant poll commits.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct DigitRoll {
+    pub(crate) pos: f32,
+    pub(crate) from: f32,
+    pub(crate) target: f32,
+    pub(crate) start: f64,
+    pub(crate) active: bool,
+    pub(crate) digit: Option<u8>,
+}
+
 /// Transient double-tap feedback shown over a video post.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DetailFeedback {
@@ -85,6 +106,10 @@ pub(crate) struct DetailState {
     /// on every video-frame wake, so the 50 ms display cadence is gated
     /// on this instead of rebuilding the view per frame.
     pub(crate) video_display_tick_at: f64,
+    /// Per-place roll state for the elapsed and total time-label digits;
+    /// refreshed from the shown position/duration whenever either moves.
+    pub(crate) elapsed_rolls: [DigitRoll; TIME_ROLL_PLACES],
+    pub(crate) total_rolls: [DigitRoll; TIME_ROLL_PLACES],
     pub(crate) video_duration: f64,
     /// Cached extent in seconds (0 when a local file has no cache).
     pub(crate) video_buffered: f64,
@@ -189,6 +214,8 @@ impl Default for DetailState {
             video_shown_position: 0.0,
             video_scrubbing: false,
             video_display_tick_at: 0.0,
+            elapsed_rolls: [DigitRoll::default(); TIME_ROLL_PLACES],
+            total_rolls: [DigitRoll::default(); TIME_ROLL_PLACES],
             video_duration: 0.0,
             video_buffered: 0.0,
             video_speed: 1.0,

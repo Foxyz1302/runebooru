@@ -46,6 +46,118 @@ pub(crate) enum VideoState {
     Failed { message: String },
 }
 
+/// Duration of one odometer digit roll in the time label.
+const TIME_ROLL_SECS: f64 = 0.18;
+
+/// Decompose a seconds value into time-label digit places for the rolling
+/// readout: index 0 is tenths, 1 is ones, 2 is tens, and so on. Leading
+/// integer places above the most significant nonzero digit are blank
+/// (`None`), matching the old space-padded `{:5.1}` rendering — ones is
+/// always present, even for 0. Returns the places and how many of them
+/// (from index 0) the value occupies.
+fn decompose_time_places(
+    value: f64,
+    min_int_places: usize,
+) -> ([Option<u8>; super::TIME_ROLL_PLACES], usize) {
+    let value = if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        0.0
+    };
+    let total_tenths = (value * 10.0).round() as i64;
+    let int_part = total_tenths / 10;
+    let mut needed = 1usize;
+    let mut rest = int_part;
+    while rest >= 10 {
+        needed += 1;
+        rest /= 10;
+    }
+    let int_places = needed
+        .max(min_int_places)
+        .min(super::TIME_ROLL_PLACES - 1);
+    let mut places = [None; super::TIME_ROLL_PLACES];
+    places[0] = Some((total_tenths % 10) as u8);
+    let mut pow: i64 = 1;
+    for place in places.iter_mut().skip(1).take(int_places) {
+        let digit = ((int_part / pow) % 10) as u8;
+        *place = if int_part < pow && pow > 1 { None } else { Some(digit) };
+        pow *= 10;
+    }
+    (places, int_places + 1)
+}
+
+/// Fold freshly decomposed digits into one side's roll cells. A place
+/// rolls only on a single-step change with the shortest signed delta
+/// (±1 — so 9→0 carries forward and 0→9 rolls back one), except the
+/// tenths place, which changes every 100 ms under extrapolation and
+/// would roll perpetually: it (and every multi-step jump, blank
+/// crossing, scrub, hidden or reduced-motion refresh) snaps instantly.
+fn update_digit_places(
+    rolls: &mut [super::DigitRoll; super::TIME_ROLL_PLACES],
+    places: &[Option<u8>; super::TIME_ROLL_PLACES],
+    allow_roll: bool,
+    now: f64,
+) {
+    for (index, roll) in rolls.iter_mut().enumerate() {
+        let new_digit = places[index];
+        if roll.digit == new_digit {
+            continue;
+        }
+        let delta = match (roll.digit, new_digit) {
+            (Some(a), Some(b)) => {
+                let forward = (i32::from(b) - i32::from(a)).rem_euclid(10);
+                if forward > 5 {
+                    forward - 10
+                } else {
+                    forward
+                }
+            }
+            _ => 0,
+        };
+        if allow_roll && index != 0 && delta.abs() == 1 {
+            let mut base = roll.pos % 10.0;
+            if base < 0.0 {
+                base += 10.0;
+            }
+            roll.from = base;
+            roll.pos = base;
+            roll.target = base + delta as f32;
+            roll.start = now;
+            roll.active = true;
+        } else {
+            roll.pos = new_digit.map_or(0.0, |digit| digit as f32);
+            roll.from = roll.pos;
+            roll.target = roll.pos;
+            roll.active = false;
+        }
+        roll.digit = new_digit;
+    }
+}
+
+/// Advance every active roll toward its target with an ease-out cubic.
+/// Returns whether any roll was active (poll must then report a change
+/// and keep waking until they settle).
+fn tick_digit_rolls(
+    rolls: &mut [super::DigitRoll; super::TIME_ROLL_PLACES],
+    now: f64,
+) -> bool {
+    let mut any = false;
+    for roll in rolls.iter_mut() {
+        if !roll.active {
+            continue;
+        }
+        any = true;
+        let t = ((now - roll.start) / TIME_ROLL_SECS).clamp(0.0, 1.0);
+        let ease = (1.0 - (1.0 - t).powi(3)) as f32;
+        roll.pos = roll.from + (roll.target - roll.from) * ease;
+        if t >= 1.0 {
+            roll.active = false;
+            roll.pos = roll.target;
+        }
+    }
+    any
+}
+
 /// Engine/render errors go through here before they reach the UI. Never keep
 /// the URL, headers, local path or mpv message: those leak credentials and the
 /// cache layout.
@@ -80,6 +192,7 @@ impl Shell {
         self.detail.chrome_toggle_fired = None;
         self.detail.chrome_tap_suppressed = false;
         self.detail.feedback = None;
+        self.clear_time_digit_rolls();
         self.detail.video_stats.clear();
         if self.detail.video_fullscreen {
             self.detail.video_fullscreen = false;
@@ -167,6 +280,7 @@ impl Shell {
         self.detail.video_buffered = 0.0;
         self.detail.video_speed = 1.0;
         self.detail.video_sampled_at = 0.0;
+        self.clear_time_digit_rolls();
         // `ui.now` can still be 0 on the first frame; the timeout only needs a
         // non-zero anchor.
         self.detail.video_wait_started = self.ui.now.max(1e-6);
@@ -263,6 +377,7 @@ impl Shell {
                 self.detail.video_shown_position = 0.0;
                 self.detail.video_duration = 0.0;
                 self.detail.video_ui_text.clear();
+                self.refresh_time_digits(self.ui.now);
                 self.arm_chrome_deadline_if_visible();
                 self.set_detail_video_target();
                 true
@@ -578,6 +693,7 @@ impl Shell {
             }
             let text = format!("{target:5.1} / {duration:5.1}");
             self.detail.video_ui_text = text;
+            self.refresh_time_digits(self.ui.now);
         }
         self.arm_chrome_deadline_if_visible();
     }
@@ -605,6 +721,7 @@ impl Shell {
         self.detail.video_shown_position = 0.0;
         self.detail.video_sampled_at = self.ui.now;
         self.detail.video_ui_text = format!("{:5.1} / {duration:5.1}", 0.0);
+        self.refresh_time_digits(self.ui.now);
         self.arm_chrome_deadline_if_visible();
     }
 
@@ -682,6 +799,40 @@ impl Shell {
         self.detail.video_position = shown;
         self.detail.video_shown_position = shown;
         self.detail.video_sampled_at = now;
+        self.refresh_time_digits(now);
+    }
+
+    /// Whether time digits may roll right now: chrome on screen (a roll
+    /// nobody can see only wastes wakes), not scrubbing (digits must
+    /// track the finger exactly), and motion allowed.
+    fn time_roll_allowed(&self) -> bool {
+        self.detail.chrome_visible
+            && !self.detail.video_scrubbing
+            && !self.ui.reduced_motion.get()
+    }
+
+    /// Re-decompose the shown position and duration into the time
+    /// label's digit rolls at `now`. Called wherever the shown
+    /// position or duration moves (samples, display ticks, seeks,
+    /// freezes, load, end); places that did not change are untouched.
+    pub(crate) fn refresh_time_digits(&mut self, now: f64) {
+        let allow_roll = self.time_roll_allowed();
+        let (elapsed, _) = decompose_time_places(self.detail.video_shown_position, 3);
+        let (total, _) = decompose_time_places(self.detail.video_duration, 3);
+        update_digit_places(&mut self.detail.elapsed_rolls, &elapsed, allow_roll, now);
+        update_digit_places(&mut self.detail.total_rolls, &total, allow_roll, now);
+    }
+
+    /// Advance active digit rolls; true while any was animating.
+    pub(crate) fn tick_time_digit_rolls(&mut self, now: f64) -> bool {
+        let elapsed = tick_digit_rolls(&mut self.detail.elapsed_rolls, now);
+        let total = tick_digit_rolls(&mut self.detail.total_rolls, now);
+        elapsed || total
+    }
+
+    fn clear_time_digit_rolls(&mut self) {
+        self.detail.elapsed_rolls = [super::DigitRoll::default(); super::TIME_ROLL_PLACES];
+        self.detail.total_rolls = [super::DigitRoll::default(); super::TIME_ROLL_PLACES];
     }
 
     /// Poll while the detail page is up: attach frames, errors and the end of
@@ -720,6 +871,12 @@ impl Shell {
                     (expiry - now).clamp(0.01, DETAIL_FEEDBACK_SECS),
                 ));
             }
+        }
+        // Rolling time digits tick on the poll clock like the pager:
+        // frame-paced wakes for the ~0.18 s bursts only.
+        let rolls_animating = self.tick_time_digit_rolls(now);
+        if rolls_animating {
+            changed = true;
         }
         if let VideoState::Opening { request, id } = self.detail.video_state {
             let waited = self.detail.video_wait_started;
@@ -816,6 +973,7 @@ impl Shell {
                 self.detail.video_ui_text = text;
                 changed = true;
             }
+            self.refresh_time_digits(now);
         }
 
         if let Some((id, error)) = session_error {
@@ -831,6 +989,7 @@ impl Shell {
             self.detail.buffering = false;
             self.detail.chrome_visible = true;
             self.detail.chrome_deadline = None;
+            self.refresh_time_digits(now);
             changed = true;
         }
 
@@ -857,6 +1016,7 @@ impl Shell {
             if text != self.detail.video_ui_text {
                 self.detail.video_ui_text = text;
             }
+            self.refresh_time_digits(now);
             changed = true;
         }
 
@@ -890,6 +1050,9 @@ impl Shell {
         }
         if display_active {
             arm_wake(Duration::from_millis(VIDEO_DISPLAY_TICK_MS));
+        }
+        if rolls_animating {
+            arm_wake(Duration::ZERO);
         }
         if let Some(due) = wake {
             tx.wake_after(due);
@@ -1279,6 +1442,145 @@ mod tests {
             "shown stays put while hidden, got {}",
             shell.detail.video_shown_position
         );
+    }
+
+    #[test]
+    fn decompose_time_places_blanks_leading_places_like_the_old_format() {
+        let (places, len) = decompose_time_places(3.4, 3);
+        assert_eq!(len, 4);
+        assert_eq!(places[0], Some(4), "tenths");
+        assert_eq!(places[1], Some(3), "ones");
+        assert_eq!(places[2], None, "tens blank");
+        assert_eq!(places[3], None, "hundreds blank");
+
+        let (places, _) = decompose_time_places(0.0, 3);
+        assert_eq!(places[0], Some(0));
+        assert_eq!(places[1], Some(0), "ones is always present");
+        assert_eq!(places[2], None);
+
+        let (places, len) = decompose_time_places(12.3, 3);
+        assert_eq!(len, 4);
+        assert_eq!([places[0], places[1], places[2]], [Some(3), Some(2), Some(1)]);
+
+        let (places, _) = decompose_time_places(99.9, 3);
+        assert_eq!([places[0], places[1], places[2]], [Some(9), Some(9), Some(9)]);
+        let (places, len) = decompose_time_places(100.0, 3);
+        assert_eq!(len, 4, "tenths + three integer places at 100 s");
+        assert_eq!(
+            [places[0], places[1], places[2], places[3]],
+            [Some(0), Some(0), Some(0), Some(1)]
+        );
+
+        let (places, len) = decompose_time_places(3600.5, 3);
+        assert_eq!(len, 5, "tenths + four integer places at 3600 s");
+        assert_eq!(places[5], None, "beyond the value stays blank");
+        assert_eq!(
+            [places[0], places[1], places[2], places[3], places[4]],
+            [Some(5), Some(0), Some(0), Some(6), Some(3)]
+        );
+
+        let (places, _) = decompose_time_places(9.99, 3);
+        assert_eq!(
+            [places[0], places[1], places[2]],
+            [Some(0), Some(0), Some(1)],
+            "9.99 rounds to 10.0 with the carry"
+        );
+        let (places, _) = decompose_time_places(-3.0, 3);
+        assert_eq!([places[0], places[1]], [Some(0), Some(0)], "negatives clamp to 0");
+    }
+
+    #[test]
+    fn time_digits_roll_on_carry_and_snap_on_jumps() {
+        let mut shell = playing_shell("time-rolls");
+        shell.detail.video_duration = 60.0;
+        shell.detail.video_shown_position = 9.8;
+        shell.refresh_time_digits(100.0);
+        let ones = &shell.detail.elapsed_rolls[1];
+        assert_eq!(ones.digit, Some(9));
+        assert_eq!(ones.pos, 9.0);
+        assert!(!ones.active, "first decomposition snaps");
+
+        // 9.8 -> 10.0: ones carries 9->0 rolling forward through the
+        // duplicate 0 at position 10; tens appears by snap (blank->1);
+        // tenths 8->0 snaps (excluded from rolling).
+        shell.detail.video_shown_position = 10.0;
+        shell.refresh_time_digits(101.0);
+        let ones = &shell.detail.elapsed_rolls[1];
+        assert!(ones.active, "the carry rolls");
+        assert_eq!(ones.from, 9.0);
+        assert_eq!(ones.target, 10.0, "forward through the duplicate 0 row");
+        let tens = &shell.detail.elapsed_rolls[2];
+        assert_eq!(tens.digit, Some(1));
+        assert_eq!(tens.pos, 1.0);
+        assert!(!tens.active, "a blank place appearing snaps");
+        let tenths = &shell.detail.elapsed_rolls[0];
+        assert_eq!(tenths.digit, Some(0));
+        assert!(!tenths.active, "tenths never rolls");
+
+        assert!(shell.tick_time_digit_rolls(101.09), "mid-roll reports active");
+        let ones = &shell.detail.elapsed_rolls[1];
+        assert!(
+            (ones.pos - 9.875).abs() < 1e-4,
+            "ease-out cubic at t=0.5 is 0.875, got {}",
+            ones.pos
+        );
+        assert!(shell.tick_time_digit_rolls(101.18));
+        let ones = &shell.detail.elapsed_rolls[1];
+        assert!(!ones.active);
+        assert_eq!(ones.pos, 10.0, "settles on the duplicate 0 row");
+        assert!(
+            !shell.tick_time_digit_rolls(101.3),
+            "settled rolls stop reporting activity"
+        );
+
+        // 10.0 -> 9.9 (backward over the boundary): ones 0->9 rolls
+        // backward one step through the duplicate 9 row at position -1.
+        shell.detail.video_shown_position = 9.9;
+        shell.refresh_time_digits(102.0);
+        let ones = &shell.detail.elapsed_rolls[1];
+        assert!(ones.active);
+        assert_eq!(ones.from, 0.0, "resting duplicate 0 normalizes to 0");
+        assert_eq!(ones.target, -1.0);
+        assert!(shell.tick_time_digit_rolls(102.2));
+        assert_eq!(shell.detail.elapsed_rolls[1].pos, -1.0);
+
+        // Scrubbing snaps even a single-step change: digits track the
+        // finger exactly, with no roll lag.
+        shell.detail.video_scrubbing = true;
+        shell.detail.video_shown_position = 10.0;
+        shell.refresh_time_digits(103.0);
+        let ones = &shell.detail.elapsed_rolls[1];
+        assert!(!ones.active, "scrubbing snaps");
+        assert_eq!(ones.pos, 0.0);
+
+        // Reduced motion snaps too.
+        shell.detail.video_scrubbing = false;
+        shell.ui.reduced_motion.set(true);
+        shell.detail.video_shown_position = 11.0;
+        shell.refresh_time_digits(104.0);
+        let ones = &shell.detail.elapsed_rolls[1];
+        assert!(!ones.active, "reduced motion snaps");
+        assert_eq!(ones.pos, 1.0);
+    }
+
+    #[test]
+    fn time_digits_snap_when_duration_first_lands() {
+        let mut shell = playing_shell("time-total-load");
+        shell.detail.video_duration = 0.0;
+        shell.detail.video_shown_position = 0.0;
+        shell.refresh_time_digits(100.0);
+        assert_eq!(shell.detail.total_rolls[1].digit, Some(0));
+
+        shell.detail.video_duration = 45.5;
+        shell.refresh_time_digits(100.5);
+        let tens = &shell.detail.total_rolls[2];
+        assert_eq!(tens.digit, Some(4));
+        assert!(!tens.active, "the total appearing on load snaps, no roll");
+        assert_eq!(tens.pos, 4.0);
+        let ones = &shell.detail.total_rolls[1];
+        assert_eq!(ones.digit, Some(5));
+        assert!(!ones.active, "a multi-step total change snaps");
+        assert_eq!(ones.pos, 5.0);
     }
 
     #[test]
