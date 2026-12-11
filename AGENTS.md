@@ -76,7 +76,7 @@ Source-only repo for now; no releases yet.
 
 ## Commands
 
-<- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (253).
+<- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (255).
 - Compiler cache: `kache` via `rustc-wrapper` in `~/.cargo/config.toml`
   (machine-global, wrapper line only — do not run `kache init`: no fish
   shims, daemon, or auto-delete wanted). Content-addressed store with
@@ -150,9 +150,11 @@ Source-only repo for now; no releases yet.
   `chrome-decision`. Stamp deadlines from `Tx::clock()` — Android touch
   `Drag::time()` is platform uptime while poll runs on the runtime clock, and
   mixing epochs made Android taps never fire. Only explicit actions (tap, tags
-  button, mouse wheel, keys) reveal chrome: pan/pinch (Rune emits touch wheel
-  throughout a pinch — consume `ev.touch` silently), paging, seek/pause and
-  hover moves must not; desktop mouse-move no longer reveals. Video double-tap
+  button, wheel paging (shift/horizontal), keys) reveal chrome: wheel zoom is
+  inspection like a pinch and must stay silent (no reveal, no auto-hide
+  re-arm — clean view while inspecting); pan/pinch (Rune emits touch wheel
+  throughout a pinch — consume `ev.touch` silently), swipe paging, seek/pause
+  and hover moves must not; desktop mouse-move no longer reveals. Video double-tap
   thirds are left −10 s / centre play-pause / right +10 s with a transient
   feedback pill; on images double-tap zooms. System bars hidden (immersive)
   only in detail; the fullscreen chip locks orientation (desktop: Tx). With
@@ -267,7 +269,14 @@ Source-only repo for now; no releases yet.
   fractional page; a tap mid-settle snaps to the captured target at release.
   Neighbour previews use the retained zoom transform; unzoomed vertical
   release dismisses (media only; ambient fades with the dismiss offset).
-  Pinch commits are `Tx::instant()` so zoom tracks fingers 1:1.
+  Pinch commits are `Tx::instant()` so zoom tracks fingers 1:1. Image zoom
+  ceilings are per-post dynamic: `clamp(native_max / contained_max_at_fit,
+  5, 16)` from `Post.width/height`, recomputed in `update_zoom_bounds` on
+  open/page change/layout with the kept zoom clamped into the new ceiling
+  (16x hard cap, no headroom past 1:1); videos and missing dims keep the
+  fixed 5x. Pinch, wheel zoom and double-tap all respect it (double-tap
+  step is `max(2.5, 1:1 scale)` clamped to the ceiling); `Zoom::reset`
+  keeps the native size/ceiling so an Escape reset doesn't drop the cap.
   Ambient is one 64 px box-blurred `Pixels` texture — keep the baked recipe
   (owned static source). Live chrome frost is `El::backdrop_blur`, which
   exists at the pin (batched, compact union copy, CPU-parity); `El::shader`
@@ -293,15 +302,18 @@ Source-only repo for now; no releases yet.
 - Caption controls contrast: Rune draws the own-frame caption glyphs itself
   (transparent fill, OS-scheme polarity) over app content, so white glyphs
   vanished over bright posts. `view::controls::caption_backdrop` paints a
-  dark pill behind them on grid+detail (stays when detail chrome hides;
-  handlerless, so presses pass through and the later-painted caption row
-  wins), and `view` pins `cx.caption_color(theme.text)` since the app
-  theme is always dark. The pill is the glyph cluster — 10 pt glyphs in
-  46 pt Windows rects or Linux round cells, layout derived from the
-  reported inset against Rune's caption constants — expanded by the
-  vertical padding (12 pt in the 44 band) on every side and centred on
-  the glyphs, not inset-wide shifted in by 6 (that read 24 pt inside /
-  12 pt outside on Windows). Gated on non-zero insets, so it is absent
+<  dark pill behind them: always on the grid; in detail only while the
+  unified chrome is shown (it rides the shared chrome opacity transition,
+  fading out with the rest for a true clean view; the Rune-drawn glyphs
+  themselves remain regardless and go faint over bright content).
+  Handlerless, so presses pass through and the later-painted caption row
+  wins; `view` pins `cx.caption_color(theme.text)` since the app theme is
+  always dark. The pill is the glyph cluster — 10 pt glyphs in 46 pt
+  Windows rects or Linux round cells, layout derived from the reported
+  inset against Rune's caption constants — expanded by the vertical
+  padding (12 pt in the 44 band) on every side and centred on the glyphs,
+  not inset-wide shifted in by 6 (that read 24 pt inside / 12 pt outside
+  on Windows). Gated on non-zero insets, so it is absent
   headless/native-frame/full-screen.
 - A shared `CARGO_TARGET_DIR` across worktrees can silently relink stale
   artifacts (identical binary hash despite source changes; `touch` does not

@@ -426,9 +426,11 @@ impl Shell {
 
     pub(crate) fn update_zoom_bounds(&mut self) {
         let viewport = ZoomSize::new(self.detail.width.max(0.0), self.detail.height.max(0.0));
-        let aspect = self
+        let post = self
             .model()
-            .and_then(|model| model.post_at(self.detail.index))
+            .and_then(|model| model.post_at(self.detail.index));
+        let aspect = post
+            .as_ref()
             .map(|post| {
                 if post.height == 0 {
                     1.0
@@ -438,8 +440,21 @@ impl Shell {
             })
             .unwrap_or(1.0);
         let (width, height) = contain_size(viewport.width, viewport.height, aspect);
+        // Dynamic zoom ceiling for images, from the post's reported native
+        // dimensions: Zoom derives it from the contained size set below.
+        // Animated images take the same rule (they are still images).
+        // Videos keep the fixed cap: a live decoded surface is GPU-bound
+        // and there is no pixel-peeping need (owner asked for images), and
+        // posts reporting no dimensions fall back to the fixed cap too.
+        let native = post.and_then(|post| {
+            if post.is_video() || post.width == 0 || post.height == 0 {
+                None
+            } else {
+                Some(ZoomSize::new(post.width as f32, post.height as f32))
+            }
+        });
         self.detail
             .zoom
-            .set_bounds(viewport, ZoomSize::new(width, height));
+            .set_bounds_and_native(viewport, ZoomSize::new(width, height), native);
     }
 }

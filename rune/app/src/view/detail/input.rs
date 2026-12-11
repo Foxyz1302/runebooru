@@ -401,13 +401,15 @@ pub(crate) fn wheel(s: &mut Shell, ev: WheelEvent, tx: &mut Tx) -> bool {
         // no zoom; magnify owns the gesture.
         return true;
     }
-    s.note_video_activity();
     let horizontal = ev.dx.abs() > ev.dy.abs();
     if ev.mods.shift || horizontal {
         let delta = if horizontal { ev.dx } else { ev.dy };
         if delta.abs() < 0.5 {
             return false;
         }
+        // Wheel paging is an explicit navigation action: it reveals chrome
+        // (and re-arms video auto-hide) as before.
+        s.note_video_activity();
         s.step_detail(if delta > 0.0 { 1 } else { -1 });
         tx.request_poll();
         return true;
@@ -415,6 +417,9 @@ pub(crate) fn wheel(s: &mut Shell, ev: WheelEvent, tx: &mut Tx) -> bool {
     if ev.dy.abs() < 0.5 {
         return false;
     }
+    // Wheel zoom is inspection, like a pinch: it must not reveal hidden
+    // chrome (clean view while inspecting) and does not re-arm the
+    // auto-hide deadline while chrome is shown.
     let center = Point::new(ev.x, ev.y);
     let factor = (ev.dy / 300.0).exp();
     s.detail.zoom.begin_pinch(center);
@@ -867,6 +872,44 @@ mod tests {
             rt.state.detail.zoom.scale() > 1.0,
             "the pinch still zooms, got {}",
             rt.state.detail.zoom.scale()
+        );
+    }
+
+    #[test]
+    fn wheel_zoom_while_chrome_hidden_keeps_it_hidden() {
+        let env = TestEnv::new("wheel-zoom-hidden");
+        let mut rt = detail_runtime(&env);
+        hide_chrome_with_a_tap(&mut rt);
+        rt.wheel_event(rune::WheelEvent::new(0.0, 300.0).at(640.0, 400.0));
+        frame(&mut rt, 10);
+        assert!(
+            !rt.state.detail.chrome_visible,
+            "wheel zoom must not reveal hidden chrome (clean inspection)"
+        );
+        assert!(
+            rt.state.detail.zoom.scale() > 1.5,
+            "the wheel still zooms, got {}",
+            rt.state.detail.zoom.scale()
+        );
+        assert!(
+            rt.find("detail-back").is_none(),
+            "chrome stays unmounted while wheel-zooming hidden"
+        );
+    }
+
+    #[test]
+    fn wheel_page_while_chrome_hidden_reveals_chrome() {
+        let env = TestEnv::new("wheel-page-hidden");
+        let mut rt = detail_runtime(&env);
+        hide_chrome_with_a_tap(&mut rt);
+        // Horizontal wheel is the paging path (shift+vertical takes the
+        // same branch): explicit navigation still reveals chrome.
+        rt.wheel_event(rune::WheelEvent::new(240.0, 0.0).at(640.0, 400.0));
+        frame(&mut rt, 60);
+        assert_eq!(rt.state.detail.index, 1, "the wheel paged");
+        assert!(
+            rt.state.detail.chrome_visible,
+            "wheel paging reveals hidden chrome as before"
         );
     }
 
