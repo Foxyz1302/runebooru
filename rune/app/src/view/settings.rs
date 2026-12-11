@@ -407,6 +407,13 @@ pub(crate) fn settings_panel(
             theme,
             |s| s.toggle_thumb_fade(),
         ))
+        .child(toggle(
+            "frosted-glass-toggle",
+            "frosted glass",
+            settings.frosted_glass,
+            theme,
+            |s| s.toggle_frosted_glass(),
+        ))
         .child(slider_row(
             "neighbor preload",
             format!("{} posts", settings.preload_neighbors),
@@ -680,6 +687,7 @@ mod tests {
             "drag-toggle",
             "edge-paging-toggle",
             "thumb-fade-toggle",
+            "frosted-glass-toggle",
             "volume-slider",
             "video-mute",
             "video-loop",
@@ -708,6 +716,7 @@ mod tests {
             "edge-paging-toggle",
             "bottom-ui-toggle",
             "thumb-fade-toggle",
+            "frosted-glass-toggle",
             "preload-slider",
             "large-gate-slider",
             "volume-slider",

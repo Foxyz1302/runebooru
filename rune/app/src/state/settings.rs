@@ -239,6 +239,25 @@ impl Shell {
             .unwrap_or(true)
     }
 
+    /// Whether the frosted-glass backdrop blur runs on the capsule, detail
+    /// chips, video bar and tags sheet (default on; off is fill-only).
+    pub(crate) fn frosted_glass(&self) -> bool {
+        self.model()
+            .map(|model| {
+                model
+                    .settings
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .frosted_glass
+            })
+            .unwrap_or(true)
+    }
+
+    pub(crate) fn toggle_frosted_glass(&mut self) {
+        let enabled = !self.frosted_glass();
+        self.update_settings(|settings| settings.frosted_glass = enabled);
+    }
+
     pub(crate) fn toggle_thumb_fade(&mut self) {
         let enabled = !self.thumb_fade();
         self.grid.thumb_fade.set(enabled);
