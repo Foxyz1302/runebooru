@@ -318,29 +318,10 @@ pub fn poll(shell: &mut Shell, now: f64, tx: &mut Tx) -> bool {
         if shell.poll_video(now, tx) {
             changed = true;
         }
-        // Sheet frost gate, settle half: the sheet's scroll callback sets
-        // `sheet_moving` (panel at σ0) on every offset change and wakes
-        // poll; here poll tracks stillness and restores the blur once the
-        // offset has sat still for the settle window. While moving, keep
-        // poll turning at vsync pace (frames are presenting anyway) so
-        // the restore lands promptly; bounded by the settle window.
-        if shell.detail.sheet_moving.get() {
-            let offset = shell.detail.sheet_offset.get();
-            if (offset - shell.detail.sheet_last_offset).abs() > 0.01 {
-                shell.detail.sheet_last_offset = offset;
-                shell.detail.sheet_last_move_at = now;
-                changed = true;
-            }
-            if now - shell.detail.sheet_last_move_at >= crate::state::SHEET_FROST_SETTLE_SECS {
-                shell.detail.sheet_moving.set(false);
-                changed = true;
-            } else {
-                tx.wake_after(std::time::Duration::ZERO);
-            }
-        } else {
-            shell.detail.sheet_last_offset = shell.detail.sheet_offset.get();
-            shell.detail.sheet_last_move_at = now;
-        }
+        // No sheet scroll frost gate: the panel keeps its backdrop blur
+        // at every scroll offset while the frosted-glass toggle is on
+        // (owner preference, 2026-12-11 — consistent frost over the
+        // ~6 ms a σ→0-while-moving gate saved). Nothing to settle here.
     }
 
     let dt = (now - shell.ui.last_now).clamp(0.0, 0.05);
