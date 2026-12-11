@@ -197,6 +197,11 @@ pub fn poll(shell: &mut Shell, now: f64, tx: &mut Tx) -> bool {
         // below does for the same reason.
         tx.animated();
     }
+    if shell.poll_thumb_release(tx) {
+        // A first build withheld its ready image (ready-before-mount):
+        // this rebuild mounts the wrapper under the now-present card.
+        changed = true;
+    }
 
     if let Some(answer) = shell.tasks.auth.take() {
         if shell.handle_auth_answer(answer) {

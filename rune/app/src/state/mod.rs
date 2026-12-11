@@ -10,6 +10,7 @@ pub(crate) mod shortcuts;
 pub(crate) mod tasks;
 mod toast;
 
+pub(crate) use grid::{RETURN_HIGHLIGHT_ENTER_SECS, RETURN_HIGHLIGHT_EXIT_SECS};
 pub(crate) use search_stack::{ContentAnim, SearchFrame};
 pub(crate) use shortcuts::{CopyMenuItem, DetailShortcut, GridShortcut, grid_shortcut};
 pub(crate) use leaf_ui::ToastState;

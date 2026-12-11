@@ -9,7 +9,7 @@ use rune::{
 
 use crate::grid::drag::DragScroll;
 use crate::grid::tile::{Tile, TileState};
-use crate::state::{Page, Shell};
+use crate::state::{Page, RETURN_HIGHLIGHT_ENTER_SECS, RETURN_HIGHLIGHT_EXIT_SECS, Shell};
 use crate::util::env;
 use crate::util::format::{compact_duration, format_bytes, human_resolution};
 use crate::view::controls::{badge_color, chip, rgba};
@@ -134,26 +134,41 @@ pub(crate) fn tile_el(
         );
     }
     if highlighted {
-        // The post just left in detail: same accent ring, briefly. It
-        // flashes in and fades out on poll expiry; reduced motion gets a
-        // static ring with no transition (like thumb-fade-off).
+        // The post just left in detail: a 3 pt accent ring with a dark
+        // outer edge (so it reads on busy thumbnails) over a brief accent
+        // fill flash. Both fade in fast and decay across the exit fade on
+        // poll expiry (fill alpha rides the element opacity track);
+        // reduced motion gets the static ring with no flash and no
+        // transition (like thumb-fade-off), same poll duration.
+        let accent = tok::accent(0, true);
         let mut ring = el()
             .key("return-highlight-ring")
             .absolute(0.0, 0.0)
             .size(rect.width, rect.height)
             .radius(TILE_RADIUS)
-            .outline(2.0, -2.0, tok::accent(0, true))
+            .outline(3.0, -4.5, accent)
             .a11y_hidden();
-        ring = if highlight_reduced {
-            ring.transition(Transition::none())
+        let mut halo = el()
+            .key("return-highlight-halo")
+            .absolute(0.0, 0.0)
+            .size(rect.width, rect.height)
+            .radius(TILE_RADIUS)
+            .outline(1.5, -1.5, rgba(0x000000, 0.55))
+            .a11y_hidden();
+        if highlight_reduced {
+            ring = ring.transition(Transition::none());
+            halo = halo.transition(Transition::none());
         } else {
-            ring.transition(Transition::opacity())
-                .transition_opacity_motion(
-                    Curve::tween(0.06, Easing::EASE_OUT),
-                    Curve::tween(0.45, Easing::EASE_OUT),
-                )
-        };
-        card = card.child(ring);
+            let motion = |e: El| {
+                e.transition(Transition::opacity()).transition_opacity_motion(
+                        Curve::tween(RETURN_HIGHLIGHT_ENTER_SECS as f32, Easing::EASE_OUT),
+                        Curve::tween(RETURN_HIGHLIGHT_EXIT_SECS as f32, Easing::EASE_OUT),
+                    )
+            };
+            ring = motion(ring.fill(accent.alpha(0.22)));
+            halo = motion(halo);
+        }
+        card = card.child(halo).child(ring);
     }
     if !no_overlays && let Some(overlay) = overlay(tile, rect.width, rect.height) {
         card = card.child(overlay);

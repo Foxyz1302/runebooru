@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use leafbooru_core::models::PostId;
 use rune::tok;
-use rune::{El, Image, ImageCache, VirtualItems, el};
+use rune::{El, Image, ImageCache, VirtualItems, Waker, el};
 
 use crate::grid::drag::DragScroll;
 use crate::grid::layout::{self, Band};
@@ -31,6 +31,9 @@ pub(crate) struct GridItems {
     drag: Rc<DragScroll>,
     thumb_fade_pending: Rc<RefCell<std::collections::HashSet<PostId>>>,
     thumb_fade: Rc<Cell<bool>>,
+    thumb_built: Rc<RefCell<std::collections::HashSet<PostId>>>,
+    thumb_withheld: Rc<RefCell<std::collections::HashSet<PostId>>>,
+    thumb_wake: Rc<RefCell<Option<Waker>>>,
     no_overlays: bool,
     band: Cell<Band>,
     theme: tok::Theme,
@@ -56,6 +59,9 @@ impl GridItems {
         drag: Rc<DragScroll>,
         thumb_fade_pending: Rc<RefCell<std::collections::HashSet<PostId>>>,
         thumb_fade: Rc<Cell<bool>>,
+        thumb_built: Rc<RefCell<std::collections::HashSet<PostId>>>,
+        thumb_withheld: Rc<RefCell<std::collections::HashSet<PostId>>>,
+        thumb_wake: Rc<RefCell<Option<Waker>>>,
         no_overlays: bool,
         gutter: f32,
         tile_width: f32,
@@ -76,6 +82,9 @@ impl GridItems {
             drag,
             thumb_fade_pending,
             thumb_fade,
+            thumb_built,
+            thumb_withheld,
+            thumb_wake,
             no_overlays,
             band: Cell::new(Band::default()),
             theme: tok::theme(true),
@@ -194,11 +203,38 @@ impl VirtualItems for GridItems {
         let selected = self.keyboard_focus.get() && self.active.get() == Some(position);
         let highlighted = self.highlight_id.get() == Some(tile.id);
         // Consume a claimed first-appearance fade when its image mounts.
-        // A tile that landed ready before it mounted (prefetch) spends
-        // the fade on this mount, which lands whole like every virtual
-        // remount; it never fades again.
-        let image_fade = (self.thumb_fade.get() && image.is_some())
-            .then(|| self.thumb_fade_pending.borrow_mut().remove(&tile.id));
+        // A tile ready before its first build (a stack-pop restore whose
+        // cached thumbnails drain before the card mounts, or a prefetched
+        // tile) would mount the whole virtual subtree `Initial` and land
+        // whole — no entrance can play. Withhold the image on that first
+        // build instead: the card mounts Loading, poll releases next tick
+        // (`poll_thumb_release`), and the wrapper mounts under the present
+        // card like the normal first-ready path. Tiles built Loading
+        // first keep that path untouched; consumed claims never replay,
+        // so scroll-back never re-fades. Failed tiles have no image and
+        // never withhold.
+        let built_before = self.thumb_built.borrow().contains(&tile.id);
+        self.thumb_built.borrow_mut().insert(tile.id);
+        let mut shown_image = image.as_ref();
+        let image_fade = if self.thumb_fade.get() {
+            if image.is_some()
+                && !built_before
+                && self.thumb_fade_pending.borrow().contains(&tile.id)
+            {
+                self.thumb_withheld.borrow_mut().insert(tile.id);
+                if let Some(wake) = self.thumb_wake.borrow().clone() {
+                    wake();
+                }
+                shown_image = None;
+                Some(false)
+            } else if image.is_some() {
+                Some(self.thumb_fade_pending.borrow_mut().remove(&tile.id))
+            } else {
+                Some(false)
+            }
+        } else {
+            None
+        };
         tile_el(
             &tile,
             position,
@@ -206,7 +242,7 @@ impl VirtualItems for GridItems {
             selected,
             highlighted,
             self.highlight_reduced.get(),
-            image.as_ref(),
+            shown_image,
             image_fade,
             &self.theme,
             self.gutter.get(),
