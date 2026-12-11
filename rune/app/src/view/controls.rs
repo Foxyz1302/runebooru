@@ -414,13 +414,79 @@ pub(crate) fn chip(label: &str, fill: Color, text_color: Color, max_w: f32) -> E
     chip.child(label)
 }
 
+/// Caption layout constants from Rune's `window/titlebar/caption.rs`
+/// at the pin: the Windows button width (`Titlebar::CAPTION_BUTTON_WIDTH`,
+/// public), and the Linux round row's cell, gap, edge pad and circle
+/// (private there, mirrored here). The symbol glyph is 10 pt square in
+/// both layouts (`symbol_el`), centred in its button/circle.
+const CAPTION_BUTTON_WIDTH: f32 = 46.0;
+const ROUND_CELL: f32 = 34.0;
+const ROUND_GAP: f32 = 3.0;
+const ROUND_PAD: f32 = 7.0;
+const ROUND_CIRCLE: f32 = 24.0;
+const CAPTION_GLYPH: f32 = 10.0;
+
+/// How far the reported inset may sit from a layout's nominal width
+/// and still read as that layout: Rune snaps each part to whole
+/// pixels at the window scale, which moves a row's total by ~1 pt on
+/// fractional scales. The two layouts' widths are ≥5 pt apart, so
+/// 2 pt never straddles them.
+const CAPTION_INSET_TOLERANCE: f32 = 2.0;
+
+/// One recognised caption row, derived from the reported inset: the
+/// button pitch and the distance from the window edge to the outermost
+/// glyph's centre. Windows rects: 46-wide cells flush at the edge, so
+/// the outer centre is 23 out. Linux rounds: edge pad, then the circle
+/// centred in its 34 cell, so the outer centre is 7 + 5 + 12 = 24 out
+/// and the pitch is cell + gap = 37.
+struct CaptionLayout {
+    buttons: usize,
+    pitch: f32,
+    outer_centre: f32,
+}
+
+fn caption_layout(inset: f32) -> Option<CaptionLayout> {
+    let mut best: Option<(f32, CaptionLayout)> = None;
+    for buttons in 1..=3usize {
+        let n = buttons as f32;
+        let candidates = [
+            (
+                CAPTION_BUTTON_WIDTH * n,
+                CaptionLayout {
+                    buttons,
+                    pitch: CAPTION_BUTTON_WIDTH,
+                    outer_centre: CAPTION_BUTTON_WIDTH / 2.0,
+                },
+            ),
+            (
+                ROUND_PAD + ROUND_CELL * n + ROUND_GAP * (n - 1.0),
+                CaptionLayout {
+                    buttons,
+                    pitch: ROUND_CELL + ROUND_GAP,
+                    outer_centre: ROUND_PAD + (ROUND_CELL - ROUND_CIRCLE) / 2.0 + ROUND_CIRCLE / 2.0,
+                },
+            ),
+        ];
+        for (predicted, layout) in candidates {
+            let drift = (inset - predicted).abs();
+            if drift <= CAPTION_INSET_TOLERANCE
+                && best.as_ref().is_none_or(|(best_drift, _)| drift < *best_drift)
+            {
+                best = Some((drift, layout));
+            }
+        }
+    }
+    best.map(|(_, layout)| layout)
+}
+
 /// Dark pill behind Rune's own-frame caption buttons, whose glyphs are drawn
 /// transparent over app content (white in dark mode) and vanish over bright
-/// posts. Sized to the controls inset `ChromeInsets` reserves, pinned to that
-/// corner inside the titlebar band; `None` where no custom frame draws
-/// (native decorations, full screen, Android, macOS traffic lights). No
-/// handlers: presses resolve through it, and the buttons themselves paint
-/// later in Rune's frame, above it, so they keep their presses.
+/// posts. Sized to the glyph cluster the `ChromeInsets` reserve implies
+/// (see `caption_layout`), pinned to that corner inside the titlebar band;
+/// `None` where no custom frame draws (native decorations, full screen,
+/// Android, macOS traffic lights). No handlers: presses resolve through
+/// it, and the buttons themselves paint later in Rune's frame, above it,
+/// so they keep their presses.
 pub(crate) fn caption_backdrop(
     theme: &tok::Theme,
     safe: [f32; 4],
@@ -442,9 +508,30 @@ pub(crate) fn caption_backdrop(
     let band = if height > 1.0 { height } else { 44.0 };
     let pill_h = (band - 10.0).max(20.0);
     let top_off = ((band - pill_h) / 2.0).max(0.0);
+    // The pill is the glyph cluster expanded by the same padding on
+    // every side: vertically that padding is `(pill_h − glyph)/2`
+    // (12 pt in the 44 band, glyphs centred in the band on both
+    // layouts), and horizontally the glyph cluster is the outermost
+    // glyph centres ±5 pt, so its centre is the pill's centre and the
+    // width grows by the same padding twice. The old `width = inset,
+    // shifted 6 pt inward` put that centre 6 pt off the glyphs'
+    // (Windows 3-button: 24 pt of glyph padding inside, 12 pt outside).
+    // An inset no known layout predicts keeps the old sizing as a
+    // fallback for whatever Rune draws next.
+    let pad = ((pill_h - CAPTION_GLYPH) / 2.0).max(0.0);
+    let (pill_w, edge_pin) = match caption_layout(inset) {
+        Some(layout) => {
+            let span = layout.pitch * (layout.buttons - 1) as f32;
+            let glyph_w = CAPTION_GLYPH + span;
+            let centre = layout.outer_centre + span / 2.0;
+            let width = glyph_w + 2.0 * pad;
+            (width, (centre - width / 2.0).max(0.0))
+        }
+        None => (inset, 6.0),
+    };
     let pill = el()
         .key("titlebar-backdrop")
-        .w(inset)
+        .w(pill_w)
         .h(pill_h)
         .radius(pill_h / 2.0)
         .fill(theme.card.alpha(0.92))
@@ -452,9 +539,9 @@ pub(crate) fn caption_backdrop(
         .shadow(2.0, 12.0, Color::BLACK.alpha(0.35))
         .a11y_hidden();
     Some(if at_trailing {
-        pill.pin(None, Some(safe_top + top_off), Some(safe_right + 6.0), None)
+        pill.pin(None, Some(safe_top + top_off), Some(safe_right + edge_pin), None)
     } else {
-        pill.pin(Some(safe_left + 6.0), Some(safe_top + top_off), None, None)
+        pill.pin(Some(safe_left + edge_pin), Some(safe_top + top_off), None, None)
     })
 }
 
@@ -605,21 +692,53 @@ mod tests {
             .presented("titlebar-backdrop")
             .expect("the backdrop is mounted");
         assert!(
-            (rect[0] - 1136.0).abs() <= 0.5
+            (rect[0] - 1148.0).abs() <= 0.5
                 && (rect[1] - 5.0).abs() <= 0.5
-                && (rect[2] - 138.0).abs() <= 0.5
+                && (rect[2] - 126.0).abs() <= 0.5
                 && (rect[3] - 34.0).abs() <= 0.5,
-            "pill spans the cluster, 6 pt off the right edge, centred in the band: {rect:?}"
+            "pill is the glyph cluster plus 12 pt a side: {rect:?}"
         );
-        // Every glyph centre (23/69/115 pt in from the cluster's right edge)
-        // lands inside the pill, clear of its rounded ends.
+        // Every glyph centre (23/69/115 pt in from the right edge) lands
+        // inside the pill, clear of its rounded ends.
         for from_right in [23.0, 69.0, 115.0] {
             let gx = 1280.0 - from_right;
             assert!(
-                gx > rect[0] + rect[2] * 0.0 && gx < rect[0] + rect[2],
+                gx > rect[0] && gx < rect[0] + rect[2],
                 "glyph at {gx} inside the pill: {rect:?}"
             );
         }
+        // The glyph ink spans 18..120 pt from the right edge; the pill
+        // spans 6..132. Equal 12 pt padding on both sides, and the
+        // same 12 pt vertically (glyphs 17..27 in the band, pill 5..39)
+        // — the cluster is optically centred in the pill.
+        let pill_right_from_edge = 1280.0 - (rect[0] + rect[2]);
+        let pill_left_from_edge = 1280.0 - rect[0];
+        assert!(
+            (18.0 - pill_right_from_edge - 12.0).abs() <= 0.5
+                && (pill_left_from_edge - 120.0 - 12.0).abs() <= 0.5,
+            "12 pt of padding each side of the glyphs: {rect:?}"
+        );
+        assert!(
+            (17.0 - rect[1] - 12.0).abs() <= 0.5
+                && (rect[1] + rect[3] - 27.0 - 12.0).abs() <= 0.5,
+            "12 pt of padding above and below the glyphs: {rect:?}"
+        );
+    }
+
+    #[test]
+    fn caption_layout_derives_each_row_from_its_inset() {
+        use super::caption_layout;
+        let windows = caption_layout(138.0).expect("the Windows row");
+        assert_eq!((windows.buttons, windows.pitch, windows.outer_centre), (3, 46.0, 23.0));
+        let windows_one = caption_layout(46.0).expect("a lone Windows close button");
+        assert_eq!(windows_one.buttons, 1);
+        let linux = caption_layout(115.0).expect("the Linux round row");
+        assert_eq!((linux.buttons, linux.pitch, linux.outer_centre), (3, 37.0, 24.0));
+        assert_eq!(caption_layout(78.0).expect("two round buttons").buttons, 2);
+        assert_eq!(caption_layout(41.0).expect("a lone round close").buttons, 1);
+        // Pixel-snapped totals on fractional scales stay within tolerance.
+        assert_eq!(caption_layout(116.0).expect("snapped round row").buttons, 3);
+        assert!(caption_layout(200.0).is_none(), "no known row is 200 wide");
     }
 
     #[cfg(not(any(target_os = "android", target_os = "macos")))]
@@ -637,12 +756,26 @@ mod tests {
             .presented("titlebar-backdrop")
             .expect("the backdrop is mounted");
         assert!(
-            (rect[0] - 6.0).abs() <= 0.5
+            (rect[0] - 7.0).abs() <= 0.5
                 && (rect[1] - 5.0).abs() <= 0.5
-                && (rect[2] - 115.0).abs() <= 0.5
+                && (rect[2] - 108.0).abs() <= 0.5
                 && (rect[3] - 34.0).abs() <= 0.5,
-            "pill mirrors to the left corner: {rect:?}"
+            "pill mirrors to the left corner as the round glyphs plus 12 pt a side: {rect:?}"
         );
+        // Round glyph centres sit 24/61/98 pt from the leading edge;
+        // their ink spans 19..103 and the pill 7..115 — 12 pt a side,
+        // the cluster centred in the pill (and 12 pt above/below).
+        let pill_right = rect[0] + rect[2];
+        assert!(
+            (19.0 - rect[0] - 12.0).abs() <= 0.5 && (pill_right - 103.0 - 12.0).abs() <= 0.5,
+            "12 pt of padding each side of the glyphs: {rect:?}"
+        );
+        for centre in [24.0, 61.0, 98.0] {
+            assert!(
+                centre > rect[0] && centre < pill_right,
+                "glyph centre {centre} inside the pill: {rect:?}"
+            );
+        }
     }
 
     #[cfg(not(any(target_os = "android", target_os = "macos")))]

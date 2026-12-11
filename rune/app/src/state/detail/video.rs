@@ -48,13 +48,18 @@ pub(crate) enum VideoState {
 
 /// Duration of one odometer digit roll in the time label.
 const TIME_ROLL_SECS: f64 = 0.18;
+/// Duration of a tenths-place roll: a tenth step arrives every ~100 ms
+/// at 1×, so a roll that long lands just as the next step starts and
+/// continuous playback reads as odometer flow instead of a perpetually
+/// blurred digit (the 0.18 s integer roll would never settle).
+const TIME_TENTHS_ROLL_SECS: f64 = 0.10;
 
 /// Decompose a seconds value into time-label digit places for the rolling
-/// readout: index 0 is tenths, 1 is ones, 2 is tens, and so on. Leading
-/// integer places above the most significant nonzero digit are blank
-/// (`None`), matching the old space-padded `{:5.1}` rendering — ones is
-/// always present, even for 0. Returns the places and how many of them
-/// (from index 0) the value occupies.
+/// tenths readout: index 0 is tenths, 1 is ones, 2 is tens, and so on.
+/// Leading integer places above the most significant nonzero digit are
+/// blank (`None`), matching the old space-padded `{:5.1}` rendering —
+/// ones is always present, even for 0. Returns the places and how many
+/// of them (from index 0) the value occupies.
 fn decompose_time_places(
     value: f64,
     min_int_places: usize,
@@ -86,16 +91,77 @@ fn decompose_time_places(
     (places, int_places + 1)
 }
 
+/// Decompose a seconds value for the whole-seconds readout: index 0 is
+/// seconds ones, 1 is seconds tens, 2 is minutes ones, and so on —
+/// minutes past 59 grow further places (`mmm:ss`, no hours place).
+/// Seconds are always both present; minutes are blank above the most
+/// significant digit but never below `min_minutes_places` (the total's
+/// minute width, so both sides keep their columns aligned). Rounding
+/// to whole seconds carries `59.6` into the minutes place naturally.
+fn decompose_mmss_places(
+    value: f64,
+    min_minutes_places: usize,
+) -> [Option<u8>; super::TIME_ROLL_PLACES] {
+    let value = if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        0.0
+    };
+    let total_secs = value.round() as i64;
+    let seconds = total_secs % 60;
+    let minutes = total_secs / 60;
+    let mut places = [None; super::TIME_ROLL_PLACES];
+    places[0] = Some((seconds % 10) as u8);
+    places[1] = Some(((seconds / 10) % 10) as u8);
+    let mut needed = 1usize;
+    let mut rest = minutes;
+    while rest >= 10 {
+        needed += 1;
+        rest /= 10;
+    }
+    let minute_places = needed
+        .max(min_minutes_places)
+        .min(super::TIME_ROLL_PLACES - 2);
+    let mut pow: i64 = 1;
+    for place in places.iter_mut().skip(2).take(minute_places) {
+        let digit = ((minutes / pow) % 10) as u8;
+        *place = if minutes < pow && pow > 1 { None } else { Some(digit) };
+        pow *= 10;
+    }
+    places
+}
+
+/// Minutes places the total needs (at least 1): both sides decompose
+/// with this floor so their seconds columns stay aligned.
+fn total_minutes_places(total: f64) -> usize {
+    let total = if total.is_finite() && total > 0.0 {
+        total
+    } else {
+        0.0
+    };
+    let minutes = total.round() as i64 / 60;
+    let mut places = 1usize;
+    let mut rest = minutes;
+    while rest >= 10 {
+        places += 1;
+        rest /= 10;
+    }
+    places.min(super::TIME_ROLL_PLACES - 2)
+}
+
 /// Fold freshly decomposed digits into one side's roll cells. A place
-/// rolls only on a single-step change with the shortest signed delta
-/// (±1 — so 9→0 carries forward and 0→9 rolls back one), except the
-/// tenths place, which changes every 100 ms under extrapolation and
-/// would roll perpetually: it (and every multi-step jump, blank
-/// crossing, scrub, hidden or reduced-motion refresh) snaps instantly.
+/// rolls only on a single-step change (shortest signed delta ±1 — so
+/// 9→0 carries forward and 0→9 rolls back one) on a natural-progression
+/// refresh: the caller gates `allow_roll` on chrome visible, not
+/// scrubbing and motion allowed, and forces snaps for seeks, replays,
+/// loads and format switches. Every other change — multi-step jumps,
+/// blank crossings, snaps — lands instantly. The tenths place rolls
+/// like any other, on its shorter duration (see `tick_digit_rolls`).
 fn update_digit_places(
     rolls: &mut [super::DigitRoll; super::TIME_ROLL_PLACES],
     places: &[Option<u8>; super::TIME_ROLL_PLACES],
     allow_roll: bool,
+    format: super::TimeLabelFormat,
     now: f64,
 ) {
     for (index, roll) in rolls.iter_mut().enumerate() {
@@ -114,20 +180,47 @@ fn update_digit_places(
             }
             _ => 0,
         };
-        if allow_roll && index != 0 && delta.abs() == 1 {
+        if allow_roll && delta.abs() == 1 {
+            // Continue from the current (possibly fractional, mid-roll)
+            // position, but land on the exact next digit: the previous
+            // roll's landing normalized to 0..=9, plus this step. The
+            // target may be -1 or 10 across a wrap, through the
+            // column's duplicate end rows. Landing on `from + delta`
+            // instead would freeze a fractional offset forever when a
+            // short tenths roll is re-targeted mid-flight.
             let mut base = roll.pos % 10.0;
             if base < 0.0 {
                 base += 10.0;
             }
-            roll.from = base;
-            roll.pos = base;
-            roll.target = base + delta as f32;
+            let mut prev = roll.target % 10.0;
+            if prev < 0.0 {
+                prev += 10.0;
+            }
+            let prev = prev.round();
+            // Pick the representative of the current position nearest
+            // the previous landing, so a mid-roll re-target across the
+            // 9↔0 wrap travels forward through the duplicate rows
+            // (9.97 → -0.03 → 1) instead of sweeping backwards.
+            let from = if (base - 10.0 - prev).abs() < (base - prev).abs() {
+                base - 10.0
+            } else {
+                base
+            };
+            roll.from = from;
+            roll.pos = from;
+            roll.target = prev + delta as f32;
             roll.start = now;
+            roll.duration = if format == super::TimeLabelFormat::Tenths && index == 0 {
+                TIME_TENTHS_ROLL_SECS
+            } else {
+                TIME_ROLL_SECS
+            };
             roll.active = true;
         } else {
             roll.pos = new_digit.map_or(0.0, |digit| digit as f32);
             roll.from = roll.pos;
             roll.target = roll.pos;
+            roll.duration = 0.0;
             roll.active = false;
         }
         roll.digit = new_digit;
@@ -147,7 +240,12 @@ fn tick_digit_rolls(
             continue;
         }
         any = true;
-        let t = ((now - roll.start) / TIME_ROLL_SECS).clamp(0.0, 1.0);
+        let duration = if roll.duration > 0.0 {
+            roll.duration
+        } else {
+            TIME_ROLL_SECS
+        };
+        let t = ((now - roll.start) / duration).clamp(0.0, 1.0);
         let ease = (1.0 - (1.0 - t).powi(3)) as f32;
         roll.pos = roll.from + (roll.target - roll.from) * ease;
         if t >= 1.0 {
@@ -377,7 +475,7 @@ impl Shell {
                 self.detail.video_shown_position = 0.0;
                 self.detail.video_duration = 0.0;
                 self.detail.video_ui_text.clear();
-                self.refresh_time_digits(self.ui.now);
+                self.refresh_time_digits_snapping(self.ui.now);
                 self.arm_chrome_deadline_if_visible();
                 self.set_detail_video_target();
                 true
@@ -691,9 +789,8 @@ impl Shell {
             if matches!(self.detail.video_state, VideoState::Ended) {
                 self.detail.video_state = VideoState::Paused;
             }
-            let text = format!("{target:5.1} / {duration:5.1}");
-            self.detail.video_ui_text = text;
-            self.refresh_time_digits(self.ui.now);
+            self.detail.video_ui_text = super::format_time_pair(target, duration);
+            self.refresh_time_digits_snapping(self.ui.now);
         }
         self.arm_chrome_deadline_if_visible();
     }
@@ -720,8 +817,8 @@ impl Shell {
         self.detail.video_position = 0.0;
         self.detail.video_shown_position = 0.0;
         self.detail.video_sampled_at = self.ui.now;
-        self.detail.video_ui_text = format!("{:5.1} / {duration:5.1}", 0.0);
-        self.refresh_time_digits(self.ui.now);
+        self.detail.video_ui_text = super::format_time_pair(0.0, duration);
+        self.refresh_time_digits_snapping(self.ui.now);
         self.arm_chrome_deadline_if_visible();
     }
 
@@ -812,15 +909,53 @@ impl Shell {
     }
 
     /// Re-decompose the shown position and duration into the time
-    /// label's digit rolls at `now`. Called wherever the shown
-    /// position or duration moves (samples, display ticks, seeks,
-    /// freezes, load, end); places that did not change are untouched.
+    /// label's digit rolls at `now`, in the format the total selects.
+    /// Called wherever the shown position or duration moves (samples,
+    /// display ticks, freezes, end); places that did not change are
+    /// untouched. A refresh that switches the format (the total landing
+    /// at load) snaps every place: the same index means a different
+    /// place in the other format, so no delta across the switch is a
+    /// real one-step roll.
     pub(crate) fn refresh_time_digits(&mut self, now: f64) {
-        let allow_roll = self.time_roll_allowed();
-        let (elapsed, _) = decompose_time_places(self.detail.video_shown_position, 3);
-        let (total, _) = decompose_time_places(self.detail.video_duration, 3);
-        update_digit_places(&mut self.detail.elapsed_rolls, &elapsed, allow_roll, now);
-        update_digit_places(&mut self.detail.total_rolls, &total, allow_roll, now);
+        self.refresh_time_digits_inner(now, self.time_roll_allowed());
+    }
+
+    /// [`Self::refresh_time_digits`] with every place snapped: seeks,
+    /// replays and loads are not one playback step, however small the
+    /// coincident per-place delta happens to be.
+    pub(crate) fn refresh_time_digits_snapping(&mut self, now: f64) {
+        self.refresh_time_digits_inner(now, false);
+    }
+
+    fn refresh_time_digits_inner(&mut self, now: f64, allow_roll: bool) {
+        let format = super::time_label_format(self.detail.video_duration.max(0.0));
+        let format_switched = format != self.detail.time_format;
+        if format_switched {
+            self.detail.time_format = format;
+        }
+        let allow_roll = allow_roll && !format_switched;
+        let (elapsed, total) = match format {
+            super::TimeLabelFormat::Tenths => {
+                let (elapsed, _) = decompose_time_places(self.detail.video_shown_position, 3);
+                let (total, _) = decompose_time_places(self.detail.video_duration, 3);
+                (elapsed, total)
+            }
+            super::TimeLabelFormat::MinutesSeconds => {
+                let minutes = total_minutes_places(self.detail.video_duration);
+                (
+                    decompose_mmss_places(self.detail.video_shown_position, minutes),
+                    decompose_mmss_places(self.detail.video_duration, minutes),
+                )
+            }
+        };
+        update_digit_places(
+            &mut self.detail.elapsed_rolls,
+            &elapsed,
+            allow_roll,
+            format,
+            now,
+        );
+        update_digit_places(&mut self.detail.total_rolls, &total, allow_roll, format, now);
     }
 
     /// Advance active digit rolls; true while any was animating.
@@ -833,6 +968,7 @@ impl Shell {
     fn clear_time_digit_rolls(&mut self) {
         self.detail.elapsed_rolls = [super::DigitRoll::default(); super::TIME_ROLL_PLACES];
         self.detail.total_rolls = [super::DigitRoll::default(); super::TIME_ROLL_PLACES];
+        self.detail.time_format = super::TimeLabelFormat::default();
     }
 
     /// Poll while the detail page is up: attach frames, errors and the end of
@@ -968,7 +1104,7 @@ impl Shell {
                     self.arm_chrome_deadline_if_visible();
                 }
             }
-            let text = format!("{position:5.1} / {duration:5.1}");
+            let text = super::format_time_pair(position, duration);
             if text != self.detail.video_ui_text {
                 self.detail.video_ui_text = text;
                 changed = true;
@@ -984,7 +1120,7 @@ impl Shell {
             self.detail.video_shown_position = position;
             self.detail.video_duration = duration;
             self.detail.video_buffered = duration;
-            self.detail.video_ui_text = format!("{position:5.1} / {duration:5.1}");
+            self.detail.video_ui_text = super::format_time_pair(position, duration);
             self.detail.video_state = VideoState::Ended;
             self.detail.buffering = false;
             self.detail.chrome_visible = true;
@@ -1009,10 +1145,7 @@ impl Shell {
             self.detail.video_display_tick_at = now;
             let shown = self.video_display_position(now);
             self.detail.video_shown_position = shown;
-            let text = format!(
-                "{shown:5.1} / {:5.1}",
-                self.detail.video_duration.max(0.0)
-            );
+            let text = super::format_time_pair(shown, self.detail.video_duration.max(0.0));
             if text != self.detail.video_ui_text {
                 self.detail.video_ui_text = text;
             }
@@ -1492,7 +1625,8 @@ mod tests {
     #[test]
     fn time_digits_roll_on_carry_and_snap_on_jumps() {
         let mut shell = playing_shell("time-rolls");
-        shell.detail.video_duration = 60.0;
+        // Under the 60 s threshold the label stays in tenths format.
+        shell.detail.video_duration = 45.0;
         shell.detail.video_shown_position = 9.8;
         shell.refresh_time_digits(100.0);
         let ones = &shell.detail.elapsed_rolls[1];
@@ -1502,7 +1636,7 @@ mod tests {
 
         // 9.8 -> 10.0: ones carries 9->0 rolling forward through the
         // duplicate 0 at position 10; tens appears by snap (blank->1);
-        // tenths 8->0 snaps (excluded from rolling).
+        // tenths 8->0 is a two-step change, so it snaps like any jump.
         shell.detail.video_shown_position = 10.0;
         shell.refresh_time_digits(101.0);
         let ones = &shell.detail.elapsed_rolls[1];
@@ -1515,7 +1649,7 @@ mod tests {
         assert!(!tens.active, "a blank place appearing snaps");
         let tenths = &shell.detail.elapsed_rolls[0];
         assert_eq!(tenths.digit, Some(0));
-        assert!(!tenths.active, "tenths never rolls");
+        assert!(!tenths.active, "a two-step tenths change snaps");
 
         assert!(shell.tick_time_digit_rolls(101.09), "mid-roll reports active");
         let ones = &shell.detail.elapsed_rolls[1];
@@ -1581,6 +1715,232 @@ mod tests {
         assert_eq!(ones.digit, Some(5));
         assert!(!ones.active, "a multi-step total change snaps");
         assert_eq!(ones.pos, 5.0);
+    }
+
+    #[test]
+    fn time_label_format_selects_precision_by_total() {
+        use super::super::format_mmss;
+        use crate::state::{TimeLabelFormat, format_time_pair, time_label_format};
+        for (total, expected) in [
+            (-3.0, TimeLabelFormat::MinutesSeconds),
+            (0.0, TimeLabelFormat::MinutesSeconds),
+            (f64::NAN, TimeLabelFormat::MinutesSeconds),
+            (f64::INFINITY, TimeLabelFormat::MinutesSeconds),
+            (0.1, TimeLabelFormat::Tenths),
+            (59.94, TimeLabelFormat::Tenths),
+            (59.999, TimeLabelFormat::Tenths),
+            (60.0, TimeLabelFormat::MinutesSeconds),
+            (754.0, TimeLabelFormat::MinutesSeconds),
+            (36000.0, TimeLabelFormat::MinutesSeconds),
+        ] {
+            assert_eq!(
+                time_label_format(total),
+                expected,
+                "total {total} selects {expected:?}"
+            );
+        }
+        assert_eq!(format_mmss(0.0), "0:00");
+        assert_eq!(format_mmss(-3.0), "0:00");
+        assert_eq!(format_mmss(59.6), "1:00", "rounding carries into minutes");
+        assert_eq!(format_mmss(83.4), "1:23");
+        assert_eq!(format_mmss(6000.0), "100:00", "minutes grow past 59");
+        assert_eq!(format_time_pair(45.34, 52.1), "45.3 / 52.1");
+        assert_eq!(format_time_pair(83.6, 125.2), "1:24 / 2:05");
+        assert_eq!(format_time_pair(0.0, 0.0), "0:00 / 0:00");
+    }
+
+    #[test]
+    fn decompose_mmss_places_carry_and_grow_minutes() {
+        let places = decompose_mmss_places(59.6, 1);
+        assert_eq!(
+            [places[0], places[1], places[2]],
+            [Some(0), Some(0), Some(1)],
+            "59.6 rounds to 1:00"
+        );
+        let places = decompose_mmss_places(83.4, 2);
+        assert_eq!(
+            [places[0], places[1], places[2], places[3]],
+            [Some(3), Some(2), Some(1), None],
+            "1:23 blank-padded to the total's two minute places"
+        );
+        let places = decompose_mmss_places(6000.0, 1);
+        assert_eq!(
+            [places[0], places[1], places[2], places[3], places[4]],
+            [Some(0), Some(0), Some(0), Some(0), Some(1)],
+            "100 minutes grows a hundreds place (mmm:ss)"
+        );
+        let places = decompose_mmss_places(3599.6, 1);
+        assert_eq!(
+            [places[0], places[1], places[2], places[3]],
+            [Some(0), Some(0), Some(0), Some(6)],
+            "3599.6 rounds to 60:00"
+        );
+        let places = decompose_mmss_places(-3.0, 2);
+        assert_eq!(
+            [places[0], places[1], places[2], places[3]],
+            [Some(0), Some(0), Some(0), None],
+            "negatives clamp to 0:00"
+        );
+    }
+
+    #[test]
+    fn tenths_roll_on_single_steps_with_short_duration_and_land_exact() {
+        let mut shell = playing_shell("time-tenths-roll");
+        shell.detail.video_duration = 30.0;
+        shell.detail.video_shown_position = 1.0;
+        shell.refresh_time_digits(100.0);
+
+        // One tenth forward rolls on the short tenths duration.
+        shell.detail.video_shown_position = 1.1;
+        shell.refresh_time_digits(100.1);
+        let tenths = &shell.detail.elapsed_rolls[0];
+        assert!(tenths.active, "a one-step tenths change rolls");
+        assert_eq!(tenths.from, 0.0);
+        assert_eq!(tenths.target, 1.0);
+        assert!(
+            (tenths.duration - TIME_TENTHS_ROLL_SECS).abs() < 1e-12,
+            "tenths rolls take {}, not the integer {}", 
+            tenths.duration, TIME_ROLL_SECS
+        );
+        assert!(shell.tick_time_digit_rolls(100.15));
+        let tenths = &shell.detail.elapsed_rolls[0];
+        assert!(
+            (tenths.pos - 0.875).abs() < 1e-4,
+            "ease-out cubic at t=0.5, got {}",
+            tenths.pos
+        );
+        assert!(shell.tick_time_digit_rolls(100.21));
+        let tenths = &shell.detail.elapsed_rolls[0];
+        assert!(!tenths.active);
+        assert_eq!(tenths.pos, 1.0, "lands exactly on the digit");
+
+        // A multi-step jump snaps.
+        shell.detail.video_shown_position = 1.5;
+        shell.refresh_time_digits(101.0);
+        let tenths = &shell.detail.elapsed_rolls[0];
+        assert!(!tenths.active, "a multi-step change snaps");
+        assert_eq!(tenths.pos, 5.0);
+
+        // The snapping refresh (seeks/replays/loads) snaps even ±1.
+        shell.detail.video_shown_position = 1.6;
+        shell.refresh_time_digits_snapping(102.0);
+        let tenths = &shell.detail.elapsed_rolls[0];
+        assert!(!tenths.active, "the snapping refresh never rolls");
+        assert_eq!(tenths.pos, 6.0);
+    }
+
+    #[test]
+    fn tenths_roll_retargeted_mid_wrap_lands_on_the_next_digit() {
+        let mut shell = playing_shell("time-tenths-wrap");
+        shell.detail.video_duration = 30.0;
+        shell.detail.video_shown_position = 0.9;
+        shell.refresh_time_digits(100.0);
+
+        // 0.9 -> 1.0: tenths 9->0 rolls forward through position 10.
+        shell.detail.video_shown_position = 1.0;
+        shell.refresh_time_digits(100.1);
+        let tenths = &shell.detail.elapsed_rolls[0];
+        assert!(tenths.active);
+        assert_eq!(tenths.target, 10.0);
+
+        // Re-targeted halfway to the next tenth: the roll continues
+        // forward from the equivalent negative representative and
+        // lands exactly on 1 — not a fractional offset, and not a
+        // backwards sweep through every digit.
+        assert!(shell.tick_time_digit_rolls(100.15));
+        shell.detail.video_shown_position = 1.1;
+        shell.refresh_time_digits(100.15);
+        let tenths = &shell.detail.elapsed_rolls[0];
+        assert!(tenths.active);
+        assert!(
+            (tenths.from - -0.125).abs() < 1e-4,
+            "mid-roll 9.875 re-bases to -0.125, got {}",
+            tenths.from
+        );
+        assert_eq!(tenths.target, 1.0);
+        assert!(shell.tick_time_digit_rolls(100.26));
+        let tenths = &shell.detail.elapsed_rolls[0];
+        assert!(!tenths.active);
+        assert_eq!(tenths.pos, 1.0);
+    }
+
+    #[test]
+    fn mmss_digits_roll_on_carry_and_snap_blank_crossings() {
+        let mut shell = playing_shell("time-mmss-roll");
+        shell.detail.video_duration = 660.0;
+        shell.detail.video_shown_position = 539.0;
+        shell.refresh_time_digits(100.0);
+        assert_eq!(
+            shell.detail.time_format,
+            crate::state::TimeLabelFormat::MinutesSeconds
+        );
+        let elapsed = &shell.detail.elapsed_rolls;
+        assert_eq!(elapsed[2].digit, Some(8), "8:59 minutes ones");
+        assert_eq!(elapsed[3].digit, None, "minutes tens blank at 8 min");
+
+        // 8:59 -> 9:00: seconds ones carries 9->0 and minutes ones
+        // 8->9, both single steps; seconds tens 5->0 is five steps.
+        shell.detail.video_shown_position = 540.0;
+        shell.refresh_time_digits(101.0);
+        let ones = &shell.detail.elapsed_rolls[0];
+        assert!(ones.active, "seconds ones carries");
+        assert_eq!(ones.target, 10.0);
+        assert!(
+            (ones.duration - TIME_ROLL_SECS).abs() < 1e-12,
+            "whole-seconds places keep the integer roll duration"
+        );
+        let minutes = &shell.detail.elapsed_rolls[2];
+        assert!(minutes.active, "minutes ones steps");
+        assert_eq!(minutes.target, 9.0);
+        let tens = &shell.detail.elapsed_rolls[1];
+        assert!(!tens.active, "seconds tens 5->0 snaps");
+        assert_eq!(tens.pos, 0.0);
+        assert!(shell.tick_time_digit_rolls(101.2));
+
+        // 9:59 -> 10:00: the minutes tens place appears by snap.
+        shell.detail.video_shown_position = 599.0;
+        shell.refresh_time_digits_snapping(102.0);
+        shell.detail.video_shown_position = 600.0;
+        shell.refresh_time_digits(103.0);
+        let minutes_tens = &shell.detail.elapsed_rolls[3];
+        assert_eq!(minutes_tens.digit, Some(1));
+        assert_eq!(minutes_tens.pos, 1.0);
+        assert!(!minutes_tens.active, "a blank place appearing snaps");
+        let minutes_ones = &shell.detail.elapsed_rolls[2];
+        assert!(minutes_ones.active, "minutes ones carries 9->0");
+        assert_eq!(minutes_ones.target, 10.0);
+    }
+
+    #[test]
+    fn time_digits_snap_when_the_format_switches() {
+        let mut shell = playing_shell("time-format-switch");
+        // Unknown total decomposes as whole seconds: 0:09.
+        shell.detail.video_duration = 0.0;
+        shell.detail.video_shown_position = 9.0;
+        shell.refresh_time_digits(100.0);
+        assert_eq!(
+            shell.detail.elapsed_rolls[0].digit,
+            Some(9),
+            "seconds ones at 0:09"
+        );
+
+        // The total lands short: the same indices now mean tenths and
+        // ones, where both deltas would read as one-step rolls. The
+        // switch snaps instead.
+        shell.detail.video_duration = 30.0;
+        shell.refresh_time_digits(101.0);
+        assert_eq!(
+            shell.detail.time_format,
+            crate::state::TimeLabelFormat::Tenths
+        );
+        let tenths = &shell.detail.elapsed_rolls[0];
+        assert_eq!(tenths.digit, Some(0));
+        assert!(!tenths.active, "no roll across a format switch");
+        assert_eq!(tenths.pos, 0.0);
+        let ones = &shell.detail.elapsed_rolls[1];
+        assert_eq!(ones.digit, Some(9));
+        assert!(!ones.active, "no roll across a format switch");
+        assert_eq!(ones.pos, 9.0);
     }
 
     #[test]

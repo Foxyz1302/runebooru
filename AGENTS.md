@@ -76,7 +76,7 @@ Source-only repo for now; no releases yet.
 
 ## Commands
 
-<- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (245).
+<- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (253).
 - Compiler cache: `kache` via `rustc-wrapper` in `~/.cargo/config.toml`
   (machine-global, wrapper line only — do not run `kache init`: no fish
   shims, daemon, or auto-delete wanted). Content-addressed store with
@@ -171,9 +171,13 @@ Source-only repo for now; no releases yet.
   (last sample + elapsed × speed, 50 ms poll ticks while playing with
   chrome visible; off while hidden/buffering/paused/scrubbing, samples
   re-anchor every 0.5 s). Time digits are per-place mono columns ticked
-  manually in poll: ones/higher roll ±1 steps (9→0 carry through a
-  duplicate row), tenths and every snap case (scrub, jumps, load,
-  hidden, reduced motion) land instantly.
+  manually in poll: every place rolls ±1 steps on natural progression
+  (9→0 carry through a duplicate row; tenths on a shorter 100 ms roll
+  so 1× playback flows), and every snap case (scrub, seeks/replay,
+  load, format switch, hidden, reduced motion) lands instantly. The
+  format follows the total: tenths under 60 s, whole-second `m:ss`
+  (minutes past 59 as `mmm:ss`, unknown total included) at/above it,
+  fixed per video once the total lands.
 - Loading UI in detail is unobtrusive: poster preview at the contained rect, a
   small bottom-left status chip (`bytes · %` for downloads) and a hairline
   progress bar on the image's bottom edge — no centred dialog. The spinner
@@ -268,11 +272,16 @@ Source-only repo for now; no releases yet.
 - Caption controls contrast: Rune draws the own-frame caption glyphs itself
   (transparent fill, OS-scheme polarity) over app content, so white glyphs
   vanished over bright posts. `view::controls::caption_backdrop` paints a
-  dark pill sized to the `ChromeInsets` reserve behind them on grid+detail
-  (stays when detail chrome hides; handlerless, so presses pass through and
-  the later-painted caption row wins), and `view` pins
-  `cx.caption_color(theme.text)` since the app theme is always dark. Gated
-  on non-zero insets, so it is absent headless/native-frame/full-screen.
+  dark pill behind them on grid+detail (stays when detail chrome hides;
+  handlerless, so presses pass through and the later-painted caption row
+  wins), and `view` pins `cx.caption_color(theme.text)` since the app
+  theme is always dark. The pill is the glyph cluster — 10 pt glyphs in
+  46 pt Windows rects or Linux round cells, layout derived from the
+  reported inset against Rune's caption constants — expanded by the
+  vertical padding (12 pt in the 44 band) on every side and centred on
+  the glyphs, not inset-wide shifted in by 6 (that read 24 pt inside /
+  12 pt outside on Windows). Gated on non-zero insets, so it is absent
+  headless/native-frame/full-screen.
 - A shared `CARGO_TARGET_DIR` across worktrees can silently relink stale
   artifacts (identical binary hash despite source changes; `touch` does not
   always fix it). After a suspicious rebuild, verify with sha256/`strings`
