@@ -212,6 +212,22 @@ pub fn thumb_band(tiles: &[Tile], offset: f32, viewport_height: f32) -> Band {
     band_with_margin(tiles, offset, viewport_height, margin)
 }
 
+/// Thumbnail-request extent for the `prefetch_thumbs` setting: on is the
+/// wider [`thumb_band`] (±1 viewport); off is the mounted band only
+/// ([`band`], ±[`BAND_PREFETCH_PX`]).
+pub fn thumb_band_with_prefetch(
+    tiles: &[Tile],
+    offset: f32,
+    viewport_height: f32,
+    prefetch: bool,
+) -> Band {
+    if prefetch {
+        thumb_band(tiles, offset, viewport_height)
+    } else {
+        band(tiles, offset, viewport_height)
+    }
+}
+
 fn band_with_margin(tiles: &[Tile], offset: f32, viewport_height: f32, margin: f32) -> Band {
     if tiles.is_empty() || !(viewport_height > 0.0) {
         return Band::default();
@@ -1024,6 +1040,43 @@ mod tests {
 
         assert_eq!(thumb_band(&tiles, 0.0, 0.0), Band::default());
         assert_eq!(thumb_band(&[], 0.0, viewport), Band::default());
+    }
+
+    #[test]
+    fn thumb_band_with_prefetch_off_is_the_mounted_band_only() {
+        let spec = GridSpec::default();
+        let tiles = grid_tiles(120, &spec);
+        let content_height = tiles
+            .iter()
+            .map(|tile| tile.rect.bottom())
+            .fold(0.0, f32::max);
+        let offset = content_height / 2.0;
+        let viewport = 800.0;
+
+        let mounted = band(&tiles, offset, viewport);
+        assert_eq!(
+            thumb_band_with_prefetch(&tiles, offset, viewport, false),
+            mounted,
+            "prefetch off requests exactly the mounted band"
+        );
+        let wide = thumb_band(&tiles, offset, viewport);
+        assert_eq!(
+            thumb_band_with_prefetch(&tiles, offset, viewport, true),
+            wide,
+            "prefetch on keeps the ±1 viewport extent"
+        );
+        assert!(
+            wide.first < mounted.first && wide.last > mounted.last,
+            "the wide band strictly contains the mounted band at mid-grid: {wide:?} vs {mounted:?}"
+        );
+        assert_eq!(
+            thumb_band_with_prefetch(&tiles, 0.0, 0.0, false),
+            Band::default()
+        );
+        assert_eq!(
+            thumb_band_with_prefetch(&[], 0.0, viewport, true),
+            Band::default()
+        );
     }
 
     #[test]

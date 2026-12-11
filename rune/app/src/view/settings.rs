@@ -408,6 +408,20 @@ pub(crate) fn settings_panel(
             |s| s.toggle_thumb_fade(),
         ))
         .child(toggle(
+            "animate-thumbs-toggle",
+            "animate thumbnails",
+            settings.animate_thumbs,
+            theme,
+            |s| s.toggle_animate_thumbs(),
+        ))
+        .child(toggle(
+            "prefetch-thumbs-toggle",
+            "prefetch thumbnails",
+            settings.prefetch_thumbs,
+            theme,
+            |s| s.toggle_prefetch_thumbs(),
+        ))
+        .child(toggle(
             "frosted-glass-toggle",
             "frosted glass",
             settings.frosted_glass,
@@ -689,6 +703,8 @@ mod tests {
             "drag-toggle",
             "edge-paging-toggle",
             "thumb-fade-toggle",
+            "animate-thumbs-toggle",
+            "prefetch-thumbs-toggle",
             "frosted-glass-toggle",
             "volume-slider",
             "video-mute",
@@ -718,6 +734,8 @@ mod tests {
             "edge-paging-toggle",
             "bottom-ui-toggle",
             "thumb-fade-toggle",
+            "animate-thumbs-toggle",
+            "prefetch-thumbs-toggle",
             "frosted-glass-toggle",
             "preload-slider",
             "large-gate-slider",

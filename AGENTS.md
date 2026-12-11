@@ -78,7 +78,7 @@ Source-only repo for now; no releases yet.
 
 ## Commands
 
-- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (435; +9 `leaf-pasteboard`, +4 `leaf-ui`; clone merge netted −9 vs 440 before this batch. Core via `core/Cargo.toml`, its `avif_media_decodes_for_ui_shells` fails pre-existing under the rune workspace's `default-features = false` core build, unrelated). Opt-in `--features profile` adds frame-profile logging (default off; +3 collector tests, +3 ignored manual harnesses).
+- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (438; +9 `leaf-pasteboard`, +4 `leaf-ui`; clone merge netted −9 vs 440 before this batch. Core via `core/Cargo.toml`, its `avif_media_decodes_for_ui_shells` fails pre-existing under the rune workspace's `default-features = false` core build, unrelated). Opt-in `--features profile` adds frame-profile logging (default off; +3 collector tests, +3 ignored manual harnesses).
 - Compiler cache: `kache` via `rustc-wrapper` in `~/.cargo/config.toml`
   (machine-global, wrapper line only — do not run `kache init`: no fish
   shims, daemon, or auto-delete wanted). Content-addressed store with
@@ -376,8 +376,12 @@ Source-only repo for now; no releases yet.
   touch pan). The settings panel shrink-wraps to content (`max_h`, no
   full-height empty tail). Thumbnail requests decode a full viewport past
   the visible area (`THUMB_PREFETCH_VIEWPORTS` in `grid/layout.rs`); the
-  mounted band stays ±200 px. Leaving detail follows the settled detail
-  post: paging live-updates `saved_grid_offset` (`sync_detail`, offset =
+  mounted band stays ±200 px. Settings `prefetch thumbnails` (default on,
+  both platforms) off requests the mounted band only
+  (`layout::thumb_band_with_prefetch`); turning it back on widens the next
+  `request_band`, in-flight requests are not cancelled. Leaving detail
+  follows the settled detail post: paging live-updates `saved_grid_offset`
+  (`sync_detail`, offset =
   tile_top − top_inset, GPUI `scroll_to_index`), any close-to-grid path
   (back/Esc, dismiss release/settle) restores there and rings that tile
   briefly (`highlight_id`, poll expiry, accent outline; reduced motion =
@@ -438,6 +442,11 @@ Source-only repo for now; no releases yet.
   Stills stay Display on Android even zoomed. Animated decodes are
   current-post-only in retention. The frame pump wakes on the decoded
   image's `is_animated()` (grid band included), never on classification.
+  Settings `animate thumbnails` (default on, both platforms) off puts
+  band tiles back on the still tier (first frame only, decoded handles
+  dropped on toggle either way) and stops the grid pump; detail
+  animation is untouched, and the band velocity gate above stays in
+  force regardless of the toggle.
 - Phone perf gates (2026-12-11; owner baselines in the phone backlog):
   animated band thumbnails paint through ONE shared `AnimationControl`
   (`Image::controlled`, `GridState.band_anim_control`); a decaying
@@ -915,6 +924,83 @@ Pending on-device checks, accumulated 2026-12-11:
   in line with the above, not a regression vs it), detail swipe 93 Hz,
   dismiss 75 Hz, details sheet 35 Hz, settings sheet 45 Hz. Sheets at
   ~22–28 ms are the outlier class (also see profile-pass findings).
+- **Perf-bisect audit + owner A/B (2026-12-11, branch `perf-bisect`)**:
+  toggles shipped — Settings `animate thumbnails` (`animate_thumbs`) and
+  `prefetch thumbnails` (`prefetch_thumbs`), both default ON on desktop
+  and Android, beside `fade in thumbnails`/`frosted glass`; the velocity
+  gate (3 pt / 150 ms settle) is unchanged and applies either way. Harness
+  numbers below are desktop `Runtime` headless, release, p50 ms/frame via
+  the ignored `bisect_profile_harness` (`--features profile`, Rune phase
+  rows: view/commit/layout/text/paint/apply wall, overlapping — never
+  summed). They are CPU ratios on this machine, **NOT Adreno evidence**:
+  headless has no GPU upload/encode, so GPU-only work (animated frame
+  uploads, blur passes, layer re-encode) appears only as CPU residue.
+  Owner device starting point: toggles frost/fade/ambience OFF gave grid
+  60–80 Hz, detail swipe 93 Hz, dismiss 75 Hz, details sheet 35 Hz,
+  settings sheet 45 Hz — vs pre-animated-band real-content grid 15–19 ms.
+  Audit per suspect:
+  - (a) Animated band at rest (12× 1×1 gif tiles — understates real
+    decode/upload): rest stills total 0.059 (paint 0.051); rest animated
+    playing 0.125 (paint 0.115, view/commit 0 — advancing paints the
+    retained tree); rest animated-off 0.059 (paint 0.051 — identical to
+    stills). Fast scroll: stills 0.649 (view 0.238, commit 0.475, layout
+    0.096, paint 0.127) vs animated-gated 0.628 (view 0.237, commit 0.467,
+    layout 0.070, paint 0.125) — the gate already accounts for the fling
+    case headless-side. Slow playing scroll (1 pt steps, band static):
+    paint 0.102. Device question is the GPU upload at rest/slow scroll,
+    which headless cannot see — step 1 below.
+  - (b) HUD on vs off, same fast scroll (72-bar graph populated): total
+    0.640 vs 0.665 p50 (view 0.234/0.247, paint 0.133/0.124); +76 graph
+    elements when on. CPU cost is noise headless; any Adreno cost is
+    72 tiny fill quads — step 3 below still decides it.
+  - (c) Prefetch churn, scripted fling (60 steps × 48 pt, 240 posts,
+    viewport 800): on = 104 distinct requested / peak pending 104; off =
+    89/89 (+17% requests on, at this tile size). `request_band` CPU
+    0.003 ms/step either way — UI-thread cost is nil; the suspect is
+    worker decode contention + working-set/LRU pressure during a fling,
+    which only the device measures — step 2 below.
+  - (d) Details sheet chips (200 tags on post, 60-chip cap mounted, 316
+    elements): rest total 0.137 (paint 0.079); wheel scroll 0.731 (view
+    0.116, commit 0.343, **layout 0.002**, paint 0.410, apply 0.104;
+    sheet offset reached 226 pt). The no-tags control does not scroll
+    (content fits the 248 pt sheet; offset stayed 0.0) — it is a rest
+    baseline (0.082), not a scroll baseline. Layout per scroll frame is
+    ~0: the wrap is solved at commit; per-frame cost is the view rebuild
+    (poll wake from the frost gate) + commit + paint walk of the chip
+    tree. Same ordering as the unmerged profile-pass findings (debug
+    build there: ~13.3 vs ~5.9 ms) — that branch was not merged at audit
+    time, so this was measured independently; do not re-litigate the
+    rejected `memo()`/`cache()`/virtual-rows variants recorded above.
+  - (e) Settings panel: wheel scroll at a 500 pt window (panel actually
+    overflows): total 0.199 (paint 0.153; view/commit/layout 0.000) —
+    retained scroll needs no rebuild headless. The phone's 45 Hz is
+    therefore not CPU view/layout either; same suspect class as the
+    plain sheet: GPU re-encode of the scrolled subtree inside a
+    presence/isolated layer. Perfetto decides (existing item above).
+  Verdict: no suspect explains 60–80 Hz on desktop-CPU evidence — every
+  delta above is sub-ms headless except the sheet scroll commit/paint
+  walk. The remaining candidates are GPU-side (animated uploads at
+  rest/slow scroll, HUD fills, prefetch worker contention, sheet/settings
+  re-encode), so the device A/B decides, in this order:
+  1. **Baseline, all bisect toggles on** (frost/fade/ambience in your
+     known-off state, HUD on for reading): same real-content search,
+     note grid fling Hz, slow-scroll/rest Hz with gif/webp tiles in
+     view, sheet Hz, settings Hz.
+  2. **`animate thumbnails` OFF**: re-measure grid fling (expect ~no
+     change — the velocity gate already freezes the band mid-fling) and
+     slow-scroll/rest over animated tiles (expect any gain here if
+     per-frame uploads were costing).
+  3. **`prefetch thumbnails` OFF**: re-measure grid fling Hz; note any
+     tile pop-in on fast stops (the known cost of off).
+  4. **HUD OFF** (`hud` toggle): capture `adb shell dumpsys gfxinfo
+     <pkg> framestats` percentiles for a fling with HUD on (step 3
+     state), then toggle HUD off and capture the same percentiles —
+     with the HUD off there is no on-screen Hz to read.
+  Sheets/settings with frost on/off are already owner-measured (sheet
+  plain ~34 ms / frosted 40–42 ms; toggles-off run sheet 35 Hz,
+  settings 45 Hz) — if steps 2–4 show nothing, the sheet/settings
+  re-encode suspect is next and needs the Perfetto capture above, not
+  another toggle.
 - Shell: immersive system bars in detail, IME/search focus, bottom_ui.
 
 ## Autonomous verification gaps (harness cannot prove; desktop eyeball)

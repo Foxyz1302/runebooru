@@ -89,6 +89,17 @@ pub struct StoredSettings {
     /// this search session instead of popping in. Old files keep the
     /// default (`true`) through the container serde default.
     pub thumb_fade: bool,
+    /// Grid: animated thumbnails decode motion-capable and advance in the
+    /// mounted band (still subject to the scroll-velocity pause). Off
+    /// decodes an animated-classified tile's first frame only, like the
+    /// pre-animated-band behaviour. Old files keep the default (`true`)
+    /// through the container serde default.
+    pub animate_thumbs: bool,
+    /// Grid: thumbnail decode requests reach one viewport past the visible
+    /// area on each side instead of only the mounted band (±200 px). Off
+    /// requests the mounted band only. Old files keep the default (`true`)
+    /// through the container serde default.
+    pub prefetch_thumbs: bool,
     /// Posts requested per search page (the Flutter `postsPerPage`): the UI
     /// only writes a `PAGE_SIZE_OPTIONS` value, but the file stores whatever
     /// it is given and shells normalize at the point of use. Old files
@@ -137,6 +148,8 @@ impl Default for StoredSettings {
             frosted_tags: true,
             frosted_glass: true,
             thumb_fade: true,
+            animate_thumbs: true,
+            prefetch_thumbs: true,
             page_size: PAGE_SIZE,
         }
     }
@@ -428,6 +441,14 @@ mod tests {
             "an old file keeps the thumb-fade default"
         );
         assert!(
+            settings.animate_thumbs,
+            "an old file keeps animated thumbnails on"
+        );
+        assert!(
+            settings.prefetch_thumbs,
+            "an old file keeps thumbnail prefetch on"
+        );
+        assert!(
             settings.frosted_glass,
             "an old file keeps frosted glass on"
         );
@@ -553,6 +574,33 @@ mod tests {
         let loaded = load_settings_from(&path);
         assert_eq!(loaded, settings);
         assert!(!loaded.thumb_fade);
+    }
+
+    #[test]
+    fn animate_and_prefetch_thumbs_round_trip_and_default_on() {
+        assert!(StoredSettings::default().animate_thumbs);
+        assert!(StoredSettings::default().prefetch_thumbs);
+
+        let path = temp_path();
+        let mut settings = StoredSettings::default();
+        settings.animate_thumbs = false;
+        settings.prefetch_thumbs = false;
+        save_settings_to(&path, &settings).unwrap();
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded, settings);
+        assert!(!loaded.animate_thumbs);
+        assert!(!loaded.prefetch_thumbs);
+
+        // Missing fields keep the on defaults (container serde default).
+        let written: StoredSettings = serde_json::from_str("{}").unwrap();
+        assert!(written.animate_thumbs);
+        assert!(written.prefetch_thumbs);
+
+        // A stored false survives verbatim.
+        let written: StoredSettings =
+            serde_json::from_str(r#"{"animate_thumbs": false, "prefetch_thumbs": false}"#).unwrap();
+        assert!(!written.animate_thumbs);
+        assert!(!written.prefetch_thumbs);
     }
 
     #[test]

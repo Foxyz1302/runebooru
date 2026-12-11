@@ -58,6 +58,15 @@ pub(crate) struct GridState {
     /// Fade thumbnails in when they first become ready (Settings:
     /// `thumb_fade`). Shared with the virtual item builder.
     pub(crate) thumb_fade: Rc<Cell<bool>>,
+    /// Decode animated-classified band tiles motion-capable and advance
+    /// them (Settings: `animate_thumbs`). Off decodes the first frame
+    /// only through the still tier; the scroll-velocity gate below stays
+    /// in force either way. Shared with the virtual item builder and the
+    /// poll frame-pump gate.
+    pub(crate) animate_thumbs: Rc<Cell<bool>>,
+    /// Request thumbnails one viewport past the visible area (Settings:
+    /// `prefetch_thumbs`). Off requests the mounted band only.
+    pub(crate) prefetch_thumbs: Rc<Cell<bool>>,
     /// Posts whose thumbnail begins its one-time fade this search
     /// session, claimed when the thumbnail lands ready. Cleared with the
     /// visible grid on a new search, source switch or stack restore; an
@@ -172,6 +181,8 @@ impl GridState {
         last_query: String,
         drag_scroll: bool,
         thumb_fade: bool,
+        animate_thumbs: bool,
+        prefetch_thumbs: bool,
     ) -> Self {
         let offset = Rc::new(Cell::new(0.0));
         let drag = Rc::new(DragScroll::new(drag_scroll, Rc::clone(&offset)));
@@ -188,6 +199,8 @@ impl GridState {
             pending: RefCell::new(HashSet::new()),
             failed: RefCell::new(HashSet::new()),
             thumb_fade: Rc::new(Cell::new(thumb_fade)),
+            animate_thumbs: Rc::new(Cell::new(animate_thumbs)),
+            prefetch_thumbs: Rc::new(Cell::new(prefetch_thumbs)),
             seen_thumbs: RefCell::new(HashSet::new()),
             thumb_fade_pending: Rc::new(RefCell::new(HashSet::new())),
             thumb_fade_due: Cell::new(false),
@@ -645,13 +658,15 @@ impl Shell {
                 self.grid.viewport_height.get(),
             );
             self.grid.band.set(band);
-            // Requests follow the wider thumb band (a viewport past the
-            // visible area on each side); the mounted band stored above
+            // Requests follow the thumb band (a viewport past the visible
+            // area on each side while `prefetch_thumbs` is on; the mounted
+            // band only while it is off); the mounted band stored above
             // still governs LRU protection in `evict`.
-            let thumb_band = layout::thumb_band(
+            let thumb_band = layout::thumb_band_with_prefetch(
                 &tiles,
                 self.grid.offset.get(),
                 self.grid.viewport_height.get(),
+                self.grid.prefetch_thumbs.get(),
             );
             layout::thumb_requests(
                 &tiles,
@@ -828,6 +843,7 @@ impl Shell {
             Rc::clone(&self.grid.drag),
             Rc::clone(&self.grid.thumb_fade_pending),
             Rc::clone(&self.grid.thumb_fade),
+            Rc::clone(&self.grid.animate_thumbs),
             Rc::clone(&self.grid.thumb_built),
             Rc::clone(&self.grid.thumb_withheld),
             Rc::clone(&self.grid.thumb_wake),
@@ -1055,6 +1071,55 @@ mod tests {
         assert!(
             tiles.iter().any(|tile| tile.rect.y > 2400.0),
             "the fixture grid reaches past twice the margin"
+        );
+    }
+
+    #[test]
+    fn request_band_prefetch_off_requests_mounted_band_only() {
+        let (_env, mut shell) = laid_out_shell("grid-prefetch-off", 120);
+        crate::app::setup(&mut shell, std::sync::Arc::new(|| {}));
+        shell.grid.viewport_height.set(800.0);
+        assert!(shell.prefetch_thumbs(), "prefetch defaults on");
+        shell.toggle_prefetch_thumbs();
+        assert!(!shell.prefetch_thumbs());
+        assert!(
+            !shell.grid.prefetch_thumbs.get(),
+            "the runtime cell follows"
+        );
+
+        shell.request_band();
+
+        let tiles = shell.grid.tiles.borrow().clone();
+        let pending = shell.grid.pending.borrow().clone();
+        let mounted = layout::band(&tiles, 0.0, 800.0);
+        let mounted_ids: HashSet<PostId> = layout::band_ids(&tiles, mounted).into_iter().collect();
+        assert!(!pending.is_empty(), "the mounted band still requests");
+        assert_eq!(
+            pending, mounted_ids,
+            "prefetch off: pending is exactly the mounted band ({mounted:?})"
+        );
+        // A tile one viewport below the fold (inside the wide thumb band
+        // but outside the mounted band) is not requested.
+        assert!(
+            tiles.iter().any(|tile| tile.rect.y > 800.0
+                && tile.rect.y <= 1600.0
+                && !mounted_ids.contains(&tile.id)
+                && !pending.contains(&tile.id)),
+            "below-fold prefetch tiles stay unrequested with prefetch off"
+        );
+
+        // Back on: the wider extent requests again (the already-pending
+        // mounted ids stay; below-fold ids join).
+        shell.toggle_prefetch_thumbs();
+        assert!(shell.prefetch_thumbs());
+        shell.request_band();
+        let pending_on = shell.grid.pending.borrow().clone();
+        assert!(
+            tiles.iter().any(|tile| pending_on.contains(&tile.id)
+                && tile.rect.y > 800.0
+                && tile.rect.y <= 1600.0
+                && !mounted_ids.contains(&tile.id)),
+            "prefetch back on restores below-fold requests"
         );
     }
 

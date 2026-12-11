@@ -32,6 +32,9 @@ pub(crate) struct GridItems {
     drag: Rc<DragScroll>,
     thumb_fade_pending: Rc<RefCell<std::collections::HashSet<PostId>>>,
     thumb_fade: Rc<Cell<bool>>,
+    /// Animated band tiles decode motion-capable only while this is on
+    /// (Settings: `animate_thumbs`); off is the first-frame still tier.
+    animate_thumbs: Rc<Cell<bool>>,
     thumb_built: Rc<RefCell<std::collections::HashSet<PostId>>>,
     thumb_withheld: Rc<RefCell<std::collections::HashSet<PostId>>>,
     thumb_wake: Rc<RefCell<Option<Waker>>>,
@@ -65,6 +68,7 @@ impl GridItems {
         drag: Rc<DragScroll>,
         thumb_fade_pending: Rc<RefCell<std::collections::HashSet<PostId>>>,
         thumb_fade: Rc<Cell<bool>>,
+        animate_thumbs: Rc<Cell<bool>>,
         thumb_built: Rc<RefCell<std::collections::HashSet<PostId>>>,
         thumb_withheld: Rc<RefCell<std::collections::HashSet<PostId>>>,
         thumb_wake: Rc<RefCell<Option<Waker>>>,
@@ -90,6 +94,7 @@ impl GridItems {
             drag,
             thumb_fade_pending,
             thumb_fade,
+            animate_thumbs,
             thumb_built,
             thumb_withheld,
             thumb_wake,
@@ -162,18 +167,25 @@ impl GridItems {
         }
         let path = tile.thumb_path.as_ref()?;
         if let Some(image) = self.images.borrow().get(&tile.id).cloned() {
-            return Some(image);
+            // A cached motion-capable handle must not keep advancing
+            // after the setting goes off (the toggle clears the map,
+            // but a cell flipped without it re-decodes here too).
+            if self.animate_thumbs.get() || !image.is_animated() {
+                return Some(image);
+            }
         }
         // Animated-classified tiles decode through Rune's scaled-animation
-        // path: plain `file_scaled` keeps frame 0 only, while opting into
-        // streaming over the grid budget keeps the motion (eager for small
-        // thumb animations, streamed for large ones) in the mounted band.
-        // A still preview under an animated classification decodes as a
+        // path while `animate_thumbs` is on: plain `file_scaled` keeps
+        // frame 0 only, while opting into streaming over the grid budget
+        // keeps the motion (eager for small thumb animations, streamed
+        // for large ones) in the mounted band. With the setting off every
+        // tile takes the still tier — the pre-animated-band decode. A
+        // still preview under an animated classification decodes as a
         // still either way. The poll frame pump wakes on the decoded
         // image's own `is_animated()`. Both paths carry the raised source
         // budget so an oversized thumb-fallback source downscales instead
         // of failing.
-        let image = if tile.animated {
+        let image = if tile.animated && self.animate_thumbs.get() {
             self.cache.file_scaled_with_limits(
                 path,
                 self.tile_width.get(),
@@ -292,7 +304,7 @@ impl VirtualItems for GridItems {
         // previews under an animated classification keep the plain
         // zero-overhead handle (a control on a still buys nothing).
         let pixels = shown_image.map(|image| {
-            if tile.animated && image.is_animated() {
+            if tile.animated && self.animate_thumbs.get() && image.is_animated() {
                 image.controlled(&self.band_anim_control)
             } else {
                 image.pixels().clone()

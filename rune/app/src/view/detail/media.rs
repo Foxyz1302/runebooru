@@ -106,6 +106,11 @@ pub(crate) fn animated_image_visible(shell: &Shell) -> bool {
             .get(&post.id)
             .is_some_and(|image| image.is_ready() && image.is_animated());
     }
+    // With animated thumbnails off, band tiles decode first-frame stills:
+    // nothing advances, so the pump stays off regardless of the gate.
+    if !shell.grid.animate_thumbs.get() {
+        return false;
+    }
     // The velocity gate froze the band transport: frames do not advance,
     // so the vsync pump would spin for nothing. Poll's settle path owns
     // the resume (and re-arms this pump by clearing the flag).
