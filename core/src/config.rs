@@ -48,8 +48,11 @@ pub struct StoredSettings {
     pub video_volume: u8,
     pub video_muted: bool,
     pub video_loop: bool,
-    /// Desktop detail: ambient follows the playing video (Android has no
-    /// CPU frames and always stays on the static poster).
+    /// Detail video ambience: the sharp video element gets a blurred,
+    /// enlarged clone behind it (GPU clone-blur, both platforms — no CPU
+    /// frame sampling). Default differs by platform (see
+    /// [`default_video_ambience`]); a stored value always wins.
+    #[serde(default = "default_video_ambience")]
     pub video_ambience: bool,
     /// Show the diagnostic performance overlay (UI/video frame pacing).
     pub perf_hud: bool,
@@ -98,6 +101,18 @@ fn default_page_size() -> u32 {
     PAGE_SIZE
 }
 
+/// Platform default for `video_ambience` when a settings file does not
+/// carry the field: on for desktop, off on Android. The clone-blur glow
+/// is an extra full-screen blur pyramid over the video's layer target;
+/// on Android that stacks on a 4K60 decode path that already measures
+/// GPU-bound on the target phone, and it is unmeasured there — new
+/// installs stay off until an on-device check says otherwise. Desktop
+/// GPUs absorb the pyramid comfortably, so desktop defaults on. A
+/// stored value (either platform) is preserved verbatim.
+pub fn default_video_ambience() -> bool {
+    !cfg!(target_os = "android")
+}
+
 impl Default for StoredSettings {
     fn default() -> Self {
         Self {
@@ -108,7 +123,7 @@ impl Default for StoredSettings {
             video_volume: 100,
             video_muted: false,
             video_loop: false,
-            video_ambience: true,
+            video_ambience: default_video_ambience(),
             perf_hud: false,
             grid_layout: "waterfall".to_owned(),
             smooth_scroll: true,
@@ -398,7 +413,11 @@ mod tests {
         assert_eq!(settings.video_volume, 100);
         assert!(!settings.video_muted);
         assert!(!settings.video_loop);
-        assert!(settings.video_ambience, "old files default ambience on");
+        assert_eq!(
+            settings.video_ambience,
+            default_video_ambience(),
+            "old files get the platform ambience default"
+        );
         assert!(!settings.perf_hud);
         assert!(
             settings.edge_paging,
@@ -422,6 +441,27 @@ mod tests {
             "user@example.invalid"
         );
         assert_eq!(settings.account(SOURCE_GELBOORU).key, "abcdef");
+    }
+
+    #[test]
+    fn video_ambience_default_is_platform_gated_and_stored_values_win() {
+        // The platform default fn is the single source for both the
+        // struct Default and the serde-missing-field default.
+        assert_eq!(default_video_ambience(), !cfg!(target_os = "android"));
+        assert_eq!(
+            StoredSettings::default().video_ambience,
+            default_video_ambience()
+        );
+        // A stored value survives on both platforms, whichever way the
+        // platform default points on this build.
+        for stored in [true, false] {
+            let json = format!(r#"{{"video_ambience": {stored}}}"#);
+            let settings: StoredSettings = serde_json::from_str(&json).unwrap();
+            assert_eq!(settings.video_ambience, stored, "stored {stored} preserved");
+        }
+        // Missing field -> serde default fn (== struct default here).
+        let settings: StoredSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(settings.video_ambience, default_video_ambience());
     }
 
     #[test]

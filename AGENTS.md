@@ -78,7 +78,7 @@ Source-only repo for now; no releases yet.
 
 ## Commands
 
-- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (440; +9 `leaf-pasteboard`, +4 `leaf-ui`; core via `core/Cargo.toml`, its `avif_media_decodes_for_ui_shells` fails pre-existing under the rune workspace's `default-features = false` core build, unrelated).
+- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (431; +9 `leaf-pasteboard`, +4 `leaf-ui`; +1 core config test. Net −9 vs 440: sampled-ambiency tests deleted with the path, clone tests added. Core's `avif_media_decodes_for_ui_shells` fails pre-existing under the rune workspace's `default-features = false` core build, unrelated).
 - Compiler cache: `kache` via `rustc-wrapper` in `~/.cargo/config.toml`
   (machine-global, wrapper line only — do not run `kache init`: no fish
   shims, daemon, or auto-delete wanted). Content-addressed store with
@@ -514,44 +514,39 @@ Source-only repo for now; no releases yet.
   to it — one double-tap lands on actual delivered pixels, pinch can
   continue to the headroom cap); `Zoom::reset` keeps the native
   size/ceiling so an Escape reset doesn't drop the cap.
-  Ambient is one 64 px box-blurred `Pixels` texture — keep the baked recipe
-  (owned static source). Desktop video ambience (`video_ambience` setting,
-  default on): while a settled detail page shows a playing/paused/ended video,
-  the ambient source is replaced by a live sample of the latest worker
-  frame (`state/detail/ambient.rs` `poll_video_ambilight` → `Pixels::
-  with_rgba` borrow, centre-sampled `prepare_sampled`, same 3-pass blur +
-  wash) at ~10 fps, gated on the session `frame_seq` + handle id and an
-  identical-image check (no texture swap, no flicker); the pager blend key
-  carries the sample revision. Sampling pauses while the pager drags/
-  settles or a dismiss owns the page, and resumes on the settled page;
-  the poster stays underneath until the first frame lands. Setting
-  `video_ambience` (default on, desktop-only toggle) disables sampling
-  and falls back to the poster. Successive samples cross-blend over
-  140 ms (the 100 ms sample interval, so playback glow flows instead of
-  swapping at scene cuts): `live` stays the blend target (`LiveBlend`
-  holds the from-image + start; `AmbientKey.blend_t`/`blend_active`
-  quantize progress/active so promotion rebuilds exactly once). A
-  mid-blend retarget bakes the displayed mix (`detail/ambient.rs`
-  `blend_raw`, no scrim) as the new from-image, so there is no jump back;
-  a pager/dismiss drag *folds* the running blend at its current progress
-  into the live image (revision bumped) and the pager crossfade takes
-  over from exactly what was on screen — never layer a live blend under
-  the pager blend. `detail_ambient_wake_due` arms 60 fps frame-cadence
-  wakes while a blend runs on a settled page. The first sample of a
-  post/session still lands instantly over the poster. Android keeps the
-  static poster ambient **by design** (owner report "not working on
-  phone" is this, not a bug): its frames are `AHardwareBuffer`s in a
-  `NativeSurface` — at the `1ecebea` pin Rune exposes no CPU readback
-  (`HardwareBuffer` has no lock API, `Frame.source` is crate-private),
-  the Kotlin `ImageReader` usage is `GPU_SAMPLED_IMAGE|GPU_COLOR_OUTPUT`
-  only (no `CPU_READ`, so `AHardwareBuffer_lock` would fail and adding
-  the usage risks the GPU-copy path that is already the 4K bottleneck),
-  mpv `screenshot-to-file` via `Engine::command` would read back and
-  PNG-encode the *full surface* (up to 1220×2170) on mpv's core thread
-  with no completion callback, and a Kotlin plane copy has no CPU planes
-  on a hardware-buffer image. Revisit only if upstream exposes a cheap
-  frame grab/readback. Headless proof: `--open 10` fixture
-  video at 2.5 s, ambience on vs off top-band gradient vs uniform poster.
+  Ambient is one 64 px box-blurred `Pixels` texture (poster sources,
+  pager crossfade) — keep the baked recipe (owned static source). Video
+  ambience (`video_ambience` setting) is GPU clone-blur, not sampling:
+  while a settled detail page shows a playing/paused/ended video, the
+  view draws the same video texture a second time behind the sharp
+  front element, scaled 1.45x about the video centre with `El::blur`
+  (56 device px, expressed in points as 56/ui.scale) at 0.85 layer
+  opacity (`view/detail/media.rs` `detail-video-glow-*`, gated by
+  `Shell::ambilight_clone_visible` in `state/detail/ambient.rs`:
+  ambience on + settled current post + session has a frame; the clone
+  hides during pager drag/settle/dismiss and the poster ambient shows
+  underneath). Desktop clones share the worker `Pixels` handle; Android
+  clones share the `NativeSurface` (Rune draws one surface from multiple
+  elements without duplicating the GPU frame — per-draw rect/filter/
+  opacity; the AHB import and its fence are per pushed frame, shared).
+  The blurred clone's edge melting into the poster ambient is the beam
+  falloff (measured portrait snap: near-edge (145,205,8) vs far-field
+  bg (18,19,20); the old uniform sampled wash was flat (76,80,11)
+  everywhere). Defaults are platform-split (`default_video_ambience` in
+  core config): **on desktop, off on Android** — a stored value always
+  wins, missing-field files get the platform default. Android defaults
+  off because the blur pyramid stacks on a 4K60 path that already
+  measures GPU-bound on the target phone and the clone is unmeasured
+  there (code compiles for aarch64; double-draw + blur + cost on device
+  are owner checks — the Settings toggle now shows on Android too so
+  the phone can flip it). Cost shape: one isolated layer target
+  (bounds grown 3 sigma, pooled/bucketed) + Reduced-mode 4-pass blur
+  (prefilter + 2 reduced passes at sigma/3 clamp 8x + reconstruct) per
+  frame over the grown clone rect; first mount can spike on target
+  allocation. The old sampled path (10 fps `prepare_sampled` +
+  140 ms interpolation) is deleted; `frame_seq` stays (worker fps
+  stats). Headless proof: `--open 10` fixture video at 2.5 s,
+  portrait + landscape snaps, gradient vs sampled baseline.
   Live chrome frost is `El::backdrop_blur`, which
   exists at the pin (batched, compact union copy, CPU-parity); `El::shader`
   never receives backdrop pixels and `system_material` falls back to fill
@@ -834,7 +829,10 @@ Pending on-device checks, accumulated 2026-12-11:
   double-tap lands on delivered 1:1). Video round 2: stall a streamed
   video (Buffering chip with chrome hidden, frozen seek/digits, no
   snap-back on resume); volume slider drag audibility + persistence;
-  touch-dragging the 80 pt slider.
+  touch-dragging the 80 pt slider; **clone-blur ambience on Android**:
+  toggle `video ambience` on (default off there), check the glow/beams
+  render from the AHB surface and 4K60 frame times vs toggle-off —
+  flip the platform default only if the cost fits.
 - Grid: real rotation anchor; tile fade-in cost at 120 Hz (toggle off
   comparison), stack-pop restore fade and return-ring visibility (~1 s,
   ring+halo+flash) on busy thumbnails; dynamic zoom pinch feel on
