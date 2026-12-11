@@ -78,7 +78,7 @@ Source-only repo for now; no releases yet.
 
 ## Commands
 
-- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (417; +9 `leaf-pasteboard`, +4 `leaf-ui`; core via `core/Cargo.toml`, its `avif_media_decodes_for_ui_shells` fails pre-existing under the rune workspace's `default-features = false` core build, unrelated).
+- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (419; +9 `leaf-pasteboard`, +4 `leaf-ui`; core via `core/Cargo.toml`, its `avif_media_decodes_for_ui_shells` fails pre-existing under the rune workspace's `default-features = false` core build, unrelated).
 - Compiler cache: `kache` via `rustc-wrapper` in `~/.cargo/config.toml`
   (machine-global, wrapper line only — do not run `kache init`: no fish
   shims, daemon, or auto-delete wanted). Content-addressed store with
@@ -501,6 +501,32 @@ Source-only repo for now; no releases yet.
   over 1080p60 portrait, legibility over white/black art. If the
   large-surface video bar demands it, gate there first
   (`VIDEO_BAR_BLUR_SIGMA` → 0 in `chrome.rs`).
+  Settings toggle "frosted glass" (`StoredSettings.frosted_glass`, default
+  on, both platforms): off drops every frosted surface to σ0 through the
+  one `controls::frost_blur(enabled, σ)` helper — fills stay translucent
+  (the degraded look, cheapest path; opaque fills when off were considered
+  and rejected as a bigger diff for a look nobody asked for). It exists
+  because the Adreno cost is unmeasured and may be tanking phone fps
+  alongside the other heavy features; the backlog measurement below is
+  unchanged. Desktop no-blur diagnosis (2026-12-11, owner screenshot sharp
+  tiles through the capsule, build eb95f5d; headless and phone blur):
+  headless GPU-offscreen on the same machine/driver measures blur working
+  (scrolled fixture snap σ16 gradient 0.17–0.19 vs σ0 2.6–3.2 in the
+  capsule bands, tiles outside bit-identical), and an unmapped-wl_surface
+  caps probe on the owner's NVIDIA 580 Wayland surface reports
+  `supportedUsageFlags=0x9f` (TRANSFER_SRC included) +
+  PREMULTIPLIED — so "transparent swapchain caps lack COPY_SRC" is refuted
+  for this machine (Rune requests caps∩COPY_SRC eagerly off Metal and
+  wgpu-hal applies it verbatim). App structure is also verified correct
+  post-restructure (capsule fill+blur on the same `topbar-capsule` element,
+  tree σ16). Remaining real-window-only branches, undiscriminated without
+  a real-window run: the damage-armed retained path (borrowed pass +
+  cached pyramid epoch; headless never arms), permanent CpuPainter
+  fallback when transparent-window GPU startup fails (no Vulkan retry,
+  blur degraded), and GL/XWayland adapter fallback. Upstream issue drafted
+  (unfiled) in the frost-diag handoff; owner re-check: steady capsule over
+  busy tiles with the toggle on — visibly melted or still sharp (if still
+  sharp, capture stderr with `RUNE_GPU_LOG=1`).
 <- Desktop corners: transparent window on desktop only
   (`App::transparent(!cfg!(target_os = "android"))` in `app.rs`; Android
   stays opaque), outermost `app-root` fill alpha-0 (`app_root_fill`),

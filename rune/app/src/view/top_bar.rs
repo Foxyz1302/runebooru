@@ -208,7 +208,7 @@ pub(crate) fn top_bar(
         .gap(if narrow { 6.0 } else { 8.0 })
         .items_center()
         .radius(CAPSULE_H / 2.0)
-        .backdrop_blur(frost_blur(CAPSULE_BLUR_SIGMA))
+        .backdrop_blur(frost_blur(shell.frosted_glass(), CAPSULE_BLUR_SIGMA))
         .fill(theme.card.alpha(CAPSULE_FILL_ALPHA))
         .shadow(2.0, 14.0, rune::Color::BLACK.alpha(0.35))
         .window_drag();
@@ -375,6 +375,40 @@ mod tests {
             fill_alpha(capsule)
         );
         assert!(frosted_keys(&els).is_empty());
+    }
+
+    #[test]
+    fn capsule_frost_toggle_off_is_fill_only_and_back_on_restores_sigma() {
+        let env = TestEnv::new("capsule-frost-toggle");
+        let mut rt = Runtime::new(
+            env.shell_with_posts(20),
+            view,
+            (1280.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        frame(&mut rt, 2);
+        assert!(rt.state.frosted_glass(), "frosted glass defaults on");
+
+        rt.update(|shell, _| shell.toggle_frosted_glass());
+        frame(&mut rt, 2);
+        let els = rt.elements();
+        let capsule = frost_info(&els, "topbar-capsule");
+        assert_eq!(capsule.backdrop_blur, 0.0, "the toggle off drops σ to 0");
+        assert!(
+            (fill_alpha(capsule) - CAPSULE_FILL_ALPHA).abs() < 1e-4,
+            "the translucent fill stays when blur is off: {}",
+            fill_alpha(capsule)
+        );
+        assert!(frosted_keys(&els).is_empty(), "nothing is frosted");
+
+        rt.update(|shell, _| shell.toggle_frosted_glass());
+        frame(&mut rt, 2);
+        let els = rt.elements();
+        assert_eq!(
+            frost_info(&els, "topbar-capsule").backdrop_blur,
+            CAPSULE_BLUR_SIGMA,
+            "the toggle back on restores the capsule sigma"
+        );
     }
 
     #[test]

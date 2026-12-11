@@ -672,7 +672,12 @@ pub(crate) fn caption_backdrop(
 pub(crate) const FROST_SATURATION: f32 = 0.75;
 pub(crate) const FROST_BRIGHTNESS: f32 = 0.9;
 
-pub(crate) fn frost_blur(sigma: f32) -> rune::BackdropBlur {
+pub(crate) fn frost_blur(enabled: bool, sigma: f32) -> rune::BackdropBlur {
+    if !enabled {
+        // σ0 is a documented no-op: no blur record, no vibrancy filter;
+        // the element's translucent fill draws alone.
+        return rune::BackdropBlur::new(0.0);
+    }
     rune::BackdropBlur::new(sigma)
         .saturate(FROST_SATURATION)
         .brightness(FROST_BRIGHTNESS)
@@ -735,7 +740,7 @@ mod tests {
     fn frost_blur_applies_the_shared_vibrancy_chain() {
         assert_eq!(FROST_SATURATION, 0.75, "pinned frost saturation");
         assert_eq!(FROST_BRIGHTNESS, 0.9, "pinned frost brightness");
-        let blur = frost_blur(16.0);
+        let blur = frost_blur(true, 16.0);
         assert_eq!(blur.sigma(), 16.0);
         assert_eq!(
             blur.matrix(),
@@ -743,7 +748,14 @@ mod tests {
                 .then(rune::ColorMatrix::brightness(FROST_BRIGHTNESS)),
             "every frosted surface desaturates then darkens the blurred backdrop"
         );
-        assert_eq!(frost_blur(20.0).sigma(), 20.0, "sigma stays per surface");
+        assert_eq!(frost_blur(true, 20.0).sigma(), 20.0, "sigma stays per surface");
+        let off = frost_blur(false, 16.0);
+        assert_eq!(off.sigma(), 0.0, "the toggle off drops the blur record");
+        assert_eq!(
+            off.matrix(),
+            rune::ColorMatrix::IDENTITY,
+            "the toggle off discards the vibrancy chain with the blur"
+        );
     }
 
     #[test]

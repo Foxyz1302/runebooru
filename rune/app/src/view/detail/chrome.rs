@@ -294,6 +294,7 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
     // Reversed (thumb-reach) layout: back/tags anchor to the bottom strip
     // instead of the top; the counter stays top-right as information.
     let reversed = shell.bottom_ui();
+    let frosted_glass = shell.frosted_glass();
     // On video posts the bottom bar owns the lowest strip; tags floats above
     // the seek track instead of overlapping the play chip.
     let tags_bottom = if shell.current_video_id().is_some() {
@@ -318,7 +319,7 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
         .px(12.0)
         .center()
         .radius(8.0)
-        .backdrop_blur(frost_blur(CHIP_BLUR_SIGMA))
+        .backdrop_blur(frost_blur(frosted_glass, CHIP_BLUR_SIGMA))
         .fill(theme.card.alpha(CHIP_FILL_ALPHA))
         .cursor(rune::Cursor::Pointer)
         .on_press(|s: &mut Shell, tx: &mut Tx| s.close_detail_at(tx.clock()))
@@ -345,7 +346,7 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
             .px(8.0)
             .py(4.0)
             .radius(6.0)
-            .backdrop_blur(frost_blur(CHIP_BLUR_SIGMA))
+            .backdrop_blur(frost_blur(frosted_glass, CHIP_BLUR_SIGMA))
             .fill(theme.card.alpha(CHIP_FILL_ALPHA))
             .child(counter),
     );
@@ -364,7 +365,7 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
                 .size(40.0, 44.0)
                 .center()
                 .radius(8.0)
-                .backdrop_blur(frost_blur(CHIP_BLUR_SIGMA))
+                .backdrop_blur(frost_blur(frosted_glass, CHIP_BLUR_SIGMA))
                 .fill(theme.card.alpha(CHIP_FILL_ALPHA))
                 .on_press(|s: &mut Shell| s.step_detail(-1))
                 .child(icon_text(icons::CHEVRON_LEFT, 22.0, theme.text)),
@@ -383,7 +384,7 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
                 .size(40.0, 44.0)
                 .center()
                 .radius(8.0)
-                .backdrop_blur(frost_blur(CHIP_BLUR_SIGMA))
+                .backdrop_blur(frost_blur(frosted_glass, CHIP_BLUR_SIGMA))
                 .fill(theme.card.alpha(CHIP_FILL_ALPHA))
                 .on_press(|s: &mut Shell| s.step_detail(1))
                 .child(icon_text(icons::CHEVRON_RIGHT, 22.0, theme.text)),
@@ -406,7 +407,7 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
             .px(12.0)
             .center()
             .radius(8.0)
-            .backdrop_blur(frost_blur(CHIP_BLUR_SIGMA))
+            .backdrop_blur(frost_blur(frosted_glass, CHIP_BLUR_SIGMA))
             .fill(theme.card.alpha(CHIP_FILL_ALPHA))
             .cursor(rune::Cursor::Pointer)
             .on_press(|s: &mut Shell| {
@@ -711,7 +712,7 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
                     .absolute(safe_left, safe_top + (content_height - 54.0).max(EDGE))
                     .w(content_width)
                     .h(54.0)
-                    .backdrop_blur(frost_blur(VIDEO_BAR_BLUR_SIGMA))
+                    .backdrop_blur(frost_blur(frosted_glass, VIDEO_BAR_BLUR_SIGMA))
                     .fill(theme.bg.alpha(VIDEO_BAR_FILL_ALPHA))
                     .a11y_hidden(),
             );
@@ -1329,6 +1330,49 @@ mod tests {
                 "{key} is frosted over the video"
             );
         }
+    }
+
+    #[test]
+    fn frost_toggle_off_drops_chip_and_video_bar_sigma_to_zero() {
+        let (mut rt, _tree) = video_shell("video-chrome-frost-toggle", VideoState::Paused);
+        assert!(rt.state.frosted_glass(), "frosted glass defaults on");
+        assert_eq!(
+            frost_info(&rt.elements(), "video-scrim").backdrop_blur,
+            VIDEO_BAR_BLUR_SIGMA,
+            "the bar is frosted while the toggle is on"
+        );
+
+        rt.update(|shell, _| shell.toggle_frosted_glass());
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        let els = rt.elements();
+        for key in ["detail-back", "detail-counter", "detail-tags", "video-scrim"] {
+            assert_eq!(
+                frost_info(&els, key).backdrop_blur,
+                0.0,
+                "{key} is fill-only while frosted glass is off"
+            );
+        }
+        assert!(
+            frosted_keys(&els).is_empty(),
+            "no frosted element remains: {:?}",
+            frosted_keys(&els)
+        );
+
+        rt.update(|shell, _| shell.toggle_frosted_glass());
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        let els = rt.elements();
+        assert_eq!(
+            frost_info(&els, "video-scrim").backdrop_blur,
+            VIDEO_BAR_BLUR_SIGMA,
+            "the toggle back on restores the video bar sigma"
+        );
+        assert_eq!(
+            frost_info(&els, "detail-back").backdrop_blur,
+            CHIP_BLUR_SIGMA,
+            "the toggle back on restores the chip sigma"
+        );
     }
 
     fn feedback_stage(shell: &Shell, _cx: &mut rune::Cx<Shell>) -> El {

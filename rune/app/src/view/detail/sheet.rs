@@ -76,7 +76,7 @@ pub(crate) fn detail_sheet(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) ->
         .padding(16.0)
         .gap(8.0)
         .radius(16.0)
-        .backdrop_blur(frost_blur(SHEET_BLUR_SIGMA))
+        .backdrop_blur(frost_blur(shell.frosted_glass(), SHEET_BLUR_SIGMA))
         .fill(theme.card.alpha(SHEET_FILL_ALPHA))
         .shadow(-2.0, 16.0, rune::Color::BLACK.alpha(0.35))
         // Presence slide: up from below + fade on open, reverse on close.
@@ -1050,6 +1050,28 @@ mod tests {
         assert!(
             (sheet_alpha - super::SHEET_FILL_ALPHA).abs() < 1e-4,
             "the fill still draws at its translucent alpha: {sheet_alpha}"
+        );
+
+        // The Settings toggle off drops σ to 0 the same way, fill intact,
+        // and back on restores the sheet sigma.
+        rt.set_system_reduced_transparency(false);
+        rt.update(|shell, _| shell.toggle_frosted_glass());
+        frame(&mut rt, 2);
+        let els = rt.elements();
+        let sheet = frost_info(&els, "detail-sheet");
+        assert_eq!(sheet.backdrop_blur, 0.0, "the toggle off drops σ to 0");
+        let sheet_alpha = sheet.effective_fill.unwrap_or(sheet.fill).a;
+        assert!(
+            (sheet_alpha - super::SHEET_FILL_ALPHA).abs() < 1e-4,
+            "the fill still draws at its translucent alpha: {sheet_alpha}"
+        );
+
+        rt.update(|shell, _| shell.toggle_frosted_glass());
+        frame(&mut rt, 2);
+        assert_eq!(
+            frost_info(&rt.elements(), "detail-sheet").backdrop_blur,
+            super::SHEET_BLUR_SIGMA,
+            "the toggle back on restores the sheet sigma"
         );
     }
 }
