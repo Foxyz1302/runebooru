@@ -22,6 +22,27 @@ use super::Shell;
 
 pub(crate) use video::VideoState;
 
+/// Digit places tracked by the rolling time label: index 0 is tenths,
+/// 1 is ones, then tens/hundreds/... — 8 places cover any real runtime.
+pub(crate) const TIME_ROLL_PLACES: usize = 8;
+
+/// One odometer digit cell of the video time label. `pos` is the column's
+/// continuous digit position (resting values are whole digits; a roll
+/// animates `from → target`, which may be -1 or 10 across a 9↔0 wrap —
+/// the view's column has duplicate 9/0 rows at both ends for exactly
+/// that). `digit` is the place's current digit (`None` = blank leading
+/// place). Rolls are ticked manually in poll like the pager, so they
+/// play identically in instant poll commits.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct DigitRoll {
+    pub(crate) pos: f32,
+    pub(crate) from: f32,
+    pub(crate) target: f32,
+    pub(crate) start: f64,
+    pub(crate) active: bool,
+    pub(crate) digit: Option<u8>,
+}
+
 /// Transient double-tap feedback shown over a video post.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DetailFeedback {
@@ -73,6 +94,22 @@ pub(crate) struct DetailState {
     pub(crate) video_ui_text: String,
     /// Last sampled playhead/duration, in seconds, for the scrub bar.
     pub(crate) video_position: f64,
+    /// Position the chrome renders at: the sampled playhead extrapolated
+    /// to `ui.now` while playing (see `Shell::video_display_position`),
+    /// refreshed by poll ticks and seeks. Equals `video_position` whenever
+    /// extrapolation is gated off (paused, buffering, scrubbing).
+    pub(crate) video_shown_position: f64,
+    /// True while the seek bar is being dragged: extrapolation is off and
+    /// the shown position is exactly the drag target, with no lag.
+    pub(crate) video_scrubbing: bool,
+    /// Last extrapolated-display tick (`ui.now` seconds). Poll also runs
+    /// on every video-frame wake, so the 50 ms display cadence is gated
+    /// on this instead of rebuilding the view per frame.
+    pub(crate) video_display_tick_at: f64,
+    /// Per-place roll state for the elapsed and total time-label digits;
+    /// refreshed from the shown position/duration whenever either moves.
+    pub(crate) elapsed_rolls: [DigitRoll; TIME_ROLL_PLACES],
+    pub(crate) total_rolls: [DigitRoll; TIME_ROLL_PLACES],
     pub(crate) video_duration: f64,
     /// Cached extent in seconds (0 when a local file has no cache).
     pub(crate) video_buffered: f64,
@@ -120,6 +157,11 @@ pub(crate) struct DetailState {
     pub(crate) chrome_tap_suppressed: bool,
     /// Last pointer position seen by hover tracking (desktop chrome reveal).
     pub(crate) hover_last: [f32; 2],
+    /// Last applied video-cursor visibility request (desktop): true while
+    /// the OS cursor is hidden over playing video with chrome hidden. Polled
+    /// against [`Shell::video_cursor_should_hide`] so transitions apply
+    /// exactly once.
+    pub(crate) cursor_hidden: bool,
     /// Transient video double-tap feedback: kind and the `Tx::clock` time
     /// it was shown. Cleared by poll after the feedback window.
     pub(crate) feedback: Option<(DetailFeedback, f64)>,
@@ -169,6 +211,11 @@ impl Default for DetailState {
             buffering: false,
             video_ui_text: String::new(),
             video_position: 0.0,
+            video_shown_position: 0.0,
+            video_scrubbing: false,
+            video_display_tick_at: 0.0,
+            elapsed_rolls: [DigitRoll::default(); TIME_ROLL_PLACES],
+            total_rolls: [DigitRoll::default(); TIME_ROLL_PLACES],
             video_duration: 0.0,
             video_buffered: 0.0,
             video_speed: 1.0,
@@ -186,6 +233,7 @@ impl Default for DetailState {
             last_tap_up: None,
             chrome_tap_suppressed: false,
             hover_last: [-1.0e9, -1.0e9],
+            cursor_hidden: false,
             feedback: None,
             feedback_seq: 0,
             video_stats: String::new(),

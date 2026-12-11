@@ -22,6 +22,12 @@ const VIDEO_OPEN_POLL_MS: u64 = 100;
 /// Playing samples position/duration/buffering at this rate. Frames themselves
 /// bypass poll through `Pixels`; this timer only keeps a stalled stream alive.
 const VIDEO_SAMPLE_SECS: f64 = 0.5;
+/// While playing with chrome visible, poll ticks at this rate to advance
+/// the extrapolated (shown) position so the seek fill/knob and time label
+/// move smoothly between 0.5 s samples instead of stepping per sample.
+/// No tick runs while chrome is hidden, buffering, or scrubbing.
+const VIDEO_DISPLAY_TICK_MS: u64 = 50;
+const VIDEO_DISPLAY_TICK_SECS: f64 = 0.05;
 /// The scrub/control bar hides after this long without input while playing.
 const CHROME_HIDE_SECS: f64 = 3.0;
 /// How long a video double-tap feedback pill stays up before poll clears it
@@ -38,6 +44,118 @@ pub(crate) enum VideoState {
     Paused,
     Ended,
     Failed { message: String },
+}
+
+/// Duration of one odometer digit roll in the time label.
+const TIME_ROLL_SECS: f64 = 0.18;
+
+/// Decompose a seconds value into time-label digit places for the rolling
+/// readout: index 0 is tenths, 1 is ones, 2 is tens, and so on. Leading
+/// integer places above the most significant nonzero digit are blank
+/// (`None`), matching the old space-padded `{:5.1}` rendering — ones is
+/// always present, even for 0. Returns the places and how many of them
+/// (from index 0) the value occupies.
+fn decompose_time_places(
+    value: f64,
+    min_int_places: usize,
+) -> ([Option<u8>; super::TIME_ROLL_PLACES], usize) {
+    let value = if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        0.0
+    };
+    let total_tenths = (value * 10.0).round() as i64;
+    let int_part = total_tenths / 10;
+    let mut needed = 1usize;
+    let mut rest = int_part;
+    while rest >= 10 {
+        needed += 1;
+        rest /= 10;
+    }
+    let int_places = needed
+        .max(min_int_places)
+        .min(super::TIME_ROLL_PLACES - 1);
+    let mut places = [None; super::TIME_ROLL_PLACES];
+    places[0] = Some((total_tenths % 10) as u8);
+    let mut pow: i64 = 1;
+    for place in places.iter_mut().skip(1).take(int_places) {
+        let digit = ((int_part / pow) % 10) as u8;
+        *place = if int_part < pow && pow > 1 { None } else { Some(digit) };
+        pow *= 10;
+    }
+    (places, int_places + 1)
+}
+
+/// Fold freshly decomposed digits into one side's roll cells. A place
+/// rolls only on a single-step change with the shortest signed delta
+/// (±1 — so 9→0 carries forward and 0→9 rolls back one), except the
+/// tenths place, which changes every 100 ms under extrapolation and
+/// would roll perpetually: it (and every multi-step jump, blank
+/// crossing, scrub, hidden or reduced-motion refresh) snaps instantly.
+fn update_digit_places(
+    rolls: &mut [super::DigitRoll; super::TIME_ROLL_PLACES],
+    places: &[Option<u8>; super::TIME_ROLL_PLACES],
+    allow_roll: bool,
+    now: f64,
+) {
+    for (index, roll) in rolls.iter_mut().enumerate() {
+        let new_digit = places[index];
+        if roll.digit == new_digit {
+            continue;
+        }
+        let delta = match (roll.digit, new_digit) {
+            (Some(a), Some(b)) => {
+                let forward = (i32::from(b) - i32::from(a)).rem_euclid(10);
+                if forward > 5 {
+                    forward - 10
+                } else {
+                    forward
+                }
+            }
+            _ => 0,
+        };
+        if allow_roll && index != 0 && delta.abs() == 1 {
+            let mut base = roll.pos % 10.0;
+            if base < 0.0 {
+                base += 10.0;
+            }
+            roll.from = base;
+            roll.pos = base;
+            roll.target = base + delta as f32;
+            roll.start = now;
+            roll.active = true;
+        } else {
+            roll.pos = new_digit.map_or(0.0, |digit| digit as f32);
+            roll.from = roll.pos;
+            roll.target = roll.pos;
+            roll.active = false;
+        }
+        roll.digit = new_digit;
+    }
+}
+
+/// Advance every active roll toward its target with an ease-out cubic.
+/// Returns whether any roll was active (poll must then report a change
+/// and keep waking until they settle).
+fn tick_digit_rolls(
+    rolls: &mut [super::DigitRoll; super::TIME_ROLL_PLACES],
+    now: f64,
+) -> bool {
+    let mut any = false;
+    for roll in rolls.iter_mut() {
+        if !roll.active {
+            continue;
+        }
+        any = true;
+        let t = ((now - roll.start) / TIME_ROLL_SECS).clamp(0.0, 1.0);
+        let ease = (1.0 - (1.0 - t).powi(3)) as f32;
+        roll.pos = roll.from + (roll.target - roll.from) * ease;
+        if t >= 1.0 {
+            roll.active = false;
+            roll.pos = roll.target;
+        }
+    }
+    any
 }
 
 /// Engine/render errors go through here before they reach the UI. Never keep
@@ -60,6 +178,8 @@ impl Shell {
         self.detail.buffering = false;
         self.detail.video_ui_text.clear();
         self.detail.video_position = 0.0;
+        self.detail.video_shown_position = 0.0;
+        self.detail.video_scrubbing = false;
         self.detail.video_duration = 0.0;
         self.detail.video_buffered = 0.0;
         self.detail.video_speed = 1.0;
@@ -72,6 +192,7 @@ impl Shell {
         self.detail.chrome_toggle_fired = None;
         self.detail.chrome_tap_suppressed = false;
         self.detail.feedback = None;
+        self.clear_time_digit_rolls();
         self.detail.video_stats.clear();
         if self.detail.video_fullscreen {
             self.detail.video_fullscreen = false;
@@ -153,10 +274,13 @@ impl Shell {
         self.detail.buffering = false;
         self.detail.video_ui_text.clear();
         self.detail.video_position = 0.0;
+        self.detail.video_shown_position = 0.0;
+        self.detail.video_scrubbing = false;
         self.detail.video_duration = 0.0;
         self.detail.video_buffered = 0.0;
         self.detail.video_speed = 1.0;
         self.detail.video_sampled_at = 0.0;
+        self.clear_time_digit_rolls();
         // `ui.now` can still be 0 on the first frame; the timeout only needs a
         // non-zero anchor.
         self.detail.video_wait_started = self.ui.now.max(1e-6);
@@ -250,8 +374,10 @@ impl Shell {
                 self.detail.video_wait_started = 0.0;
                 self.detail.video_sampled_at = self.ui.now;
                 self.detail.video_position = 0.0;
+                self.detail.video_shown_position = 0.0;
                 self.detail.video_duration = 0.0;
                 self.detail.video_ui_text.clear();
+                self.refresh_time_digits(self.ui.now);
                 self.arm_chrome_deadline_if_visible();
                 self.set_detail_video_target();
                 true
@@ -400,6 +526,59 @@ impl Shell {
         self.arm_chrome_deadline();
     }
 
+    /// Whether the desktop OS cursor should be hidden right now: detail is
+    /// open on a playing (not buffering) video, the unified chrome is
+    /// hidden, the facts sheet is closed, and the last tracked pointer
+    /// position is inside the detail area. Any reveal (hover move, tap,
+    /// pause, page change, close) flips one of these facts and the cursor
+    /// comes back on the next poll.
+    pub(crate) fn video_cursor_should_hide(&self) -> bool {
+        if self.page != crate::state::Page::Detail
+            || self.detail.sheet
+            || self.detail.chrome_visible
+            || self.detail.buffering
+            || !matches!(self.detail.video_state, VideoState::Playing)
+            || self.current_video_id().is_none()
+        {
+            return false;
+        }
+        let (width, height) = (self.detail.width, self.detail.height);
+        let [x, y] = self.detail.hover_last;
+        width > 0.0
+            && height > 0.0
+            && x >= 0.0
+            && y >= 0.0
+            && x <= width
+            && y <= height
+    }
+
+    /// Apply the cursor decision to the window (desktop only). Rune's
+    /// programmatic pointer mode with `PointerGrab::None` hides the OS
+    /// cursor without diverting pointer input, so the movement-gated
+    /// hover reveal keeps working while hidden; the call is a no-op when
+    /// the mode is unchanged, and this helper only issues it on
+    /// transitions either way. Android stays free (the API is a no-op
+    /// there and hover tracking never arms).
+    pub(crate) fn sync_video_cursor(&mut self, tx: &mut Tx) {
+        let want = self.video_cursor_should_hide();
+        if want {
+            // Hidden-only mode buffers raw motion/buttons nobody reads;
+            // drain so a long hidden stretch cannot accumulate them.
+            let _ = tx.take_raw_pointer_motion();
+            let _ = tx.take_raw_pointer_buttons();
+        }
+        if want == self.detail.cursor_hidden {
+            return;
+        }
+        self.detail.cursor_hidden = want;
+        #[cfg(not(target_os = "android"))]
+        tx.set_pointer_mode(if want {
+            rune::PointerMode::hidden()
+        } else {
+            rune::PointerMode::FREE
+        });
+    }
+
     /// Set unified chrome visibility (tap toggle). Showing re-arms the timer
     /// where auto-hide applies; hiding disarms it.
     pub(crate) fn set_detail_chrome_visible(&mut self, visible: bool) {
@@ -470,6 +649,7 @@ impl Shell {
         if !changed {
             return;
         }
+        self.freeze_display_position(self.ui.now);
         self.detail.video_state = if play {
             VideoState::Playing
         } else {
@@ -504,11 +684,16 @@ impl Shell {
         };
         if seeked {
             self.detail.video_position = target;
+            self.detail.video_shown_position = target;
+            if self.ui.now > 0.0 {
+                self.detail.video_sampled_at = self.ui.now;
+            }
             if matches!(self.detail.video_state, VideoState::Ended) {
                 self.detail.video_state = VideoState::Paused;
             }
             let text = format!("{target:5.1} / {duration:5.1}");
             self.detail.video_ui_text = text;
+            self.refresh_time_digits(self.ui.now);
         }
         self.arm_chrome_deadline_if_visible();
     }
@@ -533,7 +718,10 @@ impl Shell {
         }
         self.detail.video_state = VideoState::Playing;
         self.detail.video_position = 0.0;
+        self.detail.video_shown_position = 0.0;
+        self.detail.video_sampled_at = self.ui.now;
         self.detail.video_ui_text = format!("{:5.1} / {duration:5.1}", 0.0);
+        self.refresh_time_digits(self.ui.now);
         self.arm_chrome_deadline_if_visible();
     }
 
@@ -569,11 +757,82 @@ impl Shell {
             .position(|speed| (speed - self.detail.video_speed).abs() < 0.01)
             .unwrap_or(1);
         let next = VIDEO_SPEEDS[(index + 1) % VIDEO_SPEEDS.len()];
+        self.freeze_display_position(self.ui.now);
         self.detail.video_speed = next;
         if let Some((_, session)) = &mut self.detail.video {
             session.set_speed(next);
         }
         self.arm_chrome_deadline_if_visible();
+    }
+
+    /// The playhead the chrome renders at `now`: the last sampled position
+    /// extrapolated by elapsed time × playback speed while playing, clamped
+    /// to the duration. Extrapolation is off whenever it would lie —
+    /// paused/ended/opening/failed, buffering (the sampled flag at sample
+    /// time), scrubbing (the drag target is exact), before the first
+    /// sample, or with no known duration — and falls back to the sampled
+    /// position. Each 0.5 s sample re-anchors it, so drift is bounded by
+    /// one sample interval plus any mid-interval buffering stall.
+    pub(crate) fn video_display_position(&self, now: f64) -> f64 {
+        let position = self.detail.video_position.max(0.0);
+        let duration = self.detail.video_duration.max(0.0);
+        if duration <= 0.0 {
+            return position;
+        }
+        let extrapolating = matches!(self.detail.video_state, VideoState::Playing)
+            && !self.detail.buffering
+            && !self.detail.video_scrubbing
+            && self.detail.video_sampled_at > 0.0;
+        if extrapolating {
+            let elapsed = (now - self.detail.video_sampled_at).max(0.0);
+            (position + elapsed * self.detail.video_speed.max(0.0)).clamp(0.0, duration)
+        } else {
+            position.clamp(0.0, duration)
+        }
+    }
+
+    /// Fold the extrapolated position back into the sampled anchor at
+    /// `now`, so a speed change or pause/resume continues from exactly
+    /// what was on screen instead of jumping by the stale-sample amount.
+    fn freeze_display_position(&mut self, now: f64) {
+        let shown = self.video_display_position(now);
+        self.detail.video_position = shown;
+        self.detail.video_shown_position = shown;
+        self.detail.video_sampled_at = now;
+        self.refresh_time_digits(now);
+    }
+
+    /// Whether time digits may roll right now: chrome on screen (a roll
+    /// nobody can see only wastes wakes), not scrubbing (digits must
+    /// track the finger exactly), and motion allowed.
+    fn time_roll_allowed(&self) -> bool {
+        self.detail.chrome_visible
+            && !self.detail.video_scrubbing
+            && !self.ui.reduced_motion.get()
+    }
+
+    /// Re-decompose the shown position and duration into the time
+    /// label's digit rolls at `now`. Called wherever the shown
+    /// position or duration moves (samples, display ticks, seeks,
+    /// freezes, load, end); places that did not change are untouched.
+    pub(crate) fn refresh_time_digits(&mut self, now: f64) {
+        let allow_roll = self.time_roll_allowed();
+        let (elapsed, _) = decompose_time_places(self.detail.video_shown_position, 3);
+        let (total, _) = decompose_time_places(self.detail.video_duration, 3);
+        update_digit_places(&mut self.detail.elapsed_rolls, &elapsed, allow_roll, now);
+        update_digit_places(&mut self.detail.total_rolls, &total, allow_roll, now);
+    }
+
+    /// Advance active digit rolls; true while any was animating.
+    pub(crate) fn tick_time_digit_rolls(&mut self, now: f64) -> bool {
+        let elapsed = tick_digit_rolls(&mut self.detail.elapsed_rolls, now);
+        let total = tick_digit_rolls(&mut self.detail.total_rolls, now);
+        elapsed || total
+    }
+
+    fn clear_time_digit_rolls(&mut self) {
+        self.detail.elapsed_rolls = [super::DigitRoll::default(); super::TIME_ROLL_PLACES];
+        self.detail.total_rolls = [super::DigitRoll::default(); super::TIME_ROLL_PLACES];
     }
 
     /// Poll while the detail page is up: attach frames, errors and the end of
@@ -612,6 +871,12 @@ impl Shell {
                     (expiry - now).clamp(0.01, DETAIL_FEEDBACK_SECS),
                 ));
             }
+        }
+        // Rolling time digits tick on the poll clock like the pager:
+        // frame-paced wakes for the ~0.18 s bursts only.
+        let rolls_animating = self.tick_time_digit_rolls(now);
+        if rolls_animating {
+            changed = true;
         }
         if let VideoState::Opening { request, id } = self.detail.video_state {
             let waited = self.detail.video_wait_started;
@@ -683,6 +948,9 @@ impl Shell {
         if let Some((position, duration, buffered, buffering)) = sample {
             self.detail.video_sampled_at = now;
             self.detail.video_position = position;
+            if !self.detail.video_scrubbing {
+                self.detail.video_shown_position = position;
+            }
             self.detail.video_duration = duration;
             let buffered = if duration > 0.0 {
                 buffered.clamp(position, duration)
@@ -705,6 +973,7 @@ impl Shell {
                 self.detail.video_ui_text = text;
                 changed = true;
             }
+            self.refresh_time_digits(now);
         }
 
         if let Some((id, error)) = session_error {
@@ -712,6 +981,7 @@ impl Shell {
             changed = true;
         } else if let Some((position, duration)) = ended {
             self.detail.video_position = position;
+            self.detail.video_shown_position = position;
             self.detail.video_duration = duration;
             self.detail.video_buffered = duration;
             self.detail.video_ui_text = format!("{position:5.1} / {duration:5.1}");
@@ -719,9 +989,41 @@ impl Shell {
             self.detail.buffering = false;
             self.detail.chrome_visible = true;
             self.detail.chrome_deadline = None;
+            self.refresh_time_digits(now);
             changed = true;
         }
 
+        // Extrapolated display tick: while playing with chrome on screen
+        // (the only time the seek bar/label exist), advance the shown
+        // position between samples so knob and label glide instead of
+        // stepping every 0.5 s. Hidden/buffering/scrubbing/paused skip it
+        // entirely — no wakes, no rebuilds — and samples keep `shown`
+        // current while hidden so a reveal lands at the right place.
+        let display_active = matches!(self.detail.video_state, VideoState::Playing)
+            && self.detail.chrome_visible
+            && !self.detail.buffering
+            && !self.detail.video_scrubbing
+            && self.detail.video_sampled_at > 0.0
+            && self.detail.video_duration > 0.0;
+        if display_active && now - self.detail.video_display_tick_at >= VIDEO_DISPLAY_TICK_SECS {
+            self.detail.video_display_tick_at = now;
+            let shown = self.video_display_position(now);
+            self.detail.video_shown_position = shown;
+            let text = format!(
+                "{shown:5.1} / {:5.1}",
+                self.detail.video_duration.max(0.0)
+            );
+            if text != self.detail.video_ui_text {
+                self.detail.video_ui_text = text;
+            }
+            self.refresh_time_digits(now);
+            changed = true;
+        }
+
+        let mut wake: Option<Duration> = None;
+        let mut arm_wake = |due: Duration| {
+            wake = Some(wake.map_or(due, |current: Duration| current.min(due)));
+        };
         if self.detail.chrome_visible && self.chrome_auto_hide_armed() {
             let deadline = *self
                 .detail
@@ -732,7 +1034,7 @@ impl Shell {
                 self.detail.chrome_deadline = None;
                 changed = true;
             } else {
-                tx.wake_after(Duration::from_secs_f64(
+                arm_wake(Duration::from_secs_f64(
                     (deadline - now).min(VIDEO_SAMPLE_SECS),
                 ));
             }
@@ -743,8 +1045,17 @@ impl Shell {
                 self.detail.chrome_deadline = None;
             }
             if matches!(self.detail.video_state, VideoState::Playing) {
-                tx.wake_after(Duration::from_secs_f64(VIDEO_SAMPLE_SECS));
+                arm_wake(Duration::from_secs_f64(VIDEO_SAMPLE_SECS));
             }
+        }
+        if display_active {
+            arm_wake(Duration::from_millis(VIDEO_DISPLAY_TICK_MS));
+        }
+        if rolls_animating {
+            arm_wake(Duration::ZERO);
+        }
+        if let Some(due) = wake {
+            tx.wake_after(due);
         }
         // A poll commit is unprompted, so mounts/unmounts land at once and
         // the chrome/feedback fades would pop. When poll itself flipped
@@ -972,6 +1283,304 @@ mod tests {
             "no unavailable placeholder, got {:?}",
             shell.detail.video_state
         );
+    }
+
+    #[test]
+    fn video_cursor_hides_only_while_playing_hidden_over_media() {
+        let env = TestEnv::new("video-cursor-hide");
+        let mut shell = env.shell_with_posts(20);
+        let (index, id) = video_fixture(&mut shell);
+        shell.page = Page::Detail;
+        shell.detail.index = index;
+        shell.detail.width = 1280.0;
+        shell.detail.height = 800.0;
+        shell.detail.video_request = Some((id, 1));
+        shell.detail.video_state = VideoState::Playing;
+        shell.detail.chrome_visible = false;
+        shell.detail.hover_last = [640.0, 400.0];
+
+        assert!(
+            shell.video_cursor_should_hide(),
+            "playing, chrome hidden, pointer over the detail area hides"
+        );
+        let mut tx = Tx::default();
+        shell.sync_video_cursor(&mut tx);
+        assert!(shell.detail.cursor_hidden, "the hidden request is applied");
+        shell.sync_video_cursor(&mut tx);
+        assert!(
+            shell.detail.cursor_hidden,
+            "an unchanged decision stays applied (no re-request churn)"
+        );
+
+        shell.set_detail_chrome_visible(true);
+        assert!(
+            !shell.video_cursor_should_hide(),
+            "revealed chrome shows the cursor again"
+        );
+        shell.sync_video_cursor(&mut tx);
+        assert!(!shell.detail.cursor_hidden);
+
+        shell.detail.chrome_visible = false;
+        shell.detail.buffering = true;
+        assert!(
+            !shell.video_cursor_should_hide(),
+            "buffering keeps the cursor visible"
+        );
+        shell.detail.buffering = false;
+        shell.detail.video_state = VideoState::Paused;
+        assert!(!shell.video_cursor_should_hide(), "paused shows it");
+        shell.detail.video_state = VideoState::Playing;
+        shell.detail.hover_last = [-1.0e9, -1.0e9];
+        assert!(
+            !shell.video_cursor_should_hide(),
+            "no tracked pointer (never moved) shows it"
+        );
+        shell.detail.hover_last = [2000.0, 400.0];
+        assert!(
+            !shell.video_cursor_should_hide(),
+            "a pointer outside the detail area shows it"
+        );
+        shell.detail.hover_last = [10.0, 10.0];
+        shell.detail.sheet = true;
+        assert!(!shell.video_cursor_should_hide(), "the sheet shows it");
+        shell.detail.sheet = false;
+        shell.page = Page::Grid;
+        assert!(!shell.video_cursor_should_hide(), "leaving detail shows it");
+    }
+
+    fn playing_shell(name: &str) -> Shell {
+        let env = TestEnv::new(name);
+        let mut shell = env.shell_with_posts(20);
+        let (index, id) = video_fixture(&mut shell);
+        shell.page = Page::Detail;
+        shell.detail.index = index;
+        shell.detail.video_request = Some((id, 1));
+        shell.detail.video_state = VideoState::Playing;
+        shell.detail.video_position = 10.0;
+        shell.detail.video_shown_position = 10.0;
+        shell.detail.video_duration = 60.0;
+        shell.detail.video_sampled_at = 100.0;
+        shell
+    }
+
+    #[test]
+    fn display_position_extrapolates_only_while_playing_cleanly() {
+        let mut shell = playing_shell("display-extrapolate");
+        assert!(
+            (shell.video_display_position(100.25) - 10.25).abs() < 1e-9,
+            "1x playback advances with the clock"
+        );
+        shell.detail.video_speed = 2.0;
+        assert!(
+            (shell.video_display_position(100.25) - 10.5).abs() < 1e-9,
+            "the extrapolation scales with playback speed"
+        );
+        shell.detail.video_speed = 1.0;
+        assert!(
+            (shell.video_display_position(200.0) - 60.0).abs() < 1e-9,
+            "extrapolation clamps at the duration"
+        );
+        assert!(
+            (shell.video_display_position(50.0) - 10.0).abs() < 1e-9,
+            "a clock before the sample anchor never rewinds"
+        );
+
+        shell.detail.buffering = true;
+        assert!(
+            (shell.video_display_position(100.25) - 10.0).abs() < 1e-9,
+            "buffering freezes the shown position at the sample"
+        );
+        shell.detail.buffering = false;
+        shell.detail.video_scrubbing = true;
+        assert!(
+            (shell.video_display_position(100.25) - 10.0).abs() < 1e-9,
+            "scrubbing shows the exact drag position"
+        );
+        shell.detail.video_scrubbing = false;
+        shell.detail.video_state = VideoState::Paused;
+        assert!(
+            (shell.video_display_position(100.25) - 10.0).abs() < 1e-9,
+            "paused shows the sampled position"
+        );
+        shell.detail.video_state = VideoState::Playing;
+        shell.detail.video_sampled_at = 0.0;
+        assert!(
+            (shell.video_display_position(100.25) - 10.0).abs() < 1e-9,
+            "before the first sample there is nothing to extrapolate from"
+        );
+    }
+
+    #[test]
+    fn poll_display_tick_advances_shown_between_samples_only_when_visible() {
+        let mut shell = playing_shell("display-tick");
+        let mut tx = Tx::default();
+        // Before the 0.5 s sample is due, the display tick still advances
+        // the shown position past the sampled one.
+        assert!(
+            shell.poll_video(100.3, &mut tx),
+            "the display tick reports a change between samples"
+        );
+        assert!(
+            (shell.detail.video_shown_position - 10.3).abs() < 1e-9,
+            "shown extrapolated 0.3 s past the sample, got {}",
+            shell.detail.video_shown_position
+        );
+        // Inside the same 50 ms tick window poll stays quiet (video-frame
+        // wakes must not rebuild the view every frame).
+        assert!(
+            !shell.poll_video(100.32, &mut tx),
+            "the 50 ms tick gate suppresses frame-rate rebuilds"
+        );
+        // Chrome hidden: no tick, shown frozen at the last tick/sample.
+        shell.detail.chrome_visible = false;
+        assert!(
+            !shell.poll_video(100.9, &mut tx),
+            "hidden chrome runs no display tick"
+        );
+        assert!(
+            (shell.detail.video_shown_position - 10.3).abs() < 1e-9,
+            "shown stays put while hidden, got {}",
+            shell.detail.video_shown_position
+        );
+    }
+
+    #[test]
+    fn decompose_time_places_blanks_leading_places_like_the_old_format() {
+        let (places, len) = decompose_time_places(3.4, 3);
+        assert_eq!(len, 4);
+        assert_eq!(places[0], Some(4), "tenths");
+        assert_eq!(places[1], Some(3), "ones");
+        assert_eq!(places[2], None, "tens blank");
+        assert_eq!(places[3], None, "hundreds blank");
+
+        let (places, _) = decompose_time_places(0.0, 3);
+        assert_eq!(places[0], Some(0));
+        assert_eq!(places[1], Some(0), "ones is always present");
+        assert_eq!(places[2], None);
+
+        let (places, len) = decompose_time_places(12.3, 3);
+        assert_eq!(len, 4);
+        assert_eq!([places[0], places[1], places[2]], [Some(3), Some(2), Some(1)]);
+
+        let (places, _) = decompose_time_places(99.9, 3);
+        assert_eq!([places[0], places[1], places[2]], [Some(9), Some(9), Some(9)]);
+        let (places, len) = decompose_time_places(100.0, 3);
+        assert_eq!(len, 4, "tenths + three integer places at 100 s");
+        assert_eq!(
+            [places[0], places[1], places[2], places[3]],
+            [Some(0), Some(0), Some(0), Some(1)]
+        );
+
+        let (places, len) = decompose_time_places(3600.5, 3);
+        assert_eq!(len, 5, "tenths + four integer places at 3600 s");
+        assert_eq!(places[5], None, "beyond the value stays blank");
+        assert_eq!(
+            [places[0], places[1], places[2], places[3], places[4]],
+            [Some(5), Some(0), Some(0), Some(6), Some(3)]
+        );
+
+        let (places, _) = decompose_time_places(9.99, 3);
+        assert_eq!(
+            [places[0], places[1], places[2]],
+            [Some(0), Some(0), Some(1)],
+            "9.99 rounds to 10.0 with the carry"
+        );
+        let (places, _) = decompose_time_places(-3.0, 3);
+        assert_eq!([places[0], places[1]], [Some(0), Some(0)], "negatives clamp to 0");
+    }
+
+    #[test]
+    fn time_digits_roll_on_carry_and_snap_on_jumps() {
+        let mut shell = playing_shell("time-rolls");
+        shell.detail.video_duration = 60.0;
+        shell.detail.video_shown_position = 9.8;
+        shell.refresh_time_digits(100.0);
+        let ones = &shell.detail.elapsed_rolls[1];
+        assert_eq!(ones.digit, Some(9));
+        assert_eq!(ones.pos, 9.0);
+        assert!(!ones.active, "first decomposition snaps");
+
+        // 9.8 -> 10.0: ones carries 9->0 rolling forward through the
+        // duplicate 0 at position 10; tens appears by snap (blank->1);
+        // tenths 8->0 snaps (excluded from rolling).
+        shell.detail.video_shown_position = 10.0;
+        shell.refresh_time_digits(101.0);
+        let ones = &shell.detail.elapsed_rolls[1];
+        assert!(ones.active, "the carry rolls");
+        assert_eq!(ones.from, 9.0);
+        assert_eq!(ones.target, 10.0, "forward through the duplicate 0 row");
+        let tens = &shell.detail.elapsed_rolls[2];
+        assert_eq!(tens.digit, Some(1));
+        assert_eq!(tens.pos, 1.0);
+        assert!(!tens.active, "a blank place appearing snaps");
+        let tenths = &shell.detail.elapsed_rolls[0];
+        assert_eq!(tenths.digit, Some(0));
+        assert!(!tenths.active, "tenths never rolls");
+
+        assert!(shell.tick_time_digit_rolls(101.09), "mid-roll reports active");
+        let ones = &shell.detail.elapsed_rolls[1];
+        assert!(
+            (ones.pos - 9.875).abs() < 1e-4,
+            "ease-out cubic at t=0.5 is 0.875, got {}",
+            ones.pos
+        );
+        assert!(shell.tick_time_digit_rolls(101.18));
+        let ones = &shell.detail.elapsed_rolls[1];
+        assert!(!ones.active);
+        assert_eq!(ones.pos, 10.0, "settles on the duplicate 0 row");
+        assert!(
+            !shell.tick_time_digit_rolls(101.3),
+            "settled rolls stop reporting activity"
+        );
+
+        // 10.0 -> 9.9 (backward over the boundary): ones 0->9 rolls
+        // backward one step through the duplicate 9 row at position -1.
+        shell.detail.video_shown_position = 9.9;
+        shell.refresh_time_digits(102.0);
+        let ones = &shell.detail.elapsed_rolls[1];
+        assert!(ones.active);
+        assert_eq!(ones.from, 0.0, "resting duplicate 0 normalizes to 0");
+        assert_eq!(ones.target, -1.0);
+        assert!(shell.tick_time_digit_rolls(102.2));
+        assert_eq!(shell.detail.elapsed_rolls[1].pos, -1.0);
+
+        // Scrubbing snaps even a single-step change: digits track the
+        // finger exactly, with no roll lag.
+        shell.detail.video_scrubbing = true;
+        shell.detail.video_shown_position = 10.0;
+        shell.refresh_time_digits(103.0);
+        let ones = &shell.detail.elapsed_rolls[1];
+        assert!(!ones.active, "scrubbing snaps");
+        assert_eq!(ones.pos, 0.0);
+
+        // Reduced motion snaps too.
+        shell.detail.video_scrubbing = false;
+        shell.ui.reduced_motion.set(true);
+        shell.detail.video_shown_position = 11.0;
+        shell.refresh_time_digits(104.0);
+        let ones = &shell.detail.elapsed_rolls[1];
+        assert!(!ones.active, "reduced motion snaps");
+        assert_eq!(ones.pos, 1.0);
+    }
+
+    #[test]
+    fn time_digits_snap_when_duration_first_lands() {
+        let mut shell = playing_shell("time-total-load");
+        shell.detail.video_duration = 0.0;
+        shell.detail.video_shown_position = 0.0;
+        shell.refresh_time_digits(100.0);
+        assert_eq!(shell.detail.total_rolls[1].digit, Some(0));
+
+        shell.detail.video_duration = 45.5;
+        shell.refresh_time_digits(100.5);
+        let tens = &shell.detail.total_rolls[2];
+        assert_eq!(tens.digit, Some(4));
+        assert!(!tens.active, "the total appearing on load snaps, no roll");
+        assert_eq!(tens.pos, 4.0);
+        let ones = &shell.detail.total_rolls[1];
+        assert_eq!(ones.digit, Some(5));
+        assert!(!ones.active, "a multi-step total change snaps");
+        assert_eq!(ones.pos, 5.0);
     }
 
     #[test]

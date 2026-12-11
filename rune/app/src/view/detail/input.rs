@@ -73,6 +73,7 @@ pub(crate) fn pointer_move(s: &mut Shell, p: PointerEvent, tx: &mut Tx) {
     {
         s.set_detail_chrome_visible(true);
         tx.request_poll();
+        s.sync_video_cursor(tx);
     }
 }
 
@@ -1055,6 +1056,29 @@ mod tests {
         assert!(
             !rt.state.detail.chrome_visible,
             "hover does not reveal chrome on images"
+        );
+    }
+
+    #[test]
+    fn scrubbing_the_seek_bar_marks_the_drag_and_clears_on_release() {
+        let env = TestEnv::new("video-scrub-flag");
+        let mut rt = video_detail_runtime(&env, crate::state::VideoState::Playing);
+        assert!(!rt.state.detail.video_scrubbing, "not scrubbing yet");
+        // The seek track spans the bottom at y=728..744 on a 1280x800 stage.
+        rt.pointer_down(640.0, 736.0);
+        rt.frame(0.0);
+        assert!(
+            rt.state.detail.video_scrubbing,
+            "pressing the seek bar scrubs (extrapolation off)"
+        );
+        rt.pointer_move(800.0, 736.0);
+        rt.frame(0.0);
+        assert!(rt.state.detail.video_scrubbing, "still scrubbing mid-drag");
+        rt.pointer_up(800.0, 736.0);
+        rt.frame(0.0);
+        assert!(
+            !rt.state.detail.video_scrubbing,
+            "releasing the seek bar ends the scrub"
         );
     }
 

@@ -18,7 +18,7 @@ use crate::model::AppModel;
 use hud::FrameStats;
 
 use detail::DetailState;
-pub(crate) use detail::VideoState;
+pub(crate) use detail::{DigitRoll, VideoState};
 use grid::GridState;
 pub(crate) use settings::AuthPhase;
 use settings::SettingsState;

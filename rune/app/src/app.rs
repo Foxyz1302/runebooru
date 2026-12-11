@@ -72,6 +72,7 @@ pub fn poll(shell: &mut Shell, now: f64, tx: &mut Tx) -> bool {
     let poll_start = std::time::Instant::now();
     let frame_dt = now - shell.ui.last_now;
     shell.ui.now = now;
+    shell.sync_video_cursor(tx);
     let _perf_hud = shell.model().is_some_and(|model| {
         model
             .settings
