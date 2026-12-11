@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use leafbooru_core::models::PostId;
 use rune::tok;
-use rune::{El, Image, ImageCache, VirtualItems, Waker, el};
+use rune::{AnimationControl, El, Image, ImageCache, VirtualItems, Waker, el};
 
 use crate::detail::media::GRID_ANIMATED_STREAM_BYTES;
 use crate::grid::drag::DragScroll;
@@ -35,6 +35,11 @@ pub(crate) struct GridItems {
     thumb_built: Rc<RefCell<std::collections::HashSet<PostId>>>,
     thumb_withheld: Rc<RefCell<std::collections::HashSet<PostId>>>,
     thumb_wake: Rc<RefCell<Option<Waker>>>,
+    /// Shared band animation transport (see `GridState::band_anim_control`).
+    band_anim_control: AnimationControl,
+    band_anim_paused: Rc<Cell<bool>>,
+    /// Decaying peak of per-event scroll deltas, the gate's velocity signal.
+    scroll_peak: Cell<f32>,
     no_overlays: bool,
     band: Cell<Band>,
     theme: tok::Theme,
@@ -63,6 +68,8 @@ impl GridItems {
         thumb_built: Rc<RefCell<std::collections::HashSet<PostId>>>,
         thumb_withheld: Rc<RefCell<std::collections::HashSet<PostId>>>,
         thumb_wake: Rc<RefCell<Option<Waker>>>,
+        band_anim_control: AnimationControl,
+        band_anim_paused: Rc<Cell<bool>>,
         no_overlays: bool,
         gutter: f32,
         tile_width: f32,
@@ -86,6 +93,9 @@ impl GridItems {
             thumb_built,
             thumb_withheld,
             thumb_wake,
+            band_anim_control,
+            band_anim_paused,
+            scroll_peak: Cell::new(0.0),
             no_overlays,
             band: Cell::new(Band::default()),
             theme: tok::theme(true),
@@ -101,9 +111,28 @@ impl GridItems {
 
     /// Scroll input. Called from `on_scroll_offset`; updates the offset and
     /// viewport cells and bumps the version only when the mounted band moves.
+    /// Also drives the animated-band velocity gate: a per-event delta peak
+    /// above `BAND_ANIM_PAUSE_PT` pauses the shared band transport (tiles
+    /// freeze on their current frame instead of uploading new frames
+    /// mid-fling); the peak decays per event, so slowing down resumes
+    /// playback here, and poll's settle timer covers a dead stop (no more
+    /// events). Transport calls need no rebuild: mounted controlled tiles
+    /// pick the new state up on the next presented frame.
     pub(crate) fn scrolled(&self, offset: f32, viewport: f32) -> bool {
+        let delta = (offset - self.offset.get()).abs();
         self.offset.set(offset);
         self.viewport.set(viewport);
+        let peak = (self.scroll_peak.get() * 0.75).max(delta);
+        self.scroll_peak.set(peak);
+        if self.band_anim_paused.get() {
+            if peak <= crate::state::BAND_ANIM_PAUSE_PT {
+                self.band_anim_paused.set(false);
+                self.band_anim_control.play();
+            }
+        } else if peak > crate::state::BAND_ANIM_PAUSE_PT {
+            self.band_anim_paused.set(true);
+            self.band_anim_control.pause();
+        }
         self.refresh_band()
     }
 
@@ -258,6 +287,17 @@ impl VirtualItems for GridItems {
         } else {
             None
         };
+        // Animated band tiles paint through the shared band transport so
+        // the velocity gate can freeze/resume every tile at once; still
+        // previews under an animated classification keep the plain
+        // zero-overhead handle (a control on a still buys nothing).
+        let pixels = shown_image.map(|image| {
+            if tile.animated && image.is_animated() {
+                image.controlled(&self.band_anim_control)
+            } else {
+                image.pixels().clone()
+            }
+        });
         tile_el(
             &tile,
             position,
@@ -265,7 +305,7 @@ impl VirtualItems for GridItems {
             selected,
             highlighted,
             self.highlight_reduced.get(),
-            shown_image,
+            pixels.as_ref(),
             image_fade,
             &self.theme,
             self.gutter.get(),

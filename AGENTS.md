@@ -415,6 +415,41 @@ Source-only repo for now; no releases yet.
   Stills stay Display on Android even zoomed. Animated decodes are
   current-post-only in retention. The frame pump wakes on the decoded
   image's `is_animated()` (grid band included), never on classification.
+- Phone perf gates (2026-12-11; owner baselines in the phone backlog):
+  animated band thumbnails paint through ONE shared `AnimationControl`
+  (`Image::controlled`, `GridState.band_anim_control`); a decaying
+  per-scroll-event delta peak > `BAND_ANIM_PAUSE_PT` (3 pt ≈ 360 pt/s at
+  120 Hz) in `GridItems::scrolled` pauses it (tiles freeze on their
+  current frame — no per-tile frame uploads mid-fling, no re-decode, no
+  rebuild), slow-down resumes in `scrolled`, a dead stop resumes via
+  poll's `BAND_ANIM_SETTLE_SECS` (0.15 s) timer, and the frame pump
+  stays off while paused. Test:
+  `band_animation_pauses_on_fast_scroll_and_resumes_at_rest`. The tags
+  sheet drops its σ20 backdrop blur to σ0 while its own scroll moves
+  (`sheet_moving` cell + `on_scroll_offset` wake; poll restores it after
+  `SHEET_FROST_SETTLE_SECS`) — owner-measured frost delta on sheet
+  scroll was +6-8 ms/frame. Test:
+  `sheet_frost_gates_while_sheet_scrolls_and_restores_at_rest`.
+  Harness evidence (debug build, CPU only — not Adreno): 200-tag sheet
+  (60 chips mounted, the existing cap) scroll frame ≈13.3 ms vs 5.9 ms
+  with no tags, i.e. the chip tree's retained paint walk dominates;
+  `memo()` per group (≈0), `El::cache()` per chip row (worse: scroll
+  invalidates the raster every frame, 13.3→18.8 ms) and `virtual_rows`
+  (mounted window is viewport ±2 viewports, covering the whole 60-chip
+  sheet) were all measured/rejected — do not re-add them for the sheet.
+  The plain (unfrosted) ~34 ms sheet scroll remains unexplained
+  harness-side; prime suspect left is GPU re-encode of the scrolled
+  subtree inside the sheet's presence layer — Perfetto decides.
+  `App::prewarm_effects(BACKDROP_BLUR | ISOLATION)` is set (background
+  pipeline compile for the effects this shell draws; the Android embed
+  host does not apply it at this pin — desktop window path only).
+  Idle-ramp verdict: NO keep-awake/warmup hacks shipped. At the pin,
+  upstream ADPF already reports work durations and fires a CPU+GPU
+  workload-reset hint on the first touch/frame after ≥500 ms idle
+  (`platform/android/perf_hint.rs`); pipelines stay compiled across
+  idle, so a ≥10 s idle spike is DVFS governor lag and/or rest-trim
+  cache re-uploads (upstream), not something app code can pre-warm
+  without burning battery. Capture first (backlog), then decide.
 - Icons are Lucide glyphs from the bundled subset font
   (`rune/app/assets/lucide.ttf`, registered via `AppSpec::fonts`, family
   `"lucide"`); glyph constants and `icon_chip`/`icon_text_chip` helpers live in
@@ -746,10 +781,37 @@ they mutate the current query in place via the typed-submit replace
 ## Phone test backlog (batched; phone is intermittent — see Testing split)
 
 Pending on-device checks, accumulated 2026-12-11:
+- **Owner device baselines (Xiaomi, Adreno 710, 120 Hz, 2026-12-11)**:
+  grid scroll on real content 15-19 ms/frame (fixture grid ~8 ms);
+  detail swipe 10-12 ms; **sheet scroll ~34 ms plain, 40-42 ms frosted**;
+  idle-ramp first-gesture spike 24-30 ms (first frame(s) after ≥~10 s
+  idle). Desktop/harness frame times are NOT Adreno evidence — the
+  harness numbers below are debug-build CPU ratios only.
+- **Re-measure after the phone-perf gates (same scenarios)**: sheet
+  scroll fps (frost gate drops σ→0 while the sheet scrolls; expect the
+  frosted number to approach the plain one; the plain ~34 ms itself is
+  still unexplained — see the sheet bullet); grid fling with animated
+  GIF/WebP tiles in the band (band transport pauses during fast scroll,
+  resumes at rest); idle 10 s then first-swipe spike size (expect
+  unchanged — no warmup shipped, see idle verdict below).
+- **Idle-ramp Perfetto capture** (decides DVFS vs rest-trim/PaintKeep
+  cold vs pipeline builds; upstream #6123 hides builds inside Encode):
+  on the phone, `adb shell atrace --async_start -z -b 32768
+  --categories gfx,sched,freq,idle,am,wm,power`, idle ≥10 s, then one
+  hard first swipe and one sheet scroll, `adb shell atrace
+  --async_stop -o /data/misc/perfetto-traces/phoneperf.atrace`, pull
+  and open in perfetto.dev (adjust flags to the device's atrace build;
+  the categories that matter are gfx/sched/freq/idle/power). What to
+  read: GPU/CPU freq and cpuidle residency across the idle→swipe edge,
+  whether the spike frames are GPU-busy (DVFS) or CPU encode stalls
+  (pipeline/layer builds, cache re-uploads). Also useful:
+  `adb shell dumpsys power | grep -i hint` / logcat `PerfHint` lines to
+  confirm ADPF sessions opened at 120 Hz.
 - Frosted glass: capsule fps during grid fling (σ16 + vibrancy moving
   backdrop); detail chips first-gesture/swipe cost; sheet scroll cost at
-  σ20; video bar over 1080p60 portrait vs σ0; legibility over
-  white/black art; reduced-transparency OS setting (fill-only look).
+  σ20 (now gated during scroll — see re-measure above); video bar over
+  1080p60 portrait vs σ0; legibility over white/black art;
+  reduced-transparency OS setting (fill-only look).
 - Search stack: Android system back pops (incl. origin-detail reopen for
   image and video posts); text-field first-press blur behaviour.
 - Copy/menu/pasteboard: Android image copy paste into another app

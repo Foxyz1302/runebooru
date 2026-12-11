@@ -11,7 +11,10 @@ mod tag_menu;
 pub(crate) mod tasks;
 mod toast;
 
-pub(crate) use grid::{RETURN_HIGHLIGHT_ENTER_SECS, RETURN_HIGHLIGHT_EXIT_SECS};
+pub(crate) use grid::{
+    BAND_ANIM_PAUSE_PT, BAND_ANIM_SETTLE_SECS, RETURN_HIGHLIGHT_ENTER_SECS,
+    RETURN_HIGHLIGHT_EXIT_SECS,
+};
 pub(crate) use search_stack::{ContentAnim, SearchFrame};
 pub(crate) use shortcuts::{CopyMenuItem, DetailShortcut, GridShortcut, grid_shortcut};
 pub(crate) use leaf_ui::ToastState;
@@ -29,8 +32,8 @@ use hud::FrameStats;
 
 use detail::DetailState;
 pub(crate) use detail::{
-    CopyMenuState, DetailFeedback, DigitRoll, TagMenuState, TimeLabelFormat, VideoState,
-    format_time_pair, time_label_format,
+    CopyMenuState, DetailFeedback, DigitRoll, SHEET_FROST_SETTLE_SECS, TagMenuState,
+    TimeLabelFormat, VideoState, format_time_pair, time_label_format,
 };
 use grid::GridState;
 pub(crate) use settings::AuthPhase;

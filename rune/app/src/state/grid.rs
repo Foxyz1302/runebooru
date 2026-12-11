@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use leafbooru_core::models::{PostId, SearchQuery};
-use rune::{Image, ImageCache, Tx, Waker};
+use rune::{AnimationControl, Image, ImageCache, Tx, Waker};
 
 use crate::grid::drag::DragScroll;
 use crate::grid::layout::{self, Band, GridMode, GridSpec, NearEndLatch};
@@ -29,6 +29,16 @@ pub(crate) const RETURN_HIGHLIGHT_SECS: f64 = 0.9;
 pub(crate) const RETURN_HIGHLIGHT_ENTER_SECS: f64 = 0.08;
 /// Return-ring exit curve; the accent fill flash decays across it.
 pub(crate) const RETURN_HIGHLIGHT_EXIT_SECS: f64 = 0.6;
+
+/// Per-scroll-event offset delta (pt) above which animated band thumbnails
+/// pause: at 120 Hz that is ~360 pt/s, well under any fling and above a
+/// slow deliberate drag. The peak decays per event, so playback resumes on
+/// its own once the scroll slows; a full stop resumes via poll's settle
+/// timer ([`BAND_ANIM_SETTLE_SECS`]).
+pub(crate) const BAND_ANIM_PAUSE_PT: f32 = 3.0;
+/// How long the grid offset must sit still (poll clock) before paused band
+/// animation resumes after a stop with no further scroll events.
+pub(crate) const BAND_ANIM_SETTLE_SECS: f64 = 0.15;
 
 pub(crate) struct GridState {
     pub(crate) tiles: Rc<RefCell<Vec<Tile>>>,
@@ -98,6 +108,20 @@ pub(crate) struct GridState {
     /// only paints then, so touch/mouse users don't see a stale outline
     /// on the last-opened tile (or after tapping the background).
     pub(crate) keyboard_focus: Rc<Cell<bool>>,
+    /// Shared playback transport for animated band thumbnails: while the
+    /// grid scrolls fast every animated tile freezes on its current frame
+    /// (no per-frame frame uploads for a dozen GIF/WebPs mid-fling), and
+    /// playback resumes when the scroll slows or settles. Tiles attach via
+    /// `Image::controlled`; pausing needs no rebuild or re-decode.
+    pub(crate) band_anim_control: AnimationControl,
+    /// Whether band animation is currently paused by the velocity gate.
+    /// Shared with the virtual builder (`GridItems::scrolled` sets it) and
+    /// read by poll (settle resume) and the frame pump gate.
+    pub(crate) band_anim_paused: Rc<Cell<bool>>,
+    /// Poll-side settle tracking for the velocity gate: the offset and the
+    /// poll time it last changed at.
+    pub(crate) band_anim_last_offset: f32,
+    pub(crate) band_anim_last_move_at: f64,
     pub(crate) open_request: Rc<Cell<Option<usize>>>,
     pub(crate) drag: Rc<DragScroll>,
     pub(crate) searching: bool,
@@ -183,6 +207,10 @@ impl GridState {
             items: RefCell::new(None),
             active: Rc::new(Cell::new(None)),
             keyboard_focus: Rc::new(Cell::new(false)),
+            band_anim_control: AnimationControl::new(),
+            band_anim_paused: Rc::new(Cell::new(false)),
+            band_anim_last_offset: 0.0,
+            band_anim_last_move_at: 0.0,
             open_request: Rc::new(Cell::new(None)),
             drag,
             searching: false,
@@ -803,6 +831,8 @@ impl Shell {
             Rc::clone(&self.grid.thumb_built),
             Rc::clone(&self.grid.thumb_withheld),
             Rc::clone(&self.grid.thumb_wake),
+            self.grid.band_anim_control.clone(),
+            Rc::clone(&self.grid.band_anim_paused),
             self.grid.no_overlays,
             gutter,
             tile_width,
