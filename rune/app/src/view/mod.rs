@@ -34,6 +34,59 @@ fn app_root_fill(bg: rune::Color) -> rune::Color {
     bg.alpha(0.0)
 }
 
+const WINDOW_CORNER_RADIUS: f32 = 12.0;
+
+/// Apply the desktop window corners to a page root. Radii are
+/// `[top_left, top_right, bottom_right, bottom_left]`: maximized or
+/// fullscreen squares every corner, and a tiled corner squares when
+/// either adjacent edge is tiled (`cx.tiled_edges()`, reported on Linux
+/// Wayland/X11; `None` elsewhere and headless keeps the radius).
+/// Android has no client-side corners and gets none. Rune's retained
+/// layer morphs radii over a few frames after a state change; settled
+/// values are exact, so don't fight the morph.
+pub(crate) fn window_corners(el: El, cx: &Cx<Shell>) -> El {
+    if cfg!(target_os = "android") {
+        return el;
+    }
+    let radii = if cx.is_maximized() || cx.is_full_screen() {
+        [0.0; 4]
+    } else {
+        match cx.tiled_edges() {
+            Some(tiled) => [
+                if tiled.top || tiled.left {
+                    0.0
+                } else {
+                    WINDOW_CORNER_RADIUS
+                },
+                if tiled.top || tiled.right {
+                    0.0
+                } else {
+                    WINDOW_CORNER_RADIUS
+                },
+                if tiled.bottom || tiled.right {
+                    0.0
+                } else {
+                    WINDOW_CORNER_RADIUS
+                },
+                if tiled.bottom || tiled.left {
+                    0.0
+                } else {
+                    WINDOW_CORNER_RADIUS
+                },
+            ],
+            None => [WINDOW_CORNER_RADIUS; 4],
+        }
+    };
+    if radii == [0.0; 4] {
+        el
+    } else if radii == [WINDOW_CORNER_RADIUS; 4] {
+        el.radius(WINDOW_CORNER_RADIUS)
+            .clip_rounded(WINDOW_CORNER_RADIUS)
+    } else {
+        el.corners(radii).clip_corners(radii)
+    }
+}
+
 /// Debug HUD overlay (graph + frame/thumb/video lines), shown on both pages
 /// while `settings.perf_hud` is on. Frame samples come from
 /// `on_frame_encoded` on desktop and poll timing on Android.
@@ -308,14 +361,7 @@ pub fn view(shell: &Shell, cx: &mut Cx<Shell>) -> El {
         .pb(root_bottom)
         .pl(left)
         .fill(root_fill(theme.bg));
-    // Maximized/fullscreen folds to square corners. Tiled/snap edges keep
-    // the radius for now, so snapped corners show the desktop through.
-    if !cfg!(target_os = "android")
-        && !cx.is_maximized()
-        && !cx.is_full_screen()
-    {
-        root = root.radius(12.0).clip_rounded(12.0);
-    }
+    root = window_corners(root, cx);
     root = root.child(body).child(top_bar(
         shell,
         &theme,

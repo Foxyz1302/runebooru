@@ -152,6 +152,56 @@ fn fixture_grid_has_no_blank_band() {
 }
 
 #[test]
+fn window_corners_fold_per_corner() {
+    fn root_radii(rt: &mut rune::Runtime<Shell>) -> [f32; 4] {
+        let snap = rt.frame_snapshot(1.0 / 60.0);
+        for cmd in &snap.snapshot.commands {
+            if let rune::PaintCommand::Fill { key, shape, .. } = cmd
+                && key.as_deref() == Some("root")
+            {
+                return shape.radii;
+            }
+        }
+        panic!("grid root fill not painted");
+    }
+    let mut rt = rune::Runtime::new(
+        Shell::new(),
+        view,
+        (1280.0, 800.0),
+        rune::Env::new(true, 1.0),
+    );
+    // Radii morph over frames after a state change; settle before reading.
+    frame(&mut rt, 3);
+    assert_eq!(root_radii(&mut rt), [12.0; 4], "windowed, tiled unknown");
+    rt.set_maximized(true);
+    frame(&mut rt, 90);
+    assert_eq!(root_radii(&mut rt), [0.0; 4], "maximized");
+    rt.set_maximized(false);
+    frame(&mut rt, 90);
+    assert_eq!(root_radii(&mut rt), [12.0; 4], "restored");
+    // Left edge only: the two left corners square, right corners keep 12.
+    rt.set_window_manager_state(
+        rune::WindowManagerState::default()
+            .with_tiled_edges(Some(rune::TiledEdges::new(false, false, false, true))),
+    );
+    frame(&mut rt, 90);
+    assert_eq!(root_radii(&mut rt), [0.0, 12.0, 12.0, 0.0], "left tiled");
+    // Full-height left half: top and bottom are tiled too, so all square.
+    rt.set_window_manager_state(
+        rune::WindowManagerState::default()
+            .with_tiled_edges(Some(rune::TiledEdges::new(true, false, true, true))),
+    );
+    frame(&mut rt, 90);
+    assert_eq!(root_radii(&mut rt), [0.0; 4], "left half tiled");
+    rt.set_window_manager_state(rune::WindowManagerState::default());
+    frame(&mut rt, 90);
+    assert_eq!(root_radii(&mut rt), [12.0; 4], "tiled state cleared");
+    rt.set_full_screen(true);
+    frame(&mut rt, 90);
+    assert_eq!(root_radii(&mut rt), [0.0; 4], "fullscreen");
+}
+
+#[test]
 fn config_schema_is_unchanged() {
     let env = TestEnv::new("schema");
     let model = env.model();

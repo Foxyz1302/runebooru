@@ -101,13 +101,7 @@ pub(crate) fn detail_view(shell: &Shell, cx: &mut Cx<Shell>, theme: &tok::Theme)
         // Opaque fill (not the transparent clear color): the enter fade must
         // blend over page background, not black.
         .fill(theme.bg);
-    // Square when maximized/fullscreen, as the grid root (see view::view).
-    if !cfg!(target_os = "android")
-        && !cx.is_maximized()
-        && !cx.is_full_screen()
-    {
-        root = root.radius(12.0).clip_rounded(12.0);
-    }
+    root = super::window_corners(root, cx);
     root = root.child(area);
     for chrome in detail_chrome(shell, theme, [top, right, bottom, left]) {
         root = root.child(chrome);

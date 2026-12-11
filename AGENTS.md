@@ -225,15 +225,19 @@ Source-only repo for now; no releases yet.
 - Desktop corners: transparent window on desktop only
   (`App::transparent(!cfg!(target_os = "android"))` in `app.rs`; Android
   stays opaque), outermost `app-root` fill alpha-0 (`app_root_fill`),
-  inner roots paint `theme.bg` inside a 12 pt rounded clip, so corners
-  show the desktop (headless-verified alpha 0; real-display pending user
-  check). Radius folds to square when maximized/fullscreen
-  (`cx.is_maximized()` / `cx.is_full_screen()`); tiled edges keep the
-  radius (deferred — `cx.tiled_edges()` exists at the pin on Linux
-  Wayland/X11 only). No shadow with transparent + `own_frame(true)`;
-  X11 needs an ARGB visual + compositing WM else opaque fallback.
-  Upstream draft PR #2360 (own-frame with shadow/rounded corners) is
-  still open; if it lands, revisit/revert this workaround.
+  inner roots paint `theme.bg` inside the rounded clip
+  (`window_corners` in `view/mod.rs`), so corners show the desktop
+  (headless-verified alpha 0; real-display pending user check). Radii
+  fold per corner: square when maximized/fullscreen
+  (`cx.is_maximized()` / `cx.is_full_screen()`) or when either adjacent
+  edge is tiled (`cx.tiled_edges()` — Linux Wayland xdg_toplevel ≥v2 /
+  X11 `_GTK_EDGE_CONSTRAINTS`; `None` on macOS/Windows/headless keeps
+  the radius, so snapped corners there stay transparent). Radii morph
+  over a few frames after a state change; settled values are exact.
+  No shadow with transparent + `own_frame(true)`; X11 needs an ARGB
+  visual + compositing WM else opaque fallback. Upstream draft PR
+  #2360 (own-frame with shadow/rounded corners) is still open; if it
+  lands, revisit/revert this workaround.
 - A shared `CARGO_TARGET_DIR` across worktrees can silently relink stale
   artifacts (identical binary hash despite source changes; `touch` does not
   always fix it). After a suspicious rebuild, verify with sha256/`strings`
