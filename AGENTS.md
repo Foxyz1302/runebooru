@@ -298,13 +298,36 @@ Source-only repo for now; no releases yet.
   phone the user is testing. Treat the phone as intermittently available
   (locked / charging / 10-minute screen timeout), not a rig on demand —
   see "Testing split" in Working principles.
+- Desktop keyboard shortcuts live in `state/shortcuts.rs` (pure decisions)
+  applied from `app::on_key`, `grid_keys`, and a detail-root
+  `on_key_preview`: Tab/S toggles the tags sheet in detail only (the
+  preview claims Tab before Rune's focus navigation, covering a focused
+  chrome button; `on_key` covers nothing-focused; Shift+Tab and Tab on
+  grid/settings/text fields stay native). Ctrl/Cmd+C (`KeyEvent::is_command`)
+  copies the ready detail image via `Tx::copy_image_then` — Rune re-encodes
+  PNG off-thread, NOT Flutter's byte-faithful original bytes (v1 accepted;
+  the callback reports no byte count, so the toast shows the image's own
+  dimensions only) — a video post's file URL in detail, the selected
+  post's link (file URL, then post URL) on the grid. Preview-only/still-
+  loading images toast "Still loading…" and never copy a lesser tier.
+  `+`/`−` (=/_ too) step zoom ×1.25, `0` fits, F/M/L take the
+  fullscreen/mute/loop chip paths (video, sheet-closed), Ctrl+F or `/`
+  focuses the search capsule. Precedence: settings modal first (Esc
+  close), then a focused text field keeps native edit/copy (Rune's editor
+  consumes edit commands before the focused `on_key`; `Tx::text_focused`
+  guards the rest); detail Esc stack (zoom > sheet > close) and grid Esc
+  stack-pop are unchanged. Toasts (`state/toast.rs` on `UiState`, poll-
+  expired): one at a time, 1.8 s text / 0.7 s video-feedback, the detail
+  toast paints above the sheet. The settings panel lists the bindings
+  (desktop only).
 
 ## Parked parity queue (Flutter audit 2026-12-11, parked by owner)
 
 Flutter reference app: `/mnt/torrents/G_drive_backup/.Projects/SoyDev/Flutter/leafbooru`;
 copy/save multiplatform reference: Flutter package `fox_utils`
 (`Flutter/.shared/fox_utils/`). Parked in audit rank order: (1) save/download
-to user-visible storage, (2) copy/open actions bundle, (3) related
+to user-visible storage, (2) copy/open actions bundle (Ctrl+C copy landed
+on the shortcuts-copy branch; save/open still parked), (3) related
 parent/children row (incl. Gelbooru `parent_id` parse fix), (4) tag
 autocomplete, (5) detail minimap strip, (6) facts polish (favorites/source
 ID/upstream source; Gelbooru tag counts are 0 — show conditionally),

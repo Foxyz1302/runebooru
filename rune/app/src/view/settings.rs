@@ -11,6 +11,64 @@ use crate::util::format::format_bytes;
 
 use super::controls::{action_chip, modal_layer, slider_row, toggle};
 
+/// Implemented desktop bindings, keys then what they do. Keep in lockstep
+/// with `state::shortcuts` decisions and the `app::on_key` / grid-key
+/// arms; the settings test pins the section's presence.
+const SHORTCUT_ROWS: [(&str, &str); 9] = [
+    (
+        "Arrows PgUp/PgDn",
+        "move on the grid · prev/next in detail (Home/End: first/last)",
+    ),
+    (
+        "Enter / Space",
+        "open selected post (grid) · play/pause (detail video)",
+    ),
+    (
+        "Esc",
+        "close settings · detail: zoom, sheet, back · grid: search back",
+    ),
+    (
+        "Tab or S",
+        "toggle tags sheet (detail only; Tab elsewhere cycles focus)",
+    ),
+    (
+        "Ctrl+C / Cmd+C",
+        "copy image or video link (detail) · copy selected post link (grid); in a text field copies text",
+    ),
+    ("Ctrl+F / Cmd+F or /", "focus search (grid)"),
+    ("+ / −, 0", "zoom in/out step · reset to fit (detail)"),
+    ("F", "fullscreen (detail video)"),
+    ("M / L", "mute / loop (detail video)"),
+];
+
+fn shortcut_row(keys: &str, description: &str, theme: &tok::Theme) -> El {
+    row()
+        .key(format!("shortcut-row-{keys}"))
+        .w_full()
+        .gap(10.0)
+        .items_center()
+        .child(
+            el().min_w(128.0)
+                .px(8.0)
+                .py(3.0)
+                .center()
+                .radius(6.0)
+                .fill(theme.control_track)
+                .child(
+                    text(keys.to_owned())
+                        .font(type_::MONO_CAPTION)
+                        .color(theme.text),
+                ),
+        )
+        .child(
+            text(description.to_owned())
+                .font(type_::LABEL)
+                .color(theme.text_secondary)
+                .grow(1.0)
+                .min_w(0.0),
+        )
+}
+
 pub(crate) fn settings_panel(
     shell: &Shell,
     theme: &tok::Theme,
@@ -392,7 +450,21 @@ pub(crate) fn settings_panel(
         ))
         .child(toggle("hud-toggle", "hud", settings.perf_hud, theme, |s| {
             s.toggle_hud()
-        }))
+        }));
+    // Desktop keyboard bindings (state::shortcuts). Listed exactly as
+    // implemented; absent on Android, where there is no keyboard.
+    if !cfg!(target_os = "android") {
+        panel = panel.child(
+            text("keyboard shortcuts")
+                .key("shortcuts-section")
+                .font(type_::LABEL)
+                .color(theme.text_secondary),
+        );
+        for (keys, description) in SHORTCUT_ROWS {
+            panel = panel.child(shortcut_row(keys, description, theme));
+        }
+    }
+    panel = panel
         .child(text("cache").font(type_::LABEL).color(theme.text_secondary))
         .child(
             text(model.cache_root.display().to_string())
@@ -755,6 +827,34 @@ mod tests {
             name.contains("login rejected"),
             "the failure reason is visible: {name}"
         );
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn shortcuts_section_lists_implemented_bindings_on_desktop() {
+        let env = TestEnv::new("shortcuts-section");
+        let mut rt = Runtime::new(env.shell(), view, (1280.0, 800.0), Env::new(true, 1.0));
+        frame(&mut rt, 2);
+        assert!(
+            rt.find("shortcuts-section").is_none(),
+            "no shortcuts section while settings are closed"
+        );
+
+        open_settings(&mut rt);
+        assert!(
+            rt.find("shortcuts-section").is_some(),
+            "desktop settings list the keyboard shortcuts"
+        );
+        for row in ["Ctrl+C / Cmd+C", "Tab or S", "Ctrl+F / Cmd+F or /", "+ / −, 0"] {
+            assert!(
+                rt.find(&format!("shortcut-row-{row}")).is_some(),
+                "binding row {row} is listed"
+            );
+        }
+        let tree = rt.accessibility_json().to_string();
+        for needle in ["copy image or video link", "toggle tags sheet", "focus search (grid)"] {
+            assert!(tree.contains(needle), "the list describes {needle:?}");
+        }
     }
 
     #[test]
