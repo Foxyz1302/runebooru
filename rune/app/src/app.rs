@@ -725,28 +725,38 @@ pub fn app() -> App<Shell> {
     let handle = app.handle();
     let hook = hud.clone();
     let hook_handle = handle.clone();
+    #[cfg(feature = "profile")]
+    let profile_log = Arc::new(crate::profile::ProfileLog::from_env());
+    #[cfg(feature = "profile")]
+    let profile_encoded = Arc::clone(&profile_log);
     let presented_log = Arc::new(PresentedLog::default());
-    app.on_frame_encoded(move |frame| {
-        if !hook.enabled() {
-            return;
-        }
-        let Some(stats) = hook.observe(frame) else {
-            return;
-        };
-        hook_handle.update_if(move |shell, _| hud::commit(shell, stats));
-    })
-    .on_frame_drawn(move |rt| {
-        if !frame_log() {
-            return;
-        }
-        let summary = presented_summary(&rt.frame_damage().presented);
-        if presented_log.note(&summary) {
-            eprintln!("leafbooru: presented damage {summary}");
-        }
-    })
-    .on_ready(move |_| {
-        handle.update(|shell, tx| shell.on_ready(tx));
-    })
+    let app = app
+        .on_frame_encoded(move |frame| {
+            #[cfg(feature = "profile")]
+            profile_encoded.observe_encoded(frame);
+            if !hook.enabled() {
+                return;
+            }
+            let Some(stats) = hook.observe(frame) else {
+                return;
+            };
+            hook_handle.update_if(move |shell, _| hud::commit(shell, stats));
+        })
+        .on_frame_drawn(move |rt| {
+            if !frame_log() {
+                return;
+            }
+            let summary = presented_summary(&rt.frame_damage().presented);
+            if presented_log.note(&summary) {
+                eprintln!("leafbooru: presented damage {summary}");
+            }
+        })
+        .on_ready(move |_| {
+            handle.update(|shell, tx| shell.on_ready(tx));
+        });
+    #[cfg(feature = "profile")]
+    let app = app.on_frame_stage(move |event| profile_log.observe_stage(event));
+    app
 }
 
 #[cfg(test)]

@@ -69,3 +69,43 @@ cargo run --manifest-path rune/Cargo.toml -p rune-leafbooru -- \
 Requires libmpv and the fixture clip. Proves the video tile opens post 11, renders a frame, pauses,
 and stays at the same position for ~5 s (the sampled trees show an unchanged seek value and the
 run spends most frames at rest).
+
+## 5. Frame-profile measurement (opt-in `profile` feature)
+
+Off by default (never in `android/build.sh` or release defaults). The
+`profile` feature enables Rune's `frame-profile`: `RUNE_FRAME_LOG=<file>`
+writes one JSONL row per headless frame (view/commit/layout/text/paint/apply
+wall+CPU phase columns are in the closing summary; rows carry per-phase CPU,
+`update_ms`, `encode_ms`, commits and the script-event count — the summary
+drops frame 0, read raw rows for first-frame questions) and
+`RUNE_COMMIT_BUDGET_MS=1` prints commit splits over budget. The app's own
+collector (same feature, `LEAFBOORU_PROFILE_JSONL=<file>`) adds the parts
+Rune's headless rows lack: per-stage wall spans (runtime/view/commit/layout/
+text/glyph_atlas/paint/apply/upload/encode/submit/present — 17 stages) and
+memo/paint cache counts per frame, aligned 1:1 with Rune rows by frame index
+(`seq` here == `k` there).
+
+```sh
+export LEAFBOORU_PROFILE_DIR=/tmp/opencode/profile-sandbox
+export RUNE_FRAME_LOG=/tmp/opencode/profile-out/grid-rune.jsonl
+export LEAFBOORU_PROFILE_JSONL=/tmp/opencode/profile-out/profile-app.jsonl
+export RUNE_COMMIT_BUDGET_MS=1
+cargo run --release --manifest-path rune/Cargo.toml -p rune-leafbooru \
+  --features profile -- \
+  --script rune/scripts/profile-grid.json \
+  --size 1280x800 --scale 1 --realtime --at mark:profile-grid-end
+```
+
+Scenarios: `profile-grid.json` (dense wheel steps = continuous grid scroll),
+`profile-detail.json` (three pager drags), `profile-sheet.json` (open detail
++ tags sheet, dense small wheels inside the sheet — run at `--size 1280x400`
+so the sheet content genuinely overflows; plain vs frosted via
+`"frosted_glass": false` in `<profile-dir>/config/leafbooru/config.json`).
+CPU-stage harnesses for what headless scripts cannot stage (fixture posts
+are stills; the sheet mounts at most 60 chips): `cargo test --release
+--features profile profile_ -- --ignored --nocapture` runs the sheet
+many-tag phase harness, the animated-band gate harness, and the
+`HeadlessStepper` GPU-timestamp sheet harness. All numbers are desktop
+GPU/CPU — never Adreno evidence. On Android the embed host delivers none of
+these hooks at the current pin, so the phone still needs the HUD poll
+sampler + Perfetto (see `AGENTS.md` phone backlog).
