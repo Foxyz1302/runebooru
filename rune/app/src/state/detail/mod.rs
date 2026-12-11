@@ -348,6 +348,10 @@ impl Shell {
     pub(crate) fn close_detail(&mut self) {
         self.page = super::Page::Grid;
         crate::detail::video::set_system_immersive(false);
+        // The grid remounts on return, but no search content changed:
+        // suppress the content enter transition for that mount (the
+        // page crossfade plays instead). See `suppress_next_content_enter`.
+        self.grid.suppress_next_content_enter.set(true);
         self.grid.restore_scroll_frames = 3;
         self.reset_video();
         self.detail.zoom.reset();

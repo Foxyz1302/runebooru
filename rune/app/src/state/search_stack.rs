@@ -19,7 +19,11 @@
 //! detail / clears the old tiles, so there is nothing to animate yet);
 //! other searches (initial, source switch, auth, retry, paging) never
 //! bump. A pop that reopens its origin detail skips the bump: the
-//! grid↔detail page transition is the animation there.
+//! grid↔detail page transition is the animation there. Detail
+//! open/close is not a content change either: closing detail remounts
+//! the grid subtree, and that mount is suppressed transitionless
+//! (`suppress_next_content_enter`, armed in `close_detail`) so it
+//! cannot replay the enter slide — the page crossfade plays instead.
 
 use leafbooru_core::models::PostId;
 use leafbooru_core::state::SearchSnapshot;
@@ -131,6 +135,10 @@ impl Shell {
     pub(crate) fn bump_content_anim(&mut self, dir: ContentAnim) {
         self.grid.content_epoch = self.grid.content_epoch.wrapping_add(1);
         self.grid.content_dir = dir;
+        // A real content landing supersedes any pending detail-close
+        // suppress (a push from detail closes it first): the landing
+        // mount must play its directional enter.
+        self.grid.suppress_next_content_enter.set(false);
     }
 
     /// Push a snapshot of the live search, then run `query` as a fresh

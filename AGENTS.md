@@ -431,7 +431,10 @@ pop bumps it immediately, and the grid-content element keys on
 mirrored on pop; detail slot `frame_motion` stays INSTANT). A pop that
 reopens an origin detail skips the bump — the grid↔detail page
 transition is its animation. Non-stack searches (initial, source
-switch, auth, retry, paging) never bump. A source switch clears the
+switch, auth, retry, paging) never bump. Detail close remounts the
+grid but is not a content change: `close_detail` arms a one-shot
+suppress so that mount is transitionless (page crossfade only) —
+content animation fires only on push/replace/pop landings. A source switch clears the
 whole stack; frames keep their loaded posts regardless of later
 page-size changes. Long-press add/exclude is still open (audit #3):
 when wired it mutates the current query in place, no push. Tests:

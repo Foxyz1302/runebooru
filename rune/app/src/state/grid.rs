@@ -92,6 +92,13 @@ pub(crate) struct GridState {
     /// Animation armed by a push or typed replace, bumped by poll when
     /// that page lands; any other `start_search` disarms it.
     pub(crate) pending_content_anim: Option<ContentAnim>,
+    /// One-shot, set by `close_detail`: the next grid-content build
+    /// mounts transitionless. Closing detail remounts the grid subtree,
+    /// and a fresh mount would otherwise replay the content enter
+    /// transition even though no search content changed; the page
+    /// crossfade is the animation there. A `Cell` because `grid_view`
+    /// builds from `&Shell` and consumes it like the thumbnail fades.
+    pub(crate) suppress_next_content_enter: Cell<bool>,
 }
 
 impl GridState {
@@ -145,6 +152,7 @@ impl GridState {
             content_epoch: 0,
             content_dir: ContentAnim::Forward,
             pending_content_anim: None,
+            suppress_next_content_enter: Cell::new(false),
         }
     }
 }

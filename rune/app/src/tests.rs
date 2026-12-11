@@ -2561,6 +2561,109 @@ fn search_stack_content_animates_on_push_landing_and_pop() {
     );
 }
 
+#[test]
+fn search_stack_content_does_not_animate_on_detail_close() {
+    let env = TestEnv::new("stack-anim-detail-close");
+    let mut shell = env.shell_with_posts(60);
+    crate::app::setup(&mut shell, noop_waker());
+    let mut rt = rune::Runtime::new(shell, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+    rt.poll = Some(crate::app::poll);
+    rt.on_key = Some(crate::app::on_key);
+    rt.frame(0.0);
+    frame(&mut rt, 90);
+
+    let content = |rt: &rune::Runtime<Shell>| {
+        let key = format!(
+            "grid-content-{}-{}",
+            rt.state.grid.content_epoch,
+            rt.state.grid.content_dir.tag()
+        );
+        rt.elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key.as_str()) && !element.exiting)
+    };
+    let settled = content(&rt).expect("grid content is settled");
+    assert_eq!(settled.opacity, 1.0, "the grid starts settled");
+    let epoch = rt.state.grid.content_epoch;
+
+    // Open a post and let the grid fully unmount under detail (its page
+    // exit completes long before 90 frames), so closing remounts it.
+    rt.update(|shell: &mut Shell, _| shell.open_detail(0));
+    frame(&mut rt, 90);
+    assert_eq!(rt.state.page, Page::Detail, "detail opened");
+    assert!(
+        content(&rt).is_none(),
+        "the grid subtree is unmounted while detail is open"
+    );
+    assert_eq!(
+        rt.state.grid.content_epoch, epoch,
+        "opening detail is not a search-content change"
+    );
+
+    // Back out (Escape, the desktop path). The page crossfade (the `root`
+    // opacity enter) is the only animation closing detail may play: the
+    // remounted grid content must neither slide (+/-20 pt) nor fade in on
+    // its own, so its presented x-offset from target and its opacity gap
+    // behind the root's enter stay at zero across the crossfade.
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Escape,
+        mods: rune::Mods::default(),
+    });
+    let mut first: Option<(f32, f32, f32)> = None;
+    let mut max_x_offset: f32 = 0.0;
+    let mut max_opacity_gap: f32 = 0.0;
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+        let elements = rt.elements();
+        let Some(el) = elements.iter().find(|element| {
+            element.key.as_deref()
+                == Some(
+                    format!(
+                        "grid-content-{}-{}",
+                        rt.state.grid.content_epoch,
+                        rt.state.grid.content_dir.tag()
+                    )
+                    .as_str(),
+                ) && !element.exiting
+        }) else {
+            continue;
+        };
+        let root_opacity = elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some("root"))
+            .map(|element| element.opacity)
+            .unwrap_or(1.0);
+        let x_offset = el.rect[0] - el.target[0];
+        if first.is_none() {
+            first = Some((x_offset, el.opacity, root_opacity));
+        }
+        max_x_offset = max_x_offset.max(x_offset.abs());
+        max_opacity_gap = max_opacity_gap.max(root_opacity - el.opacity);
+    }
+    assert_eq!(rt.state.page, Page::Grid, "Escape closed detail");
+    assert_eq!(
+        rt.state.grid.content_epoch, epoch,
+        "closing detail does not bump the content epoch"
+    );
+    assert!(
+        max_x_offset < 0.5,
+        "detail close must not slide the grid content in \
+         (first frame offset/opacity/root = {first:?}, max |x offset| {max_x_offset})"
+    );
+    assert!(
+        max_opacity_gap < 0.02,
+        "grid content must not fade in on detail close beyond the page \
+         crossfade (first frame offset/opacity/root = {first:?}, \
+         max root-opacity gap {max_opacity_gap})"
+    );
+    frame(&mut rt, 90);
+    assert_eq!(
+        content(&rt).expect("grid content remounted").opacity,
+        1.0,
+        "the grid settles whole after detail closes"
+    );
+}
+
 fn opacity_is_settled(
     rt: &rune::Runtime<Shell>,
     content_key: &dyn Fn(&rune::Runtime<Shell>) -> String,

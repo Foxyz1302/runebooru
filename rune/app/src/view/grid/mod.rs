@@ -7,7 +7,7 @@ pub(crate) mod tile;
 use std::rc::Rc;
 
 use rune::tok;
-use rune::{Curve, Drag, Easing, El, ScrollPos, ScrollSpec, Tx, WheelEvent, col, el};
+use rune::{Curve, Drag, Easing, El, ScrollPos, ScrollSpec, Transition, Tx, WheelEvent, col, el};
 
 use crate::grid::layout;
 use crate::state::Shell;
@@ -31,8 +31,23 @@ pub(crate) fn grid_view(shell: &Shell, theme: &tok::Theme) -> El {
         shell.grid.content_epoch,
         shell.grid.content_dir.tag()
     );
+    // A mount that is not a content change (the grid remounting after
+    // detail closes) must not replay the enter transition: `close_detail`
+    // arms a one-shot suppress, consumed here. Later builds carry the
+    // directional transition again, so the content's exit side and the
+    // next landing are unaffected.
+    let suppress_enter = shell.grid.suppress_next_content_enter.take();
+    let content_transition = if suppress_enter {
+        Transition::none()
+    } else {
+        shell.grid.content_dir.transition()
+    };
     let Some(items) = shell.grid_items() else {
-        return el().key(content_key).w_full().h(1.0);
+        return el()
+            .key(content_key)
+            .transition(content_transition)
+            .w_full()
+            .h(1.0);
     };
     items.set_metrics(gutter, tile_width);
     items.refresh_band();
@@ -52,20 +67,22 @@ pub(crate) fn grid_view(shell: &Shell, theme: &tok::Theme) -> El {
             (active_key, Some(columns), Some(rows))
         }
     };
-    let content = el()
+    let mut content = el()
         .key(content_key)
-        .transition(shell.grid.content_dir.transition())
+        .transition(content_transition)
         .transition_motion(
             Curve::tween(0.18, Easing::EASE_OUT),
             Curve::tween(0.15, Easing::EASE_IN),
         )
-        .enter_in_instant()
         .w_full()
         .h((height + 24.0).max(1.0))
         .virtual_items({
             let items: Rc<dyn rune::VirtualItems> = items.clone();
             items
         });
+    if !suppress_enter {
+        content = content.enter_in_instant();
+    }
     let mut scroll_child = col().w_full().child(content);
     if let Some(footer) = footer(shell, theme) {
         scroll_child = scroll_child.child(footer);
