@@ -8,7 +8,7 @@ mod search_stack;
 mod settings;
 pub(crate) mod tasks;
 
-pub(crate) use search_stack::SearchFrame;
+pub(crate) use search_stack::{ContentAnim, SearchFrame};
 
 use std::cell::Cell;
 use std::rc::Rc;

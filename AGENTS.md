@@ -76,7 +76,7 @@ Source-only repo for now; no releases yet.
 
 ## Commands
 
-<- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (245).
+<- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (248).
 - Compiler cache: `kache` via `rustc-wrapper` in `~/.cargo/config.toml`
   (machine-global, wrapper line only — do not run `kache init`: no fish
   shims, daemon, or auto-delete wanted). Content-addressed store with
@@ -320,18 +320,36 @@ evicted) and searches the exact tag as the new top frame; a typed submit
 in the capsule replaces the top frame's query in place, so back still
 pops to the frame below. A frame is a core `SearchSnapshot`
 (query/posts/page/has_more/next_cursor/selection) with its source choice
-checked at pop, plus scroll offset, active tile and the guest-cap flag;
-tiles rebuild from the posts on restore and thumbnails come from the
-shared caches. Back pops with posts/scroll/paging cursor intact and no
-new search (one generation bump stales in-flight search/more/thumb work,
-and the search/more tasks are cancelled): the capsule's `search-back`
-chip at every width (it docks with the capsule under `bottom_ui`), Esc
-on the desktop grid (grid key handler, then app `on_key`), and Android
-system back — the #6145 host routes it as `Key::Escape` (`RuneActivity`
+checked at pop, plus scroll offset, active tile, the guest-cap flag and
+— when the push came from detail — `return_to`: the origin post
+(index+id) and sheet flag as captured at push. Back pops with
+posts/scroll/paging cursor intact and no new search (one generation
+bump stales in-flight search/more/thumb work, and the search/more tasks
+are cancelled); when the popped frame has a `return_to`, it also
+reopens that post through `open_detail` with the sheet flag as captured
+(zoom resets as on any fresh open; media/ambient/preload behave
+normally), so a misclicked tag tap returns straight to the post and
+sheet. A typed submit clears the frame below's `return_to` — the user
+took over, so back then lands on that grid alone; deeper frames keep
+theirs. Tiles rebuild from the posts on restore and thumbnails come
+from the shared caches. Back input: the capsule's `search-back` chip at
+every width (it docks with the capsule under `bottom_ui`), Esc on the
+desktop grid (grid key handler, then app `on_key`), and Android system
+back — the #6145 host routes it as `Key::Escape` (`RuneActivity`
 `onBackPressed` -> `dispatch_back_escape`), so settings close, detail
 zoom-reset/sheet-close/detail-close and IME blur keep their existing
-one-press-at-a-time precedence before a press pops the stack. A source
-switch clears the whole stack; frames keep their loaded posts regardless
-of later page-size changes. Long-press add/exclude is still open (audit
-#3): when wired it mutates the current query in place, no push. Tests:
+one-press-at-a-time precedence before a press pops the stack. The
+return is consumed with its frame, and an origin reopen simply becomes
+the detail those presses then act on — no loop. Search-content changes
+animate symmetrically: a push or typed replace arms a direction that
+poll bumps into `grid.content_epoch` when the page lands, a grid-landing
+pop bumps it immediately, and the grid-content element keys on
+(epoch, direction) under a 180 ms directional fade/slide (20 pt,
+mirrored on pop; detail slot `frame_motion` stays INSTANT). A pop that
+reopens an origin detail skips the bump — the grid↔detail page
+transition is its animation. Non-stack searches (initial, source
+switch, auth, retry, paging) never bump. A source switch clears the
+whole stack; frames keep their loaded posts regardless of later
+page-size changes. Long-press add/exclude is still open (audit #3):
+when wired it mutates the current query in place, no push. Tests:
 `tests::search_stack_*`.

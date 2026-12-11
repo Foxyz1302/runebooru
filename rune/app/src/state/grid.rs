@@ -16,6 +16,7 @@ use crate::util::env::{no_overlays, thumb_log};
 use crate::view::grid::items::GridItems;
 
 use super::AuthPhase;
+use super::ContentAnim;
 use super::Page;
 use super::Shell;
 use super::tasks::{MoreAnswer, SearchAnswer};
@@ -67,6 +68,14 @@ pub(crate) struct GridState {
     pub(crate) last_query: String,
     pub(crate) saved_grid_offset: f32,
     pub(crate) restore_scroll_frames: u8,
+    /// Search-content animation epoch/direction: the grid content
+    /// element keys on these, so a bump remounts it under its presence
+    /// transition. See `search_stack`.
+    pub(crate) content_epoch: u64,
+    pub(crate) content_dir: ContentAnim,
+    /// Animation armed by a push or typed replace, bumped by poll when
+    /// that page lands; any other `start_search` disarms it.
+    pub(crate) pending_content_anim: Option<ContentAnim>,
 }
 
 impl GridState {
@@ -112,6 +121,9 @@ impl GridState {
             last_query,
             saved_grid_offset: 0.0,
             restore_scroll_frames: 0,
+            content_epoch: 0,
+            content_dir: ContentAnim::Forward,
+            pending_content_anim: None,
         }
     }
 }
@@ -182,6 +194,9 @@ impl Shell {
         if self.page != Page::Grid {
             self.close_detail();
         }
+        // A fresh search supersedes any armed content animation; the
+        // push/typed-submit paths re-arm it after this call.
+        self.grid.pending_content_anim = None;
         let generation = model.begin_search(&query);
         model.remember_query(&query);
         self.grid.last_query = query.clone();
@@ -209,8 +224,15 @@ impl Shell {
     }
 
     pub(crate) fn submit(&mut self) {
+        // The user took over with a typed search: the frame below loses
+        // its origin-detail return, so back from this search lands on
+        // that grid alone (deeper frames keep theirs).
+        if let Some(frame) = self.search_stack.last_mut() {
+            frame.return_to = None;
+        }
         let query = self.query.text.trim().to_owned();
         self.start_search(query);
+        self.grid.pending_content_anim = Some(ContentAnim::Forward);
     }
 
     pub(crate) fn retry_after_error(&mut self) {
