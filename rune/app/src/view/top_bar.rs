@@ -39,6 +39,12 @@ const CAPSULE_CHIP_PX: f32 = if cfg!(target_os = "android") {
 } else {
     10.0
 };
+/// Frosted glass on the capsule itself: the grid tiles behind it blur
+/// through, tinted by the translucent card fill. Under reduced
+/// transparency (or a target Rune cannot copy) the blur is skipped and
+/// the same translucent fill draws alone.
+const CAPSULE_BLUR_SIGMA: f32 = 10.0;
+const CAPSULE_FILL_ALPHA: f32 = 0.62;
 
 /// One capsule chip: the `icon_chip` look at capsule sizing, with an
 /// optional visible text tail (the back chip's "back"). `label` is the
@@ -162,7 +168,8 @@ pub(crate) fn top_bar(
         .gap(if narrow { 6.0 } else { 8.0 })
         .items_center()
         .radius(CAPSULE_H / 2.0)
-        .fill(theme.card)
+        .backdrop_blur(CAPSULE_BLUR_SIGMA)
+        .fill(theme.card.alpha(CAPSULE_FILL_ALPHA))
         .shadow(2.0, 14.0, rune::Color::BLACK.alpha(0.35))
         .window_drag();
     if !shell.search_stack.is_empty() {
@@ -236,5 +243,130 @@ pub(crate) fn top_bar(
             Some(safe_right + trailing),
             None,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::{ElementInfo, Env, Runtime};
+
+    use super::{CAPSULE_BLUR_SIGMA, CAPSULE_FILL_ALPHA};
+    use crate::state::Shell;
+    use crate::tests::TestEnv;
+    use crate::view::view;
+
+    fn frame(rt: &mut Runtime<Shell>, count: usize) {
+        for _ in 0..count {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    fn frost_info<'a>(els: &'a [ElementInfo], key: &str) -> &'a ElementInfo {
+        els.iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            .unwrap_or_else(|| panic!("{key} is mounted"))
+    }
+
+    fn frosted_keys(els: &[ElementInfo]) -> Vec<String> {
+        els.iter()
+            .filter(|e| e.backdrop_blur > 0.0 && !e.exiting)
+            .map(|e| e.key.clone().unwrap_or_default())
+            .collect()
+    }
+
+    fn fill_alpha(info: &ElementInfo) -> f32 {
+        info.effective_fill.unwrap_or(info.fill).a
+    }
+
+    #[test]
+    fn capsule_is_the_only_frosted_element_on_the_grid() {
+        let env = TestEnv::new("capsule-frosted");
+        let mut rt = Runtime::new(
+            env.shell_with_posts(20),
+            view,
+            (1280.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        frame(&mut rt, 2);
+        let els = rt.elements();
+        let capsule = frost_info(&els, "topbar-capsule");
+        assert_eq!(capsule.backdrop_blur, CAPSULE_BLUR_SIGMA);
+        assert!(
+            (fill_alpha(capsule) - CAPSULE_FILL_ALPHA).abs() < 1e-4,
+            "the capsule tints the blurred tiles with a translucent card: alpha {}",
+            fill_alpha(capsule)
+        );
+        assert_eq!(
+            frosted_keys(&els),
+            ["topbar-capsule"],
+            "tiles and the inner field stay plain: {:?}",
+            frosted_keys(&els)
+        );
+
+        // Reduced transparency drops the blur; the translucent fill
+        // remains the standalone look.
+        rt.set_system_reduced_transparency(true);
+        frame(&mut rt, 2);
+        let els = rt.elements();
+        let capsule = frost_info(&els, "topbar-capsule");
+        assert_eq!(capsule.backdrop_blur, 0.0, "blur is skipped");
+        assert!(
+            (fill_alpha(capsule) - CAPSULE_FILL_ALPHA).abs() < 1e-4,
+            "the fill still draws at its translucent alpha: {}",
+            fill_alpha(capsule)
+        );
+        assert!(frosted_keys(&els).is_empty());
+    }
+
+    #[test]
+    fn settings_panel_and_scrim_stay_plain() {
+        let env = TestEnv::new("capsule-settings-plain");
+        let mut rt = Runtime::new(
+            env.shell_with_posts(20),
+            view,
+            (1280.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        frame(&mut rt, 2);
+        rt.update(|shell, _| shell.open_settings());
+        frame(&mut rt, 2);
+        let els = rt.elements();
+        assert_eq!(
+            frost_info(&els, "settings-panel").backdrop_blur,
+            0.0,
+            "the settings panel is not frosted"
+        );
+        assert_eq!(
+            frost_info(&els, "settings-scrim").backdrop_blur,
+            0.0,
+            "the full-window modal scrim is not frosted"
+        );
+    }
+
+    #[test]
+    fn toast_pill_stays_plain_on_the_grid() {
+        let env = TestEnv::new("capsule-toast-plain");
+        let mut rt = Runtime::new(
+            env.shell_with_posts(20),
+            view,
+            (1280.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        frame(&mut rt, 2);
+        rt.update(|shell, tx| shell.show_text_toast("Link copied", tx.clock()));
+        frame(&mut rt, 2);
+        let key = format!("toast-{}", rt.state.toast_seq());
+        let els = rt.elements();
+        assert_eq!(
+            frost_info(&els, &key).backdrop_blur,
+            0.0,
+            "the toast pill is not frosted"
+        );
+        assert_eq!(
+            frosted_keys(&els),
+            ["topbar-capsule"],
+            "the toast adds no blur record: {:?}",
+            frosted_keys(&els)
+        );
     }
 }
