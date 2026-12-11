@@ -6,11 +6,18 @@ use rune::{Curve, Easing, El, ScrollSpec, Transition, Tx, col, el, row, text};
 
 use crate::state::Shell;
 use crate::util::format::{compact_duration, format_bytes};
+use crate::view::controls::frost_blur;
 
 /// Frosted glass on the sheet panel only: it blurs the dimmed media the
-/// scrim (drawn first, plain) already darkened. Under reduced
-/// transparency the blur is skipped and the translucent fill draws alone.
-const SHEET_BLUR_SIGMA: f32 = 16.0;
+/// scrim (drawn first, plain) already darkened. σ20 with the shared
+/// vibrancy chain (`controls::frost_blur`) — the sheet is the largest
+/// frosted surface, so it takes the deepest melt; σ20 crosses one
+/// pyramid level past σ16 on both scales (9 passes desktop / 11 at phone
+/// scale 2.4 instead of 7 / 9), but the added passes run at the deepest
+/// mip (region/16+ texels), i.e. fixed overhead over negligible texel
+/// work. Under reduced transparency the blur is skipped and the
+/// translucent fill draws alone.
+const SHEET_BLUR_SIGMA: f32 = 20.0;
 const SHEET_FILL_ALPHA: f32 = 0.72;
 
 /// Presence travel for the sheet: it enters from this far below its rest
@@ -69,7 +76,7 @@ pub(crate) fn detail_sheet(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) ->
         .padding(16.0)
         .gap(8.0)
         .radius(16.0)
-        .backdrop_blur(SHEET_BLUR_SIGMA)
+        .backdrop_blur(frost_blur(SHEET_BLUR_SIGMA))
         .fill(theme.card.alpha(SHEET_FILL_ALPHA))
         .shadow(-2.0, 16.0, rune::Color::BLACK.alpha(0.35))
         // Presence slide: up from below + fade on open, reverse on close.
@@ -998,6 +1005,7 @@ mod tests {
 
         let els = rt.elements();
         let sheet = frost_info(&els, "detail-sheet");
+        assert_eq!(super::SHEET_BLUR_SIGMA, 20.0, "pinned sheet sigma");
         assert_eq!(sheet.backdrop_blur, super::SHEET_BLUR_SIGMA);
         let sheet_alpha = sheet.effective_fill.unwrap_or(sheet.fill).a;
         assert!(

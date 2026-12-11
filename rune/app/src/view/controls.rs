@@ -664,6 +664,20 @@ pub(crate) fn caption_backdrop(
     })
 }
 
+/// Shared frosted-glass vibrancy chain for every `backdrop_blur` surface
+/// (capsule, detail chips, video bar, tags sheet): the blurred backdrop is
+/// desaturated and slightly darkened before the element's translucent fill
+/// tints it, so busy colourful tiles recede instead of reading sharp
+/// through the tint. Sigma stays per surface; the chain is identical.
+pub(crate) const FROST_SATURATION: f32 = 0.75;
+pub(crate) const FROST_BRIGHTNESS: f32 = 0.9;
+
+pub(crate) fn frost_blur(sigma: f32) -> rune::BackdropBlur {
+    rune::BackdropBlur::new(sigma)
+        .saturate(FROST_SATURATION)
+        .brightness(FROST_BRIGHTNESS)
+}
+
 pub(crate) fn rgba(hex: u32, alpha: f32) -> Color {
     let channel = |shift: u32| rune::color::srgb_decode(((hex >> shift) & 0xff) as f32 / 255.0);
     Color {
@@ -691,7 +705,7 @@ mod tests {
     use rune::tok;
     use rune::{El, Env, Key, KeyEvent, Mods, Runtime, col, el};
 
-    use super::caption_backdrop;
+    use super::{FROST_BRIGHTNESS, FROST_SATURATION, caption_backdrop, frost_blur};
     use crate::state::Shell;
     use crate::tests::TestEnv;
     use crate::view::view;
@@ -715,6 +729,21 @@ mod tests {
     fn open_settings(rt: &mut Runtime<Shell>) {
         rt.update(|shell, _| shell.open_settings());
         frame(rt, 2);
+    }
+
+    #[test]
+    fn frost_blur_applies_the_shared_vibrancy_chain() {
+        assert_eq!(FROST_SATURATION, 0.75, "pinned frost saturation");
+        assert_eq!(FROST_BRIGHTNESS, 0.9, "pinned frost brightness");
+        let blur = frost_blur(16.0);
+        assert_eq!(blur.sigma(), 16.0);
+        assert_eq!(
+            blur.matrix(),
+            rune::ColorMatrix::saturate(FROST_SATURATION)
+                .then(rune::ColorMatrix::brightness(FROST_BRIGHTNESS)),
+            "every frosted surface desaturates then darkens the blurred backdrop"
+        );
+        assert_eq!(frost_blur(20.0).sigma(), 20.0, "sigma stays per surface");
     }
 
     #[test]

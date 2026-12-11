@@ -9,7 +9,7 @@ use crate::state::{
     DigitRoll, Shell, TimeLabelFormat, VideoState, format_time_pair, time_label_format,
 };
 use crate::view::controls::{
-    action_chip, caption_backdrop, compact_slider_control, icon_chip, icon_text,
+    action_chip, caption_backdrop, compact_slider_control, frost_blur, icon_chip, icon_text,
     icon_text_chip, icons, loading_spinner,
 };
 
@@ -17,14 +17,20 @@ const EDGE: f32 = 12.0;
 const COUNTER_W: f32 = 92.0;
 /// Frosted glass on the detail chips (back, counter, prev/next, tags):
 /// consecutive siblings, so their blur records batch into one pass under
-/// Rune's compact union copy. The caption pill ahead of them and the
-/// video seek track stay plain. Under reduced transparency the blur is
-/// skipped and the translucent fills draw alone.
-const CHIP_BLUR_SIGMA: f32 = 10.0;
+/// Rune's compact union copy. σ16 with the shared vibrancy chain
+/// (`controls::frost_blur`) — the old σ10 left full-saturation photo
+/// shapes readable through the tint. Same pyramid level bucket as σ10
+/// (7 passes desktop, 9 at phone scale 2.4), so the stronger frost is
+/// free in pass count. The caption pill ahead of them and the video seek
+/// track stay plain. Under reduced transparency the blur is skipped and
+/// the translucent fills draw alone.
+const CHIP_BLUR_SIGMA: f32 = 16.0;
 const CHIP_FILL_ALPHA: f32 = 0.62;
 /// The video scrim-bar only: chips on the bar keep their plain fills, so
-/// no second blur record is forced inside the bar.
-const VIDEO_BAR_BLUR_SIGMA: f32 = 12.0;
+/// no second blur record is forced inside the bar. σ16 like the chips
+/// (was 12): same pass buckets on both scales, and the moving backdrop
+/// behind the bar needs the stronger melt to stop distracting.
+const VIDEO_BAR_BLUR_SIGMA: f32 = 16.0;
 const VIDEO_BAR_FILL_ALPHA: f32 = 0.45;
 
 fn leading_x(leading: f32) -> f32 {
@@ -312,7 +318,7 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
         .px(12.0)
         .center()
         .radius(8.0)
-        .backdrop_blur(CHIP_BLUR_SIGMA)
+        .backdrop_blur(frost_blur(CHIP_BLUR_SIGMA))
         .fill(theme.card.alpha(CHIP_FILL_ALPHA))
         .cursor(rune::Cursor::Pointer)
         .on_press(|s: &mut Shell, tx: &mut Tx| s.close_detail_at(tx.clock()))
@@ -339,7 +345,7 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
             .px(8.0)
             .py(4.0)
             .radius(6.0)
-            .backdrop_blur(CHIP_BLUR_SIGMA)
+            .backdrop_blur(frost_blur(CHIP_BLUR_SIGMA))
             .fill(theme.card.alpha(CHIP_FILL_ALPHA))
             .child(counter),
     );
@@ -358,7 +364,7 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
                 .size(40.0, 44.0)
                 .center()
                 .radius(8.0)
-                .backdrop_blur(CHIP_BLUR_SIGMA)
+                .backdrop_blur(frost_blur(CHIP_BLUR_SIGMA))
                 .fill(theme.card.alpha(CHIP_FILL_ALPHA))
                 .on_press(|s: &mut Shell| s.step_detail(-1))
                 .child(icon_text(icons::CHEVRON_LEFT, 22.0, theme.text)),
@@ -377,7 +383,7 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
                 .size(40.0, 44.0)
                 .center()
                 .radius(8.0)
-                .backdrop_blur(CHIP_BLUR_SIGMA)
+                .backdrop_blur(frost_blur(CHIP_BLUR_SIGMA))
                 .fill(theme.card.alpha(CHIP_FILL_ALPHA))
                 .on_press(|s: &mut Shell| s.step_detail(1))
                 .child(icon_text(icons::CHEVRON_RIGHT, 22.0, theme.text)),
@@ -400,7 +406,7 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
             .px(12.0)
             .center()
             .radius(8.0)
-            .backdrop_blur(CHIP_BLUR_SIGMA)
+            .backdrop_blur(frost_blur(CHIP_BLUR_SIGMA))
             .fill(theme.card.alpha(CHIP_FILL_ALPHA))
             .cursor(rune::Cursor::Pointer)
             .on_press(|s: &mut Shell| {
@@ -705,7 +711,7 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
                     .absolute(safe_left, safe_top + (content_height - 54.0).max(EDGE))
                     .w(content_width)
                     .h(54.0)
-                    .backdrop_blur(VIDEO_BAR_BLUR_SIGMA)
+                    .backdrop_blur(frost_blur(VIDEO_BAR_BLUR_SIGMA))
                     .fill(theme.bg.alpha(VIDEO_BAR_FILL_ALPHA))
                     .a11y_hidden(),
             );
@@ -1269,6 +1275,7 @@ mod tests {
             );
             previous = position;
             let info = frost_info(&els, key);
+            assert_eq!(CHIP_BLUR_SIGMA, 16.0, "pinned chip sigma");
             assert_eq!(
                 info.backdrop_blur, CHIP_BLUR_SIGMA,
                 "{key} blurs the media behind it"
@@ -1298,6 +1305,7 @@ mod tests {
         let (rt, _tree) = video_shell("video-chrome-frosted", VideoState::Paused);
         let els = rt.elements();
         let scrim = frost_info(&els, "video-scrim");
+        assert_eq!(VIDEO_BAR_BLUR_SIGMA, 16.0, "pinned video bar sigma");
         assert_eq!(scrim.backdrop_blur, VIDEO_BAR_BLUR_SIGMA);
         assert!(
             (fill_alpha(scrim) - VIDEO_BAR_FILL_ALPHA).abs() < 1e-4,

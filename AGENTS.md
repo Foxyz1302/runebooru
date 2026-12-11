@@ -78,7 +78,7 @@ Source-only repo for now; no releases yet.
 
 ## Commands
 
-- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (405; +9 `leaf-pasteboard`, +4 `leaf-ui`; core via `core/Cargo.toml`, its `avif_media_decodes_for_ui_shells` fails pre-existing under the rune workspace's `default-features = false` core build, unrelated).
+- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (408; +9 `leaf-pasteboard`, +4 `leaf-ui`; core via `core/Cargo.toml`, its `avif_media_decodes_for_ui_shells` fails pre-existing under the rune workspace's `default-features = false` core build, unrelated).
 - Compiler cache: `kache` via `rustc-wrapper` in `~/.cargo/config.toml`
   (machine-global, wrapper line only — do not run `kache init`: no fish
   shims, daemon, or auto-delete wanted). Content-addressed store with
@@ -369,7 +369,7 @@ Source-only repo for now; no releases yet.
   gone) use the same anchor. It guarantees the top edge still cuts
   the anchored tile at the same fraction; another column's tile may
   also cross the edge after a re-pack.
-- Search capsule (`view/top_bar.rs`): one layout at every width — [back chip when the stack is non-empty] leading search/submit chip, flexible field, clear chip only while the query is non-empty (clears the draft, keeps field focus, never submits), settings gear; width is available − 40 pt (20 pt a side inside the safe + titlebar-trailing reserve) capped at 720 pt and centred, <360 pt available slims padding/gaps and makes back icon-only, Android chips are 44 pt. Display name is `runebooru` (window title, launcher label, `--version`); `leafbooru` stays only in internal identifiers (crate/package/config+cache dir/env names) that must not change.
+- Search capsule (`view/top_bar.rs`): one layout at every width — [back chip when the stack is non-empty] leading search/submit chip, flexible field group, settings gear. The field is one grouped pill (`query-field` container carrying the rounded fill/clip): the text input flexes inside it and the clear chip sits inside that same rect at its right edge, 4 pt inset, only while the query is non-empty (clears the draft, keeps field focus, never submits). Capsule buttons follow the rounded-parent rule: radius is always half the chip height, so icon-only chips (search, clear, settings, narrow back) are full circles and the labelled back chip at ≥360 pt available keeps a pill body with a semicircular icon end. Field pill is 36 pt desktop / 44 pt Android (concentric inside the capsule pill); the in-field clear is 28/36 pt circular. Width is available − 40 pt (20 pt a side inside the safe + titlebar-trailing reserve) capped at 720 pt and centred, <360 pt available slims padding/gaps and makes back icon-only, Android chips are 44 pt. Display name is `runebooru` (window title, launcher label, `--version`); `leafbooru` stays only in internal identifiers (crate/package/config+cache dir/env names) that must not change.
 - Animated images decode motion-capable on every platform: the detail
   Native tier (`ImageCache::file_with_limits` streaming past a 64 MiB eager
   budget) and, in the grid band, animated-classified tiles via
@@ -451,20 +451,38 @@ Source-only repo for now; no releases yet.
   (owned static source). Live chrome frost is `El::backdrop_blur`, which
   exists at the pin (batched, compact union copy, CPU-parity); `El::shader`
   never receives backdrop pixels and `system_material` falls back to fill
-  on Android. Frosted in-app (tree-verified σ + translucent fill): search
-  capsule σ10 / card 0.62 (`view/top_bar.rs`), detail chips (back,
-  counter, prev/next, tags) σ10 / card 0.62 as consecutive siblings in
-  `detail_chrome` so their records batch (`view/detail/chrome.rs`), video
-  scrim-bar only σ12 / existing `bg` 0.45 tint (seek track and the chips
-  on the bar stay plain — the scrim record sits between them), tags-sheet
-  panel σ16 / card 0.72 (scrim drawn first stays plain dim, so the panel
-  blurs dimmed media). Still deliberately plain: settings panel, modal
-  and sheet scrims, toast/feedback/caption pills, tiles, ambient. Under
-  reduced transparency or a non-copyable target Rune skips the blur and
-  the translucent fills draw alone — keep them legible standalone.
-  Phone measurement is deferred (desktop headless frame times are not
-  Adreno evidence): grid fling under the capsule, sheet-open cost, video
-  bar over 1080p60 portrait, legibility over white/black art. If the
+  on Android. Every frosted surface runs the shared vibrancy chain
+  (`controls::frost_blur`: `BackdropBlur::new(σ).saturate(0.75).brightness(0.9)`)
+  — sigma alone did not read as frost on desktop. Diagnosis (headless
+  scrolled snap at scale 1, capsule top/bottom bands over busy tiles):
+  blur structure was correct (fill and blur on the same `topbar-capsule`
+  element) and σ10 already cut mean pixel gradient 5.0–6.3 (σ0) to
+  0.31–0.49 over the high-frequency fixture checkerboard, but at photo
+  spatial frequencies σ10 device px leaves large shapes and full
+  saturation readable through the 0.62 tint — the owner's "just
+  transparency" screenshot. σ16 + vibrancy: gradient 0.18–0.26, chroma
+  −37% vs σ10 plain, saturation 0.21 → 0.14. Pyramid pass counts from
+  Rune's `SIGMAS`/`levels()` (passes = 2·level+1 per batch): σ16 pt is
+  level 3 at scale 1 (7 passes, same as σ10/σ12) and level 4 at phone
+  scale 2.4 (9 passes, same as σ10) — the stronger frost costs no extra
+  pyramid passes; the vibrancy chain swaps the plain composite for the
+  filtered one (one draw, extra ALU). Only the sheet at σ20 crosses a
+  level (9 desktop / 11 phone passes), and those passes run at the
+  deepest mip (region/16+ texels). Final sigmas (tree-verified +
+  translucent fill): search capsule σ16 / card 0.62 (`view/top_bar.rs`),
+  detail chips (back, counter, prev/next, tags) σ16 / card 0.62 as
+  consecutive siblings in `detail_chrome` so their records batch
+  (`view/detail/chrome.rs`), video scrim-bar only σ16 / existing `bg`
+  0.45 tint (seek track and the chips on the bar stay plain — the scrim
+  record sits between them), tags-sheet panel σ20 / card 0.72 (scrim
+  drawn first stays plain dim, so the panel blurs dimmed media). Still
+  deliberately plain: settings panel, modal and sheet scrims,
+  toast/feedback/caption pills, tiles, ambient. Under reduced
+  transparency or a non-copyable target Rune skips the blur and the
+  translucent fills draw alone — keep them legible standalone. Phone
+  measurement is deferred (desktop headless frame times are not Adreno
+  evidence): grid fling under the capsule, sheet-open cost, video bar
+  over 1080p60 portrait, legibility over white/black art. If the
   large-surface video bar demands it, gate there first
   (`VIDEO_BAR_BLUR_SIGMA` → 0 in `chrome.rs`).
 <- Desktop corners: transparent window on desktop only
@@ -621,10 +639,10 @@ they mutate the current query in place via the typed-submit replace
 ## Phone test backlog (batched; phone is intermittent — see Testing split)
 
 Pending on-device checks, accumulated 2026-12-11:
-- Frosted glass: capsule fps during grid fling (σ10 moving backdrop);
-  detail chips first-gesture/swipe cost; sheet scroll cost at σ16; video
-  bar over 1080p60 portrait vs σ0; legibility over white/black art;
-  reduced-transparency OS setting (fill-only look).
+- Frosted glass: capsule fps during grid fling (σ16 + vibrancy moving
+  backdrop); detail chips first-gesture/swipe cost; sheet scroll cost at
+  σ20; video bar over 1080p60 portrait vs σ0; legibility over
+  white/black art; reduced-transparency OS setting (fill-only look).
 - Search stack: Android system back pops (incl. origin-detail reopen for
   image and video posts); text-field first-press blur behaviour.
 - Copy/menu/pasteboard: Android image copy paste into another app
