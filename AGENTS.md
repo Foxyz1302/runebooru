@@ -992,6 +992,45 @@ Pending on-device checks, accumulated 2026-12-11:
   alike, the golden 118 Hz was the poll-cadence artifact above and
   the remaining work is the pre-existing sheet/settings-class GPU
   re-encode suspect (Perfetto capture decides), not a regression.
+- **PaintKeep steady-scroll audit (2026-12-11, branch `rect-decode`)**:
+  the rect-width decode follow-up was measured and **abandoned** —
+  phone-geometry frame stages with decode at presented width vs at
+  the settings width are identical within noise (tw420/res100 total
+  p50 0.435 → 0.470, paint 0.085 → 0.087; owner device evidence agrees:
+  tile appearance/decode state does not move fps cold or warm), so no
+  decode change shipped. Steady wheel scroll (headless
+  `profile-grid.json` script, `--features profile` JSONL cache counts,
+  desktop CPU only): stationary frames keep ~90% of paint
+  (hits ~360–390, misses ~30–45), but **every frame where the scroll
+  offset changed repaints essentially every node** (hits ~3–6,
+  misses ~400–430 of 429 layout nodes, paint ~0.9–1.2 ms vs ~0.25 ms
+  stationary — including frames with zero app commit, so this is not
+  app invalidation). Sparse-step script (one wheel step per ~9
+  presents) shows the same miss-all on the step frame only. Ruled
+  out with variants: thumb-arrival churn (warm-cache rerun identical),
+  smooth-scroll easing (setting off = identical series), tilefade
+  wrapper (off saves only its own ~34 nodes/frame, misses −40–70,
+  alternation persists), and key churn (tile revisions bump only on
+  rect change; keys stable across scroll). Rune's scroll-shift
+  PaintKeep reuse (#5972 at the pin) is built around `virtual_rows`
+  scene-origin rebasing; our `VirtualItems` absolute tiles inside a
+  generic scroll viewport do not engage it — offset change alters
+  every tile pose, and pose is in the paint-keep key. **Upstream
+  question**: is there a supported mode at the pin where a scrolling
+  viewport keeps tile textures across offset changes for
+  `VirtualItems` (or is shift reuse `virtual_rows`-only, making the
+  waterfall grid a restructure)? Until upstream answers, per-frame
+  full tile-scene repaint on offset change is inherent at this pin
+  and scales with mounted tiles × device resolution — the likely
+  deep cause of the phone's steady ~14–17 ms scroll class, shared
+  with sheet/settings. New pin `6c7ae55` (not this branch's base —
+  do not rebase for it): #6270 widens the remount boundary for
+  untouched `virtual_items` containers and paces scroll overscan,
+  #6356 restores `virtual_rows` pose certification, #6267 reworks
+  upload prefix/suffix certification — re-run the profile-grid
+  script's paint_hits series after the pin bump; if offset-change
+  frames still miss-all, file the upstream question above with
+  these counts attached.
 - **Perf-bisect audit + owner A/B (2026-12-11, branch `perf-bisect`)**:
   toggles shipped — Settings `animate thumbnails` (`animate_thumbs`) and
   `prefetch thumbnails` (`prefetch_thumbs`), both default ON on desktop
