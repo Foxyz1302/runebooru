@@ -179,6 +179,24 @@ impl Shell {
         self.update_settings(|settings| settings.perf_hud = !settings.perf_hud);
     }
 
+    /// Desktop detail ambient follows the playing video (default on).
+    pub(crate) fn video_ambience(&self) -> bool {
+        self.model()
+            .map(|model| {
+                model
+                    .settings
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .video_ambience
+            })
+            .unwrap_or(true)
+    }
+
+    pub(crate) fn toggle_video_ambience(&mut self) {
+        let enabled = !self.video_ambience();
+        self.update_settings(|settings| settings.video_ambience = enabled);
+    }
+
     pub(crate) fn toggle_drag_scroll(&mut self) {
         let enabled = !self.grid.drag.enabled.get();
         self.grid.drag.enabled.set(enabled);
