@@ -10,6 +10,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 
 STATE = os.path.expanduser("~/.cache/runebooru/gh-watch.json")
 TRACKED = [
@@ -38,6 +39,15 @@ def first_line(body):
 
 def main():
     force = "--force" in sys.argv
+    # Throttle: safe to prefix on every shell command; real API check at
+    # most once per GH_WATCH_INTERVAL seconds (default 60, 0 disables).
+    try:
+        interval = int(os.environ.get("GH_WATCH_INTERVAL", "60"))
+    except ValueError:
+        interval = 60
+    if not force and interval > 0 and os.path.exists(STATE):
+        if time.time() - os.path.getmtime(STATE) < interval:
+            return 0
     state = {}
     if os.path.exists(STATE) and not force:
         try:
