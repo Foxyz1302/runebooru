@@ -2390,7 +2390,8 @@ mod tests {
             "mediacodec-copy",
             (3840, 2160),
             (1920, 1080),
-            24.0,
+            120.0,
+            Some(120.0),
             12345,
             6789,
             123456,
@@ -2442,7 +2443,7 @@ mod tests {
         );
         assert_eq!(
             drawn("hud-video-2"),
-            "24 fps · vo 12345 · dec 6789 · push 123456",
+            "120.0/120 fps · vo 12345 · dec 6789 · push 123456",
             "line 2 drawn in full at 390 pt"
         );
     }

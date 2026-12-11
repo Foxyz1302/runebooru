@@ -11,7 +11,9 @@ use std::time::Instant;
 use mpv_engine::{Engine, RenderPixelFormat};
 use rune::{Pixels, Waker};
 
-use super::{PresentedRate, VideoSource, VideoStats, fit_render_size, format_stats_lines};
+use super::{
+    PresentedRate, SourceRate, VideoSource, VideoStats, fit_render_size, format_stats_lines,
+};
 use crate::util::env::detail_log;
 
 struct Frame {
@@ -142,6 +144,9 @@ pub struct VideoSession {
     cached: bool,
     /// App-measured presented rate for the HUD (see `PresentedRate`).
     presented_rate: PresentedRate,
+    /// Last-known source rate for the HUD's presented/source pair
+    /// (see `SourceRate`).
+    source_rate: SourceRate,
 }
 
 impl VideoSession {
@@ -251,6 +256,7 @@ impl VideoSession {
             frame_seq: 0,
             cached: is_stream,
             presented_rate: PresentedRate::new(0, Instant::now()),
+            source_rate: SourceRate::new(),
         };
         session.set_target(target);
         Ok(session)
@@ -282,14 +288,20 @@ impl VideoSession {
     }
 
     /// Two-line playback stats for the debug HUD (read at poll cadence).
-    /// The fps is the app-measured presented rate (`frame_seq` over wall
-    /// time), not mpv's `estimated-vf-fps`, which describes the decoded
-    /// stream and would keep reading the source rate through a stall.
-    /// Drop counters are mpv's per-session `frame-drop-count` (vo) and
-    /// `decoder-frame-drop-count` (decoder), both INT64 — verified
-    /// against the fixture clip; `vo-drop-frame-count` does not exist.
+    /// Line 2 leads with the presented/source fps pair: the presented
+    /// side is the app-measured rate (`frame_seq` over wall time), which
+    /// falls toward 0 through a stall, and the source side is mpv's
+    /// `estimated-vf-fps` (decoded-stream rate, kept last-known via
+    /// `SourceRate` when a stall starves it) with `container-fps` as the
+    /// fallback. Drop counters are mpv's per-session `frame-drop-count`
+    /// (vo) and `decoder-frame-drop-count` (decoder), both INT64 —
+    /// verified against the fixture clip; `vo-drop-frame-count` does
+    /// not exist.
     pub fn stats_lines(&mut self) -> VideoStats {
         let presented_fps = self.presented_rate.sample(self.frame_seq, Instant::now());
+        let estimated = self.engine.get_property::<f64>("estimated-vf-fps").ok();
+        let container = self.engine.get_property::<f64>("container-fps").ok();
+        let source_fps = self.source_rate.sample(estimated, container);
         let vo_drops = self
             .engine
             .get_property::<i64>("frame-drop-count")
@@ -312,6 +324,7 @@ impl VideoSession {
             self.source_size.unwrap_or((0, 0)),
             self.size,
             presented_fps,
+            source_fps,
             vo_drops,
             decoder_drops,
             self.frame_seq,
@@ -647,8 +660,10 @@ mod tests {
     /// counters the HUD shows are INT64 `frame-drop-count` and
     /// `decoder-frame-drop-count`; `vo-drop-frame-count`/`frame-count`
     /// do not exist in this build, and `display-fps` is unavailable
-    /// under the software renderer — which is why the HUD's fps is the
-    /// app-measured presented rate, not an mpv property.
+    /// under the software renderer — which is why the HUD's presented
+    /// fps is the app-measured rate, not an mpv property. The pair's
+    /// source side is pinned here too: DOUBLE `estimated-vf-fps` with
+    /// DOUBLE `container-fps` fallback (no bare `fps` property).
     #[cfg(not(target_os = "android"))]
     #[test]
     fn hud_stat_properties_exist_with_the_expected_types() {
@@ -727,7 +742,42 @@ mod tests {
                 .engine
                 .get_property::<f64>("estimated-vf-fps")
                 .is_ok(),
-            "the stream estimate exists (but is not what the HUD shows)"
+            "the stream estimate exists (the HUD's source side)"
+        );
+        // Source-fps pin (same discipline as `paused-for-cache` below):
+        // both readings the HUD's presented/source pair uses are DOUBLE
+        // reads, and there is no bare `fps` property in this libmpv
+        // build — `container-fps` is the container-rate fallback.
+        // Values are the fixture's 24 fps.
+        let estimated = session.engine.get_property::<f64>("estimated-vf-fps");
+        let container = session.engine.get_property::<f64>("container-fps");
+        eprintln!("hud source-fps pin: estimated-vf-fps {estimated:?} container-fps {container:?}");
+        assert!(
+            estimated.as_ref().is_ok_and(|v| v.is_finite() && *v > 0.0),
+            "estimated-vf-fps reads a positive DOUBLE rate: {estimated:?}"
+        );
+        assert!(
+            container.as_ref().is_ok_and(|v| (v - 24.0).abs() < 1.0),
+            "container-fps reads the fixture's 24 fps as DOUBLE: {container:?}"
+        );
+        // Type discriminator: mpv coerces INT64↔DOUBLE reads, so an INT64
+        // read succeeding proves nothing; the FLAG read is the format it
+        // rejects for a DOUBLE property (the mirror of the
+        // `paused-for-cache` pin below, where the INT64 read fails).
+        assert!(
+            session
+                .engine
+                .get_property::<bool>("estimated-vf-fps")
+                .is_err(),
+            "estimated-vf-fps is a DOUBLE, not a FLAG"
+        );
+        assert!(
+            session.engine.get_property::<bool>("container-fps").is_err(),
+            "container-fps is a DOUBLE, not a FLAG"
+        );
+        assert!(
+            session.engine.get_property::<f64>("fps").is_err(),
+            "no bare `fps` property in this libmpv build (container-fps is the fallback)"
         );
         let stats = session.stats_lines();
         assert!(
@@ -736,8 +786,8 @@ mod tests {
             stats.line1
         );
         assert!(
-            stats.line2.contains("fps") && stats.line2.contains("vo 0"),
-            "measured fps and counters in line 2: {}",
+            stats.line2.contains("/24 fps") && stats.line2.contains("vo 0"),
+            "presented/source fps pair and counters in line 2: {}",
             stats.line2
         );
     }

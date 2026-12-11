@@ -111,15 +111,16 @@ pub(crate) fn window_corners(el: El, cx: &Cx<Shell>) -> El {
 }
 
 /// Overlay width in video mode: the two video lines (codec/hwdec/sizes,
-/// then measured fps/drops/pushes) need more room than the one-line
-/// stats they replaced, which truncated at phone width. The box grows
-/// past the grid-mode 320 pt up to 360 pt, but never past the window
-/// minus the safe insets and the 12 pt leading offset + margin, so at
-/// 390 pt it lands at 360 pt with its right edge inside the window.
+/// then the presented/source fps pair with drops/pushes) need more room
+/// than the one-line stats they replaced, which truncated at phone
+/// width. The box grows past the grid-mode 320 pt up to 366 pt, but
+/// never past the window minus the safe insets and the 12 pt leading
+/// offset + margin, so at 390 pt it lands at 366 pt with its right edge
+/// inside the window. Widening the box beats dropping HUD fields.
 pub(crate) fn hud_video_width(window_width: f32, safe: [f32; 4]) -> f32 {
     let [_, right, _, left] = safe;
     let avail = (window_width - left - right - 24.0).max(160.0);
-    avail.min(360.0)
+    avail.min(366.0)
 }
 
 /// Debug HUD overlay (graph + frame/thumb/video lines), shown on both pages
@@ -183,9 +184,9 @@ pub(crate) fn hud_overlay(
     overlay = overlay.child(graph);
     if let Some(video) = video_stats {
         // Two short lines sized to the wider video-mode box (see
-        // `hud_video_width`): stream/engine facts, then the measured
-        // presented rate and mpv's per-session drop counters. The
-        // format budget keeps both inside the box at 390 pt, so the
+        // `hud_video_width`): stream/engine facts, then the
+        // presented/source fps pair and mpv's per-session drop counters.
+        // The format budget keeps both inside the box at 390 pt, so the
         // truncate guard never engages there.
         overlay = overlay
             .child(
