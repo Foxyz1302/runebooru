@@ -134,7 +134,14 @@ pub fn view(shell: &Shell, cx: &mut Cx<Shell>) -> El {
                 view_start.elapsed().as_secs_f64() * 1000.0
             );
         }
-        return el().key("app-root").w_full().h_full().child(detail);
+        // The clear colour derives from this outermost fill, so fill it
+        // even though the detail root paints its own background.
+        return el()
+            .key("app-root")
+            .w_full()
+            .h_full()
+            .fill(root_fill(theme.bg))
+            .child(detail);
     }
     let [top, right, bottom, left] = cx.safe_area();
     let keyboard = cx.keyboard_inset();
@@ -331,5 +338,11 @@ pub fn view(shell: &Shell, cx: &mut Cx<Shell>) -> El {
             .fill(theme.bg)
             .child(root)
     };
-    el().key("app-root").w_full().h_full().child(page)
+    // Outermost fill: Rune derives the clear colour from it, so the
+    // rounded corners clear to theme.bg instead of opaque black.
+    el().key("app-root")
+        .w_full()
+        .h_full()
+        .fill(root_fill(theme.bg))
+        .child(page)
 }
