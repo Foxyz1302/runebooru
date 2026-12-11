@@ -581,20 +581,35 @@ fn dynamic_zoom_max_follows_post_native_size() {
     shell.detail.width = 1280.0;
     shell.detail.height = 800.0;
 
-    // 10000 px contained at 1280 pt wide: 1:1 ceiling, pinch reaches it.
+    // 10000 px file contained at 1280 pt wide. The ceiling derives from
+    // the delivered resolution (desktop Large tier: 8192 px; Android
+    // stills: the 1600 pt Display target at the window scale), with 2x
+    // headroom past delivered 1:1, floored at 3x, capped at 24x.
     shell.detail.index = 0;
     shell.update_zoom_bounds();
+    let delivered = crate::detail::media::delivered_max_px(
+        10_000.0,
+        false,
+        shell.ui.scale.get(),
+    );
+    let expected = (delivered / 1280.0 * 2.0).clamp(3.0, 24.0);
     let max = shell.detail.zoom.max_scale();
     assert!(
-        (max - 7.8125).abs() < 1e-3,
-        "panorama max should be 7.8125, got {max}"
+        (max - expected).abs() < 1e-3,
+        "panorama max should be {expected} (delivered {delivered}), got {max}"
     );
+    if cfg!(not(target_os = "android")) {
+        assert!(
+            (max - 12.8).abs() < 1e-3,
+            "desktop panorama max is the 8192-delivered ceiling 12.8, got {max}"
+        );
+    }
     let center = Point::new(640.0, 400.0);
     shell.detail.zoom.begin_pinch(center);
     shell.detail.zoom.pinch(center, 100.0);
     shell.detail.zoom.end_pinch();
     assert!(
-        (shell.detail.zoom.scale() - 7.8125).abs() < 1e-3,
+        (shell.detail.zoom.scale() - expected).abs() < 1e-3,
         "pinch should reach the dynamic max, got {}",
         shell.detail.zoom.scale()
     );
@@ -614,13 +629,20 @@ fn dynamic_zoom_max_follows_post_native_size() {
         shell.detail.zoom.scale()
     );
 
-    // Missing dimensions: fixed cap.
+    // Missing dimensions on an image: the dynamic floor (the old fixed
+    // 5x invited over-zooming blur on small/unknown images), and the
+    // kept zoom clamps into it.
     shell.detail.index = 2;
     shell.update_zoom_bounds();
     assert!(
-        (shell.detail.zoom.max_scale() - 5.0).abs() < 1e-3,
-        "missing dims should fall back to 5x, got {}",
+        (shell.detail.zoom.max_scale() - 3.0).abs() < 1e-3,
+        "missing dims should fall back to the 3x floor, got {}",
         shell.detail.zoom.max_scale()
+    );
+    assert!(
+        (shell.detail.zoom.scale() - 3.0).abs() < 1e-3,
+        "the kept zoom should clamp to the floor, got {}",
+        shell.detail.zoom.scale()
     );
 }
 

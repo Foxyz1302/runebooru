@@ -307,7 +307,12 @@ pub(crate) fn detail_preview(shell: &Shell, post: &Post) -> Option<Image> {
     let index = shell.tile_index_of(post.id)?;
     let path = shell.grid.tiles.borrow().get(index)?.thumb_path.clone()?;
     let cache = shell.grid.cache.clone()?;
-    Some(cache.file_scaled(path, shell.grid.spec.tile_width, shell.ui.scale.get()))
+    Some(cache.file_scaled_with_limits(
+        path,
+        shell.grid.spec.tile_width,
+        shell.ui.scale.get(),
+        crate::detail::media::detail_source_limits(),
+    ))
 }
 
 fn preview_el(shell: &Shell, post: &Post, bounds: Rect) -> Option<El> {
@@ -783,10 +788,18 @@ mod tests {
         let cache = shell.grid.cache.clone().expect("image cache");
         let scale = shell.ui.scale.get().max(0.1);
         // Warm the 64 px ambient decode (and the grid's own preview) and keep
-        // both handles alive so the view reuses these decodes.
-        let ambient = cache.file_scaled(&path, AMBIENT_SIZE as f32 / scale, scale);
+        // both handles alive so the view reuses these decodes. Production
+        // requests carry the shared still-source limits, so warm those keys.
+        let limits = crate::detail::media::detail_source_limits();
+        let ambient = cache.file_scaled_with_limits(
+            &path,
+            AMBIENT_SIZE as f32 / scale,
+            scale,
+            limits,
+        );
         ambient.wait().expect("ambient source decodes");
-        let preview = cache.file_scaled(&path, shell.grid.spec.tile_width, scale);
+        let preview =
+            cache.file_scaled_with_limits(&path, shell.grid.spec.tile_width, scale, limits);
         preview.wait().expect("preview decodes");
         (ambient, preview)
     }

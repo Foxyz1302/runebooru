@@ -35,6 +35,9 @@ leafbooru-video-android = { path = "../video-android" }
 [dev-dependencies]
 # AVIF encoder for the decoder regression test; decode itself is Rune's rav1d `avif` feature.
 image = { version = "0.25", default-features = false, features = ["avif"] }
+# Stream-encodes huge-dimension test PNGs row by row (tiny files, no
+# full-frame buffer); already in the lock via Rune's `rune-image`.
+png = "0.18"
 # A11y assertions on `Runtime::accessibility_json` (already in the lock via Rune).
 serde_json = "1"
 

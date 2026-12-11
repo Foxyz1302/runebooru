@@ -11,16 +11,27 @@ use std::time::Duration;
 use crate::detail::pager::Point;
 
 const MIN_SCALE: f32 = 1.0;
-/// Fixed zoom ceiling, and the floor for the dynamic per-post ceiling:
-/// small/missing-dimension images and all videos stop here, as before.
-const MAX_SCALE: f32 = 5.0;
-/// Hard cap for the dynamic image ceiling. At ~16x the contained rect is
-/// already far past 1:1 for any plausible viewport/native pairing, and the
-/// pan area / texture transform stays bounded for pathological pairings
-/// (a 10000 px panorama in a 360 pt phone viewport would otherwise allow
-/// ~28x). No headroom past 1:1: beyond native resolution there is no new
-/// detail to reveal, only upscaled blur.
-const MAX_SCALE_CEILING: f32 = 16.0;
+/// Fixed zoom ceiling for videos (unchanged): a live decoded surface is
+/// GPU-bound and there is no pixel-peeping need. Also the default
+/// fallback for a `Zoom` with no per-post ceiling installed.
+pub(crate) const FIXED_MAX_SCALE: f32 = 5.0;
+/// Floor for the dynamic image ceiling, and the ceiling for images
+/// whose dimensions are missing. The previous 5x floor let a 480 px
+/// image contained at 1280 pt zoom to 6400 pt wide — 13x past its own
+/// pixels, all blur. 3x keeps a useful inspection zoom on small images
+/// without pretending there is detail to chase.
+pub(crate) const DYNAMIC_MIN_SCALE: f32 = 3.0;
+/// Hard cap for the dynamic image ceiling. At 24x the pan area /
+/// texture transform stays bounded for pathological pairings (a
+/// 10000 px panorama in a 360 pt phone viewport would otherwise allow
+/// ~28x to 1:1, ~56x with headroom), while real panoramas can now
+/// actually reach 1:1 of what the tiers deliver.
+const DYNAMIC_MAX_SCALE: f32 = 24.0;
+/// Headroom past 1:1 of the *delivered* resolution: pinch inspection
+/// traditionally goes a stop or two past native so single pixels are
+/// comfortable to look at. 2x past delivered 1:1, still bounded by
+/// [`DYNAMIC_MAX_SCALE`].
+const DYNAMIC_HEADROOM: f32 = 2.0;
 const DOUBLE_TAP_SCALE: f32 = 2.5;
 const ZOOM_DURATION: f32 = 0.2;
 const MAX_STEP: f32 = 0.033;
@@ -101,19 +112,42 @@ pub struct Zoom {
     /// Native pixel size of the current image, when the caller has one
     /// (images only; videos and unknown sizes keep the fixed ceiling).
     native: Option<Size>,
-    /// Current ceiling: [`MAX_SCALE`] or the dynamic per-post value.
+    /// Longest edge the decode tiers will actually deliver for the
+    /// current image (see `detail::media::delivered_max_px`): the
+    /// ceiling derives from this, not the file size, so zoom stops a
+    /// headroom past what is really on screen instead of upscaling a
+    /// 1600 px Display decode as if it were the 10000 px file.
+    delivered_max: Option<f32>,
+    /// Ceiling used while no native size is installed: the fixed video
+    /// cap, or [`DYNAMIC_MIN_SCALE`] for images with missing dims (the
+    /// caller decides; see `update_zoom_bounds`).
+    fallback_max: f32,
+    /// Current ceiling: `fallback_max` or the dynamic per-post value.
     max_scale: f32,
     anim: Option<ZoomAnim>,
     pinch: Option<PinchAnchor>,
     inertia: Option<PanInertia>,
 }
 
-/// Dynamic zoom ceiling for an image: the scale at which its larger
-/// dimension reaches native resolution,
-/// `native_max / contained_max_at_fit`, clamped to
-/// [`MAX_SCALE`]..=[`MAX_SCALE_CEILING`]. Invalid sizes (missing dims,
-/// zero contained size before first layout) fall back to the fixed cap.
-pub(crate) fn dynamic_max_scale(native: Size, contained: Size) -> f32 {
+/// The delivered long edge a ceiling derives from: the file's own long
+/// edge capped by what the tiers deliver (`None` = deliver the file).
+/// A non-positive/non-finite cap delivers nothing and falls back to the
+/// file edge, so a bogus cap can never zero the ceiling.
+fn effective_native_max(native_max: f32, delivered_max: Option<f32>) -> f32 {
+    match delivered_max {
+        Some(cap) if cap.is_finite() && cap > 0.0 => native_max.min(cap),
+        _ => native_max,
+    }
+}
+
+/// Dynamic zoom ceiling for an image:
+/// `clamp(effective_native_max / contained_max_at_fit * HEADROOM,
+/// DYNAMIC_MIN_SCALE, DYNAMIC_MAX_SCALE)`, where the effective native
+/// is the file long edge capped by `delivered_max` (what the tiers
+/// actually decode — see `detail::media::delivered_max_px`). Invalid
+/// sizes (missing dims, zero contained size before first layout) fall
+/// back to [`DYNAMIC_MIN_SCALE`].
+pub(crate) fn dynamic_max_scale(native: Size, contained: Size, delivered_max: Option<f32>) -> f32 {
     let native_max = native.width.max(native.height);
     let contained_max = contained.width.max(contained.height);
     if !native_max.is_finite()
@@ -121,15 +155,26 @@ pub(crate) fn dynamic_max_scale(native: Size, contained: Size) -> f32 {
         || native_max <= 0.0
         || contained_max <= 0.0
     {
-        return MAX_SCALE;
+        return DYNAMIC_MIN_SCALE;
     }
-    (native_max / contained_max).clamp(MAX_SCALE, MAX_SCALE_CEILING)
+    let effective = effective_native_max(native_max, delivered_max);
+    (effective / contained_max * DYNAMIC_HEADROOM).clamp(DYNAMIC_MIN_SCALE, DYNAMIC_MAX_SCALE)
 }
 
 fn validated_native(native: Option<Size>) -> Option<Size> {
     native.filter(|size| {
         size.width.is_finite() && size.height.is_finite() && size.width > 0.0 && size.height > 0.0
     })
+}
+
+/// A fallback ceiling must stay a usable zoom bound: finite and at
+/// least the rest scale. Anything else is the fixed video cap.
+fn validated_fallback_max(fallback_max: f32) -> f32 {
+    if fallback_max.is_finite() && fallback_max >= MIN_SCALE {
+        fallback_max
+    } else {
+        FIXED_MAX_SCALE
+    }
 }
 
 impl Default for Zoom {
@@ -147,7 +192,9 @@ impl Zoom {
             viewport: Size::new(0.0, 0.0),
             content: Size::new(0.0, 0.0),
             native: None,
-            max_scale: MAX_SCALE,
+            delivered_max: None,
+            fallback_max: FIXED_MAX_SCALE,
+            max_scale: FIXED_MAX_SCALE,
             anim: None,
             pinch: None,
             inertia: None,
@@ -163,26 +210,42 @@ impl Zoom {
         self.max_scale
     }
 
-    /// Set the current image's native pixel size, or `None` for the fixed
-    /// ceiling (videos, posts without reported dimensions). Recomputes the
-    /// dynamic ceiling from the current contained size and clamps the
-    /// current scale (and any in-flight double-tap target) to it.
-    pub fn set_native_size(&mut self, native: Option<Size>) {
+    /// Set the current image's native pixel size, or `None` for the
+    /// fallback ceiling (`fallback_max`: the fixed video cap, or the
+    /// dynamic floor for dimension-less images). `delivered_max` is the
+    /// longest edge the tiers will deliver (see
+    /// `detail::media::delivered_max_px`); `None` delivers the file.
+    /// Recomputes the dynamic ceiling from the current contained size
+    /// and clamps the current scale (and any in-flight double-tap
+    /// target) to it.
+    pub fn set_native_size(
+        &mut self,
+        native: Option<Size>,
+        delivered_max: Option<f32>,
+        fallback_max: f32,
+    ) {
         self.native = validated_native(native);
+        self.delivered_max = delivered_max.filter(|cap| cap.is_finite() && *cap > 0.0);
+        self.fallback_max = validated_fallback_max(fallback_max);
         self.recompute_max_scale();
     }
 
-    /// Atomic post-change update: set the new contained size and native
-    /// size together, then recompute the ceiling once. Updating them in
-    /// separate calls would recompute with a mismatched old/new pair in
-    /// between and could clamp a kept zoom against the wrong ceiling.
+    /// Atomic post-change update: set the new contained size, native
+    /// size, delivered cap and fallback ceiling together, then recompute
+    /// the ceiling once. Updating them in separate calls would recompute
+    /// with a mismatched old/new pair in between and could clamp a kept
+    /// zoom against the wrong ceiling.
     pub fn set_bounds_and_native(
         &mut self,
         viewport: Size,
         contained: Size,
         native: Option<Size>,
+        delivered_max: Option<f32>,
+        fallback_max: f32,
     ) {
         self.native = validated_native(native);
+        self.delivered_max = delivered_max.filter(|cap| cap.is_finite() && *cap > 0.0);
+        self.fallback_max = validated_fallback_max(fallback_max);
         self.set_bounds(viewport, contained);
     }
 
@@ -191,8 +254,8 @@ impl Zoom {
     /// Called whenever either input changes (post change, layout).
     fn recompute_max_scale(&mut self) {
         self.max_scale = match self.native {
-            Some(native) => dynamic_max_scale(native, self.content),
-            None => MAX_SCALE,
+            Some(native) => dynamic_max_scale(native, self.content, self.delivered_max),
+            None => self.fallback_max,
         };
         if self.scale > self.max_scale {
             self.scale = self.max_scale;
@@ -219,8 +282,11 @@ impl Zoom {
         self.clamp_translation();
     }
 
-    /// Scale at which the media reaches 1:1 native pixels (in contained
-    /// logical terms), or [`DOUBLE_TAP_SCALE`] when no native size is known.
+    /// Scale at which the media reaches 1:1 of the *delivered* pixels
+    /// (in contained logical terms), or [`DOUBLE_TAP_SCALE`] when no
+    /// native size is known. Double-tap lands here (past the 2.5 step
+    /// when that is further): actual pixels, no upscaled blur yet;
+    /// pinch/wheel can continue to the headroom ceiling.
     fn one_to_one_scale(&self) -> f32 {
         let Some(native) = self.native else {
             return DOUBLE_TAP_SCALE;
@@ -234,7 +300,7 @@ impl Zoom {
         {
             return DOUBLE_TAP_SCALE;
         }
-        native_max / contained_max
+        effective_native_max(native_max, self.delivered_max) / contained_max
     }
 
     /// True when the media is zoomed in enough that vertical drags should pan
@@ -400,12 +466,13 @@ impl Zoom {
     }
 
     /// Double tap: toggle between 1.0 and the zoom-in step around `at`,
-    /// animated. The step is `max(2.5, 1:1 scale)` clamped to the current
-    /// ceiling: the old 2.5 inspection step for ordinary images, a jump
-    /// straight to 1:1 native pixels for high-res ones (never past the
-    /// dynamic/hard ceiling, so a tiny viewport caps at 16x instead of
-    /// chasing a 1:1 the cap forbids pinch/wheel from reaching either).
-    /// Returns true when the state changed.
+    /// animated. The step is `max(2.5, delivered-1:1 scale)` clamped to
+    /// the current ceiling: the 2.5 inspection step for ordinary
+    /// images, a jump straight to 1:1 of the delivered pixels for
+    /// high-res ones (never past the dynamic ceiling, so a tiny
+    /// viewport caps at 24x instead of chasing a 1:1 the cap forbids
+    /// pinch/wheel from reaching either; pinch can still continue past
+    /// 1:1 to the headroom ceiling). Returns true when the state changed.
     pub fn double_tap(&mut self, at: Point, reduced_motion: bool) -> bool {
         let (to_scale, mut to_tx, mut to_ty) = if self.scale > ZOOMED_EPS {
             (MIN_SCALE, 0.0, 0.0)
@@ -460,7 +527,10 @@ impl Zoom {
             return false;
         }
         let base = self.anim.as_ref().map_or(self.scale, |anim| anim.to_scale);
-        let mut to_scale = (base * factor).clamp(MIN_SCALE, MAX_SCALE);
+        // The per-post ceiling, not the fixed constant: keyboard zoom
+        // must be able to reach (and not exceed) the same bound pinch,
+        // wheel and double-tap use.
+        let mut to_scale = (base * factor).clamp(MIN_SCALE, self.max_scale);
         if (to_scale - base).abs() < f32::EPSILON {
             return false;
         }
@@ -746,127 +816,188 @@ mod tests {
         assert_close(zoom.scale(), 5.0);
     }
 
+    /// `set_native_size` shorthand for the table tests: the file itself
+    /// is delivered, the fixed cap is the no-size fallback.
+    fn native(zoom: &mut Zoom, size: Size) {
+        zoom.set_native_size(Some(size), None, FIXED_MAX_SCALE);
+    }
+
     #[test]
     fn dynamic_max_scale_table() {
-        // Small image already upscaled by fit: floor.
+        // Desktop containment 1280x720. Ceiling =
+        // clamp(effective/contained * 2 headroom, 3 floor, 24 cap).
+        // Tiny image already upscaled by fit: floor (was 5x — the
+        // small-image over-zoom the owner felt).
         assert_close(
-            dynamic_max_scale(Size::new(640.0, 360.0), Size::new(1280.0, 720.0)),
-            MAX_SCALE,
+            dynamic_max_scale(Size::new(480.0, 270.0), Size::new(1280.0, 720.0), None),
+            DYNAMIC_MIN_SCALE,
         );
-        // 4K in a 1280-wide containment: 1:1 is 3x, still below the floor.
+        // 1080p: 1:1 at 1.5x, headroom ceiling exactly 3x.
         assert_close(
-            dynamic_max_scale(Size::new(3840.0, 2160.0), Size::new(1280.0, 720.0)),
-            MAX_SCALE,
+            dynamic_max_scale(Size::new(1920.0, 1080.0), Size::new(1280.0, 720.0), None),
+            3.0,
         );
-        // Exactly at the floor.
+        // 4K: 1:1 at 3x, ceiling 6x.
         assert_close(
-            dynamic_max_scale(Size::new(6400.0, 3600.0), Size::new(1280.0, 720.0)),
-            MAX_SCALE,
+            dynamic_max_scale(Size::new(3840.0, 2160.0), Size::new(1280.0, 720.0), None),
+            6.0,
         );
-        // Huge panorama: 10000 px wide contained at 1280 -> 7.8125x to 1:1.
+        // 6400: 1:1 at 5x, ceiling 10x.
         assert_close(
-            dynamic_max_scale(Size::new(10000.0, 1250.0), Size::new(1280.0, 160.0)),
-            7.8125,
+            dynamic_max_scale(Size::new(6400.0, 3600.0), Size::new(1280.0, 720.0), None),
+            10.0,
         );
-        // Tall image in a narrow viewport would allow 25x: hard ceiling.
+        // Huge panorama delivered whole: 10000/1280 = 7.8125 to 1:1,
+        // 15.625 with headroom.
         assert_close(
-            dynamic_max_scale(Size::new(4000.0, 20000.0), Size::new(160.0, 800.0)),
-            MAX_SCALE_CEILING,
+            dynamic_max_scale(Size::new(10000.0, 1250.0), Size::new(1280.0, 160.0), None),
+            15.625,
         );
-        // Missing/invalid dimensions fall back to the fixed cap.
+        // Same panorama through the desktop Large tier (8192 px
+        // delivered): 8192/1280 = 6.4 to delivered 1:1, 12.8 ceiling.
         assert_close(
-            dynamic_max_scale(Size::new(0.0, 0.0), Size::new(1280.0, 720.0)),
-            MAX_SCALE,
+            dynamic_max_scale(
+                Size::new(10000.0, 2813.0),
+                Size::new(1280.0, 360.0),
+                Some(8192.0),
+            ),
+            12.8,
+        );
+        // Phone-contained panorama on the Android Display tier
+        // (1600 pt at 2.625 scale = 4200 px delivered, 390 pt wide):
+        // 4200/390 * 2 = 21.5x — past the old 16x hard stop.
+        assert_close(
+            dynamic_max_scale(
+                Size::new(10000.0, 1250.0),
+                Size::new(390.0, 49.0),
+                Some(4200.0),
+            ),
+            4200.0 / 390.0 * 2.0,
+        );
+        // Tall image in a narrow viewport would allow 50x: hard ceiling.
+        assert_close(
+            dynamic_max_scale(Size::new(4000.0, 20000.0), Size::new(160.0, 800.0), None),
+            DYNAMIC_MAX_SCALE,
+        );
+        // A delivered cap above the file changes nothing; a bogus cap
+        // falls back to the file edge.
+        assert_close(
+            dynamic_max_scale(
+                Size::new(3840.0, 2160.0),
+                Size::new(1280.0, 720.0),
+                Some(16_384.0),
+            ),
+            6.0,
         );
         assert_close(
-            dynamic_max_scale(Size::new(10000.0, 1250.0), Size::new(0.0, 0.0)),
-            MAX_SCALE,
+            dynamic_max_scale(
+                Size::new(3840.0, 2160.0),
+                Size::new(1280.0, 720.0),
+                Some(0.0),
+            ),
+            6.0,
+        );
+        // Missing/invalid dimensions fall back to the dynamic floor.
+        assert_close(
+            dynamic_max_scale(Size::new(0.0, 0.0), Size::new(1280.0, 720.0), None),
+            DYNAMIC_MIN_SCALE,
         );
         assert_close(
-            dynamic_max_scale(Size::new(f32::NAN, 1250.0), Size::new(1280.0, 160.0)),
-            MAX_SCALE,
+            dynamic_max_scale(Size::new(10000.0, 1250.0), Size::new(0.0, 0.0), None),
+            DYNAMIC_MIN_SCALE,
+        );
+        assert_close(
+            dynamic_max_scale(Size::new(f32::NAN, 1250.0), Size::new(1280.0, 160.0), None),
+            DYNAMIC_MIN_SCALE,
         );
     }
 
     #[test]
     fn pinch_respects_the_dynamic_max_and_reset_keeps_it() {
         let mut zoom = zoom_state((800.0, 600.0), (400.0, 200.0));
-        // 4000x2000 contained at 400x200: 1:1 at 10x.
-        zoom.set_native_size(Some(Size::new(4000.0, 2000.0)));
-        assert_close(zoom.max_scale(), 10.0);
+        // 4000x2000 contained at 400x200: 1:1 at 10x, ceiling 20x.
+        native(&mut zoom, Size::new(4000.0, 2000.0));
+        assert_close(zoom.max_scale(), 20.0);
         zoom.begin_pinch(Point::new(400.0, 300.0));
         zoom.pinch(Point::new(400.0, 300.0), 100.0);
-        assert_close(zoom.scale(), 10.0);
+        assert_close(zoom.scale(), 20.0);
         zoom.end_pinch();
-        assert_close(zoom.scale(), 10.0);
+        assert_close(zoom.scale(), 20.0);
         // Reset (Escape) drops the transform, not the per-post ceiling.
         zoom.reset();
         assert_close(zoom.scale(), 1.0);
-        assert_close(zoom.max_scale(), 10.0);
+        assert_close(zoom.max_scale(), 20.0);
         zoom.begin_pinch(Point::new(400.0, 300.0));
         zoom.pinch(Point::new(400.0, 300.0), 100.0);
-        assert_close(zoom.scale(), 10.0);
+        assert_close(zoom.scale(), 20.0);
     }
 
     #[test]
     fn shrinking_the_max_clamps_the_current_scale() {
         // Page change keeping zoom: the new post's native size (here a
         // small image, then no size at all) must pull an over-ceiling
-        // scale back to the floor.
+        // scale back to the new ceiling.
         let mut zoom = zoom_state((800.0, 600.0), (400.0, 200.0));
-        zoom.set_native_size(Some(Size::new(4000.0, 2000.0)));
+        native(&mut zoom, Size::new(4000.0, 2000.0));
         zoom.begin_pinch(Point::new(400.0, 300.0));
         zoom.pinch(Point::new(400.0, 300.0), 100.0);
         zoom.end_pinch();
-        assert_close(zoom.scale(), 10.0);
-        zoom.set_native_size(Some(Size::new(800.0, 400.0)));
-        assert_close(zoom.max_scale(), MAX_SCALE);
-        assert_close(zoom.scale(), MAX_SCALE);
-        zoom.set_native_size(None);
-        assert_close(zoom.max_scale(), MAX_SCALE);
-        assert_close(zoom.scale(), MAX_SCALE);
+        assert_close(zoom.scale(), 20.0);
+        // 800x400 at 400 containment: 1:1 at 2x, ceiling 4x.
+        native(&mut zoom, Size::new(800.0, 400.0));
+        assert_close(zoom.max_scale(), 4.0);
+        assert_close(zoom.scale(), 4.0);
+        // No size at all: the fixed fallback ceiling (scale already under it).
+        zoom.set_native_size(None, None, FIXED_MAX_SCALE);
+        assert_close(zoom.max_scale(), FIXED_MAX_SCALE);
+        assert_close(zoom.scale(), 4.0);
     }
 
     #[test]
     fn set_bounds_recomputes_the_dynamic_max() {
         let mut zoom = zoom_state((800.0, 600.0), (400.0, 200.0));
-        zoom.set_native_size(Some(Size::new(4000.0, 2000.0)));
-        assert_close(zoom.max_scale(), 10.0);
+        native(&mut zoom, Size::new(4000.0, 2000.0));
+        assert_close(zoom.max_scale(), 20.0);
         zoom.begin_pinch(Point::new(400.0, 300.0));
         zoom.pinch(Point::new(400.0, 300.0), 100.0);
         zoom.end_pinch();
-        // Same native size, larger containment (layout): 1:1 drops to 5x.
+        // Same native size, larger containment (layout): 1:1 drops to
+        // 5x, the headroom ceiling to 10x.
         zoom.set_bounds(Size::new(1600.0, 1200.0), Size::new(800.0, 400.0));
-        assert_close(zoom.max_scale(), MAX_SCALE);
-        assert_close(zoom.scale(), MAX_SCALE);
+        assert_close(zoom.max_scale(), 10.0);
+        assert_close(zoom.scale(), 10.0);
     }
 
     #[test]
     fn bounds_and_native_update_atomically_on_page_change() {
         let mut zoom = zoom_state((800.0, 600.0), (400.0, 200.0));
-        zoom.set_native_size(Some(Size::new(4000.0, 2000.0)));
+        native(&mut zoom, Size::new(4000.0, 2000.0));
         zoom.begin_pinch(Point::new(400.0, 300.0));
         zoom.pinch(Point::new(400.0, 300.0), 100.0);
         zoom.end_pinch();
-        assert_close(zoom.scale(), 10.0);
-        // Aspect-changing step keeping zoom: tall huge post, ceiling 16x.
+        assert_close(zoom.scale(), 20.0);
+        // Aspect-changing step keeping zoom: tall huge post, ceiling 24x.
         // A mismatched intermediate recompute (old native 4000 against the
-        // new 160x800 containment) would wrongly clamp the scale to 5.
+        // new 160x800 containment) would wrongly clamp the kept scale.
         zoom.set_bounds_and_native(
             Size::new(360.0, 800.0),
             Size::new(160.0, 800.0),
             Some(Size::new(4000.0, 20000.0)),
+            None,
+            FIXED_MAX_SCALE,
         );
-        assert_close(zoom.max_scale(), MAX_SCALE_CEILING);
-        assert_close(zoom.scale(), 10.0);
+        assert_close(zoom.max_scale(), DYNAMIC_MAX_SCALE);
+        assert_close(zoom.scale(), 20.0);
         // And to a small post: clamped once, against the final ceiling.
         zoom.set_bounds_and_native(
             Size::new(1280.0, 800.0),
             Size::new(1280.0, 720.0),
             Some(Size::new(640.0, 360.0)),
+            None,
+            FIXED_MAX_SCALE,
         );
-        assert_close(zoom.max_scale(), MAX_SCALE);
-        assert_close(zoom.scale(), MAX_SCALE);
+        assert_close(zoom.max_scale(), DYNAMIC_MIN_SCALE);
+        assert_close(zoom.scale(), DYNAMIC_MIN_SCALE);
     }
 
     #[test]
@@ -874,21 +1005,32 @@ mod tests {
         // 1:1 at 3x (3840 native, 1280 contained): beyond the 2.5 step.
         let mut zoom = Zoom::new();
         zoom.set_bounds(Size::new(1280.0, 800.0), Size::new(1280.0, 720.0));
-        zoom.set_native_size(Some(Size::new(3840.0, 2160.0)));
+        native(&mut zoom, Size::new(3840.0, 2160.0));
         assert!(zoom.double_tap(Point::new(640.0, 400.0), true));
         assert_close(zoom.scale(), 3.0);
-        // Huge panorama: double-tap goes straight to 1:1.
+        // Huge panorama delivered whole: double-tap goes to 1:1.
         let mut zoom = Zoom::new();
         zoom.set_bounds(Size::new(1280.0, 800.0), Size::new(1280.0, 160.0));
-        zoom.set_native_size(Some(Size::new(10000.0, 1250.0)));
+        native(&mut zoom, Size::new(10000.0, 1250.0));
         assert!(zoom.double_tap(Point::new(640.0, 400.0), true));
         assert_close(zoom.scale(), 7.8125);
+        // Same panorama through the Large tier (8192 delivered): the
+        // double-tap lands on delivered 1:1 (6.4x), not the file's.
+        let mut zoom = Zoom::new();
+        zoom.set_bounds(Size::new(1280.0, 800.0), Size::new(1280.0, 360.0));
+        zoom.set_native_size(
+            Some(Size::new(10000.0, 2813.0)),
+            Some(8192.0),
+            FIXED_MAX_SCALE,
+        );
+        assert!(zoom.double_tap(Point::new(640.0, 400.0), true));
+        assert_close(zoom.scale(), 6.4);
         // Past the ceiling, double-tap stops at the ceiling with pinch.
         let mut zoom = Zoom::new();
         zoom.set_bounds(Size::new(360.0, 800.0), Size::new(160.0, 800.0));
-        zoom.set_native_size(Some(Size::new(4000.0, 20000.0)));
+        native(&mut zoom, Size::new(4000.0, 20000.0));
         assert!(zoom.double_tap(Point::new(180.0, 400.0), true));
-        assert_close(zoom.scale(), MAX_SCALE_CEILING);
+        assert_close(zoom.scale(), DYNAMIC_MAX_SCALE);
         // No native size (video/missing): the 2.5 step, unchanged.
         let mut zoom = zoom_state((800.0, 600.0), (400.0, 300.0));
         assert!(zoom.double_tap(Point::new(400.0, 300.0), true));
@@ -899,11 +1041,27 @@ mod tests {
     fn shrinking_the_max_clamps_an_in_flight_double_tap() {
         let mut zoom = Zoom::new();
         zoom.set_bounds(Size::new(1280.0, 800.0), Size::new(1280.0, 160.0));
-        zoom.set_native_size(Some(Size::new(10000.0, 1250.0)));
+        native(&mut zoom, Size::new(10000.0, 1250.0));
         assert!(zoom.double_tap(Point::new(640.0, 400.0), false));
-        zoom.set_native_size(None);
+        zoom.set_native_size(None, None, FIXED_MAX_SCALE);
         run_animation(&mut zoom);
-        assert_close(zoom.scale(), MAX_SCALE);
+        assert_close(zoom.scale(), FIXED_MAX_SCALE);
+    }
+
+    #[test]
+    fn step_zoom_respects_the_dynamic_max() {
+        // Keyboard steps clamp to the same per-post ceiling as pinch:
+        // 4000x2000 at 400 containment tops out at 20x, not the fixed 5x.
+        let mut zoom = zoom_state((800.0, 600.0), (400.0, 200.0));
+        native(&mut zoom, Size::new(4000.0, 2000.0));
+        for _ in 0..10 {
+            zoom.step_zoom(2.0, true);
+        }
+        assert_close(zoom.scale(), 20.0);
+        assert!(
+            !zoom.step_zoom(2.0, true),
+            "stepping in at the cap is a no-op"
+        );
     }
 
     #[test]

@@ -214,7 +214,7 @@ impl Shell {
         self.detail.full_ready_seen = false;
     }
 
-    fn detail_post_animated(&self, id: PostId) -> bool {
+    pub(crate) fn detail_post_animated(&self, id: PostId) -> bool {
         self.tile_index_of(id)
             .and_then(|index| {
                 self.grid
@@ -231,9 +231,19 @@ impl Shell {
         self.detail.full_image.take().is_some()
     }
 
-    /// Static posts request the native pixels once when zoom becomes full-res;
-    /// the handle drops when zoom returns to rest or the post changes.
-    /// Animated posts already hold native pixels in the image map.
+    /// The post's reported file dimensions, when it has any. Tier
+    /// selection and the zoom ceiling both derive from these (they are
+    /// the file's dims in both parsers — see `core::net_source`).
+    pub(crate) fn detail_post_dims(post: &Post) -> Option<(u32, u32)> {
+        (post.width > 0 && post.height > 0).then_some((post.width, post.height))
+    }
+
+    /// Static posts request the full-res pixels once when zoom becomes
+    /// full-res; the handle drops when zoom returns to rest or the post
+    /// changes. Animated posts already hold native pixels in the image
+    /// map. Oversized stills take the Large tier (scaled to Rune's
+    /// 8192 px output cap) in this slot instead of a Native decode that
+    /// can only fail.
     pub(crate) fn sync_detail_tier(&mut self) -> bool {
         let Some(post) = self
             .model()
@@ -245,8 +255,12 @@ impl Shell {
             return self.drop_full_image();
         }
         let animated = self.detail_post_animated(post.id);
-        let native = detail_tier(animated, self.detail.zoom.wants_full_res()) == DetailTier::Native;
-        if animated || !native {
+        let tier = detail_tier(
+            animated,
+            self.detail.zoom.wants_full_res(),
+            Self::detail_post_dims(&post),
+        );
+        if animated || tier == DetailTier::Display {
             return self.drop_full_image();
         }
         if self
@@ -263,13 +277,7 @@ impl Shell {
         let Some(cache) = self.grid.cache.clone() else {
             return false;
         };
-        let image = detail_image(
-            &cache,
-            &path,
-            self.ui.scale.get(),
-            animated,
-            DetailTier::Native,
-        );
+        let image = detail_image(&cache, &path, self.ui.scale.get(), animated, tier);
         self.detail.full_image = Some((post.id, image));
         self.detail.full_ready_seen = false;
         true
@@ -468,12 +476,22 @@ impl Shell {
                 && let Some(cache) = self.grid.cache.clone()
             {
                 let animated = self.detail_post_animated(id);
-                let tier = detail_tier(animated, self.detail.zoom.wants_full_res());
-                // A native-tier decode that settled with an error (source
-                // over Rune's native output caps) falls back to a scaled
-                // first frame instead of a permanently blank quad; the
-                // Display tier already is that decode, so it never swaps.
-                let native_failed = tier == DetailTier::Native
+                let tier = detail_tier(
+                    animated,
+                    self.detail.zoom.wants_full_res(),
+                    Self::detail_post_dims(&post),
+                );
+                // A full-res decode that settled with an error (source
+                // over Rune's native output caps — the deterministic
+                // "Image size exceeds limit" loop) falls back to a
+                // scaled first frame instead of a permanently blank
+                // quad; the Display tier already is that decode, so it
+                // never swaps. Known-oversized sources never reach this
+                // (the tier is Large); it is the safety net for unknown
+                // dims. The swap is deduped by handle id: when the
+                // stored image already *is* the fallback decode, asking
+                // again would swap in the same settled error every poll.
+                let native_failed = tier != DetailTier::Display
                     && self
                         .detail
                         .images
@@ -489,8 +507,15 @@ impl Shell {
                     } else {
                         detail_image(&cache, &path, self.ui.scale.get(), animated, tier)
                     };
-                    self.store_detail_image(id, image);
-                    self.update_zoom_bounds();
+                    let already = self
+                        .detail
+                        .images
+                        .get(&id)
+                        .is_some_and(|current| current.id() == image.id());
+                    if !already {
+                        self.store_detail_image(id, image);
+                        self.update_zoom_bounds();
+                    }
                 }
             }
             return;
