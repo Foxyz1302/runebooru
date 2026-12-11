@@ -185,6 +185,39 @@ impl Shell {
         self.update_settings(|settings| settings.drag_scroll = enabled);
     }
 
+    /// Whether a post's thumbnail fades in on its first ready appearance.
+    pub(crate) fn thumb_fade(&self) -> bool {
+        self.model()
+            .map(|model| {
+                model
+                    .settings
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .thumb_fade
+            })
+            .unwrap_or(true)
+    }
+
+    pub(crate) fn toggle_thumb_fade(&mut self) {
+        let enabled = !self.thumb_fade();
+        self.grid.thumb_fade.set(enabled);
+        self.update_settings(|settings| settings.thumb_fade = enabled);
+        if enabled {
+            // Tiles already on screen keep their pop-in: claiming them
+            // here stops toggling the setting on from fading the whole
+            // grid at once. Tiles still loading claim their fade when
+            // their thumbnail lands.
+            let tiles = self.grid.tiles.borrow();
+            let mut seen = self.grid.seen_thumbs.borrow_mut();
+            for tile in tiles.iter() {
+                if tile.state == TileState::Ready {
+                    seen.insert(tile.id);
+                }
+            }
+        }
+        self.bump_grid();
+    }
+
     /// Whether a horizontal pan at the zoom edge continues into the pager.
     pub(crate) fn edge_paging(&self) -> bool {
         self.model()
@@ -546,6 +579,10 @@ impl Shell {
         // empty so the active band can request the files again.
         self.grid.failed.borrow_mut().clear();
         self.grid.pending.borrow_mut().clear();
+        // Seen thumbnails stay claimed (no re-fade after a clear), but a
+        // fade claimed before the clear must not fire on the re-download.
+        self.grid.thumb_fade_pending.borrow_mut().clear();
+        self.grid.thumb_fade_due.set(false);
         self.grid.band_dirty.set(true);
         self.request_band();
         self.bump_grid();
@@ -568,6 +605,20 @@ fn auth_error_text(error: &str) -> String {
     } else {
         line.to_owned()
     }
+}
+
+pub(crate) fn settings_thumb_fade(model: &Result<Arc<AppModel>, String>) -> bool {
+    model
+        .as_ref()
+        .ok()
+        .map(|model| {
+            model
+                .settings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .thumb_fade
+        })
+        .unwrap_or(true)
 }
 
 pub(crate) fn settings_drag_scroll(model: &Result<Arc<AppModel>, String>) -> bool {

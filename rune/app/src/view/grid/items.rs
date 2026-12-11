@@ -27,6 +27,8 @@ pub(crate) struct GridItems {
     active: Rc<Cell<Option<usize>>>,
     keyboard_focus: Rc<Cell<bool>>,
     drag: Rc<DragScroll>,
+    thumb_fade_pending: Rc<RefCell<std::collections::HashSet<PostId>>>,
+    thumb_fade: Rc<Cell<bool>>,
     no_overlays: bool,
     band: Cell<Band>,
     theme: tok::Theme,
@@ -48,6 +50,8 @@ impl GridItems {
         active: Rc<Cell<Option<usize>>>,
         keyboard_focus: Rc<Cell<bool>>,
         drag: Rc<DragScroll>,
+        thumb_fade_pending: Rc<RefCell<std::collections::HashSet<PostId>>>,
+        thumb_fade: Rc<Cell<bool>>,
         no_overlays: bool,
         gutter: f32,
         tile_width: f32,
@@ -64,6 +68,8 @@ impl GridItems {
             active,
             keyboard_focus,
             drag,
+            thumb_fade_pending,
+            thumb_fade,
             no_overlays,
             band: Cell::new(Band::default()),
             theme: tok::theme(true),
@@ -128,16 +134,14 @@ impl GridItems {
 
 /// Virtual item key for a tile. `selected` is part of the key so the previous
 /// and the new active tile remount when the active descendant moves (staying
-/// virtual items keep their old subtree).
+/// virtual items keep their old subtree). Thumbnail state is deliberately
+/// not part of the key: a loading tile that becomes ready keeps its card
+/// mounted, so the image wrapper mounts under it and can fade in instead
+/// of the whole tile remounting (virtual remounts land instantly). The
+/// version bump on every state change still rebuilds the mounted items.
 pub(crate) fn key_for(tile: &Tile, selected: bool) -> String {
-    let state = match tile.state {
-        TileState::Loading => 'l',
-        TileState::Ready => 'r',
-        TileState::Failed => 'f',
-        TileState::NoPreview => 'n',
-    };
     let mark = if selected { "-s" } else { "" };
-    format!("tile-{}-{state}-{}{mark}", tile.id, tile.revision)
+    format!("tile-{}-{}{mark}", tile.id, tile.revision)
 }
 
 fn id_from_key(key: &str) -> Option<PostId> {
@@ -182,12 +186,19 @@ impl VirtualItems for GridItems {
             (position, tiles.len(), tile, image)
         };
         let selected = self.keyboard_focus.get() && self.active.get() == Some(position);
+        // Consume a claimed first-appearance fade when its image mounts.
+        // A tile that landed ready before it mounted (prefetch) spends
+        // the fade on this mount, which lands whole like every virtual
+        // remount; it never fades again.
+        let image_fade = (self.thumb_fade.get() && image.is_some())
+            .then(|| self.thumb_fade_pending.borrow_mut().remove(&tile.id));
         tile_el(
             &tile,
             position,
             total,
             selected,
             image.as_ref(),
+            image_fade,
             &self.theme,
             self.gutter.get(),
             Rc::clone(&self.drag),

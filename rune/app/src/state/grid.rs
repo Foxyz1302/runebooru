@@ -35,6 +35,22 @@ pub(crate) struct GridState {
     pub(crate) lru: Rc<RefCell<VecDeque<PostId>>>,
     pub(crate) pending: RefCell<HashSet<PostId>>,
     pub(crate) failed: RefCell<HashSet<PostId>>,
+    /// Fade thumbnails in when they first become ready (Settings:
+    /// `thumb_fade`). Shared with the virtual item builder.
+    pub(crate) thumb_fade: Rc<Cell<bool>>,
+    /// Posts whose thumbnail begins its one-time fade this search
+    /// session, claimed when the thumbnail lands ready. Cleared with the
+    /// visible grid on a new search, source switch or stack restore; an
+    /// endless scroll grows it by one entry per post shown, the same
+    /// bound as the tile list itself.
+    pub(crate) seen_thumbs: RefCell<HashSet<PostId>>,
+    /// Claimed fades not yet consumed by a tile build. The builder
+    /// removes an id when it mounts the fading wrapper, so scroll
+    /// remounts and relayouts never replay the fade.
+    pub(crate) thumb_fade_pending: Rc<RefCell<HashSet<PostId>>>,
+    /// A claimed fade is waiting on this poll's commit; poll marks the
+    /// commit animated so poll-driven mounts play their entrance.
+    pub(crate) thumb_fade_due: Cell<bool>,
     pub(crate) grid_version: Rc<Cell<u64>>,
     /// Bumped when the disk cache is cleared; thumbnail results from an older
     /// epoch are dropped because their files no longer exist.
@@ -75,6 +91,7 @@ impl GridState {
         mode: GridMode,
         last_query: String,
         drag_scroll: bool,
+        thumb_fade: bool,
     ) -> Self {
         let offset = Rc::new(Cell::new(0.0));
         let drag = Rc::new(DragScroll::new(drag_scroll, Rc::clone(&offset)));
@@ -90,6 +107,10 @@ impl GridState {
             lru: Rc::new(RefCell::new(VecDeque::new())),
             pending: RefCell::new(HashSet::new()),
             failed: RefCell::new(HashSet::new()),
+            thumb_fade: Rc::new(Cell::new(thumb_fade)),
+            seen_thumbs: RefCell::new(HashSet::new()),
+            thumb_fade_pending: Rc::new(RefCell::new(HashSet::new())),
+            thumb_fade_due: Cell::new(false),
             grid_version: Rc::new(Cell::new(1)),
             cache_epoch: Rc::new(Cell::new(1)),
             band: Cell::new(Band::default()),
@@ -145,6 +166,9 @@ impl Shell {
         self.grid.lru.borrow_mut().clear();
         self.grid.pending.borrow_mut().clear();
         self.grid.failed.borrow_mut().clear();
+        self.grid.seen_thumbs.borrow_mut().clear();
+        self.grid.thumb_fade_pending.borrow_mut().clear();
+        self.grid.thumb_fade_due.set(false);
         self.grid.latch.set(NearEndLatch::new());
         self.grid.near_end_due.set(false);
         self.grid.active.set(None);
@@ -339,6 +363,14 @@ impl Shell {
                 .pending
                 .borrow_mut()
                 .retain(|id| live.contains(id));
+            self.grid
+                .seen_thumbs
+                .borrow_mut()
+                .retain(|id| live.contains(id));
+            self.grid
+                .thumb_fade_pending
+                .borrow_mut()
+                .retain(|id| live.contains(id));
             self.grid.saved_grid_offset = 0.0;
             self.grid.restore_scroll_frames = 0;
             *self.grid.tiles.borrow_mut() = tiles;
@@ -414,9 +446,17 @@ impl Shell {
                 self.grid.viewport_height.get(),
             );
             self.grid.band.set(band);
+            // Requests follow the wider thumb band (a viewport past the
+            // visible area on each side); the mounted band stored above
+            // still governs LRU protection in `evict`.
+            let thumb_band = layout::thumb_band(
+                &tiles,
+                self.grid.offset.get(),
+                self.grid.viewport_height.get(),
+            );
             layout::thumb_requests(
                 &tiles,
-                band,
+                thumb_band,
                 &self.grid.pending.borrow(),
                 &self.grid.failed.borrow(),
             )
@@ -457,6 +497,27 @@ impl Shell {
         self.evict();
     }
 
+    /// Claim the one-time fade for a thumbnail that just landed ready.
+    /// Returns `true` only for the first claim this search session while
+    /// the setting is on; the tile builder consumes the pending entry so
+    /// remounts never fade twice. With the setting off nothing is
+    /// claimed and tiles keep the plain pop-in.
+    pub(crate) fn claim_thumb_fade(&self, id: PostId) -> bool {
+        if !self.grid.thumb_fade.get() {
+            return false;
+        }
+        if !self.grid.seen_thumbs.borrow_mut().insert(id) {
+            return false;
+        }
+        self.grid.thumb_fade_pending.borrow_mut().insert(id);
+        self.grid.thumb_fade_due.set(true);
+        true
+    }
+
+    pub(crate) fn take_thumb_fade_due(&self) -> bool {
+        self.grid.thumb_fade_due.take()
+    }
+
     pub(crate) fn drain_thumbs(&mut self) -> bool {
         let Some(thumbs) = &self.grid.thumbs else {
             return false;
@@ -487,6 +548,7 @@ impl Shell {
                 Ok(path) => {
                     tile.thumb_path = Some(path);
                     tile.state = TileState::Ready;
+                    self.claim_thumb_fade(result.id);
                     model.note_thumb_loaded(generation, result.id, result.bytes);
                     changed = true;
                 }
@@ -547,6 +609,8 @@ impl Shell {
             Rc::clone(&self.grid.active),
             Rc::clone(&self.grid.keyboard_focus),
             Rc::clone(&self.grid.drag),
+            Rc::clone(&self.grid.thumb_fade_pending),
+            Rc::clone(&self.grid.thumb_fade),
             self.grid.no_overlays,
             gutter,
             tile_width,
@@ -703,6 +767,79 @@ mod tests {
         let ids: Vec<PostId> = tiles.iter().map(|tile| tile.id).collect();
         assert_eq!(ids, (101..=110).collect::<Vec<_>>());
         assert!(ids.iter().all(|id| !old_ids.contains(id)));
+    }
+
+    #[test]
+    fn thumb_fade_claims_once_per_search_session() {
+        let (_env, mut shell) = laid_out_shell("grid-fade-claim", 20);
+        let id = shell.grid.tiles.borrow()[0].id;
+
+        assert!(shell.claim_thumb_fade(id), "first ready appearance claims");
+        assert!(shell.grid.seen_thumbs.borrow().contains(&id));
+        assert!(shell.grid.thumb_fade_pending.borrow().contains(&id));
+        assert!(shell.take_thumb_fade_due(), "poll must animate this commit");
+        assert!(
+            !shell.take_thumb_fade_due(),
+            "the due flag is consumed once"
+        );
+        assert!(!shell.claim_thumb_fade(id), "a remount never re-claims");
+
+        // Toggling off claims nothing and records no state.
+        shell.toggle_thumb_fade();
+        assert!(!shell.grid.thumb_fade.get());
+        let off_id = shell.grid.tiles.borrow()[1].id;
+        assert!(!shell.claim_thumb_fade(off_id));
+        assert!(!shell.grid.seen_thumbs.borrow().contains(&off_id));
+        assert!(!shell.grid.thumb_fade_pending.borrow().contains(&off_id));
+
+        // Toggling back on pre-claims already-ready tiles so the visible
+        // grid does not fade at once; the next loading tile still fades.
+        shell.grid.tiles.borrow_mut()[1].state = TileState::Ready;
+        shell.toggle_thumb_fade();
+        assert!(shell.grid.thumb_fade.get());
+        assert!(
+            shell.grid.seen_thumbs.borrow().contains(&off_id),
+            "the ready tile is pre-claimed"
+        );
+        assert!(!shell.claim_thumb_fade(off_id));
+        let next_id = shell.grid.tiles.borrow()[2].id;
+        assert!(shell.claim_thumb_fade(next_id));
+
+        // A new search clears the session set.
+        shell.start_search("fresh".to_owned());
+        assert!(shell.grid.seen_thumbs.borrow().is_empty());
+        assert!(shell.grid.thumb_fade_pending.borrow().is_empty());
+        assert!(shell.thumb_fade(), "the setting survives a search reset");
+    }
+
+    #[test]
+    fn request_band_prefetches_a_viewport_below_the_fold() {
+        let (_env, mut shell) = laid_out_shell("grid-prefetch-band", 120);
+        crate::app::setup(&mut shell, std::sync::Arc::new(|| {}));
+        shell.grid.viewport_height.set(800.0);
+        shell.request_band();
+
+        let tiles = shell.grid.tiles.borrow().clone();
+        let pending = shell.grid.pending.borrow().clone();
+        assert!(!pending.is_empty(), "the band requested thumbnails");
+        // Offset 0, viewport 800: the margin reaches 800 px below the
+        // visible bottom, and nothing past twice the margin is queued.
+        assert!(
+            tiles.iter().any(|tile| pending.contains(&tile.id)
+                && tile.rect.y > 800.0
+                && tile.rect.y <= 1600.0),
+            "below-fold tiles within one viewport are requested"
+        );
+        assert!(
+            tiles
+                .iter()
+                .all(|tile| !pending.contains(&tile.id) || tile.rect.y <= 2400.0),
+            "no tile beyond twice the margin is requested"
+        );
+        assert!(
+            tiles.iter().any(|tile| tile.rect.y > 2400.0),
+            "the fixture grid reaches past twice the margin"
+        );
     }
 
     #[test]

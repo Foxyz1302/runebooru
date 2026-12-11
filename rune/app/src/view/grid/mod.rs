@@ -385,6 +385,132 @@ mod tests {
         assert_eq!(rt.state.detail.index, 1, "the active index opens");
     }
 
+    fn fade_runtime(
+        name: &str,
+        fade: bool,
+    ) -> (
+        TestEnv,
+        rune::Runtime<Shell>,
+        leafbooru_core::models::PostId,
+        std::path::PathBuf,
+    ) {
+        let env = TestEnv::new(name);
+        let mut shell = env.shell_with_posts(20);
+        if fade != shell.thumb_fade() {
+            shell.toggle_thumb_fade();
+        }
+        shell.grid.viewport_width = 1280.0;
+        shell.relayout();
+        let post = shell.model().and_then(|m| m.post_at(0)).expect("post");
+        let path = shell
+            .model()
+            .expect("model")
+            .media_path(
+                post.id,
+                leafbooru_core::models::MediaVariant::Thumbnail,
+                post.is_video(),
+            )
+            .expect("fixture thumbnail");
+        let id = post.id;
+        let mut rt = rune::Runtime::new(
+            shell,
+            crate::view::view,
+            (1280.0, 800.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        (env, rt, id, path)
+    }
+
+    fn make_ready(
+        rt: &mut rune::Runtime<Shell>,
+        id: leafbooru_core::models::PostId,
+        path: std::path::PathBuf,
+    ) {
+        rt.update(|shell, tx| {
+            shell.claim_thumb_fade(id);
+            let mut tiles = shell.grid.tiles.borrow_mut();
+            tiles[0].thumb_path = Some(path);
+            tiles[0].state = crate::grid::tile::TileState::Ready;
+            drop(tiles);
+            shell.bump_grid();
+            tx.animated();
+        });
+    }
+
+    #[test]
+    fn first_ready_thumbnail_fades_in_once() {
+        let (_env, mut rt, id, path) = fade_runtime("tile-fade", true);
+        let wrap_key = format!("thumb-fade-{id}");
+        assert!(
+            rt.find(&wrap_key).is_none(),
+            "no image wrapper while loading"
+        );
+
+        make_ready(&mut rt, id, path);
+        rt.frame(0.0);
+        let entering = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(wrap_key.as_str()))
+            .expect("the ready image mounts its fade wrapper");
+        assert!(
+            entering.opacity < 0.99,
+            "the first ready appearance fades in, opacity {}",
+            entering.opacity
+        );
+
+        for _ in 0..40 {
+            rt.frame(1.0 / 60.0);
+        }
+        let settled = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(wrap_key.as_str()))
+            .expect("the wrapper stays mounted");
+        assert!(settled.opacity > 0.99, "the fade completes");
+
+        // A remount (revision change, as after a relayout) lands whole:
+        // the seen set is spent, so nothing fades a second time.
+        rt.update(|shell, tx| {
+            shell.grid.tiles.borrow_mut()[0].revision += 1;
+            shell.bump_grid();
+            tx.animated();
+        });
+        rt.frame(0.0);
+        let remounted = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(wrap_key.as_str()))
+            .expect("the wrapper remounts with the tile");
+        assert!(
+            remounted.opacity > 0.99,
+            "a remount does not re-fade, opacity {}",
+            remounted.opacity
+        );
+        assert!(!rt.state.claim_thumb_fade(id), "no second claim either");
+    }
+
+    #[test]
+    fn thumb_fade_off_pops_without_wrapper_or_state() {
+        let (_env, mut rt, id, path) = fade_runtime("tile-fade-off", false);
+        make_ready(&mut rt, id, path);
+        rt.frame(0.0);
+        assert!(
+            rt.find(&format!("thumb-fade-{id}")).is_none(),
+            "fade off keeps the plain card image"
+        );
+        assert!(
+            !rt.state.grid.seen_thumbs.borrow().contains(&id),
+            "fade off records no seen state"
+        );
+        assert!(
+            rt.state.grid.thumb_fade_pending.borrow().is_empty(),
+            "fade off claims no pending fade"
+        );
+    }
+
     #[test]
     fn double_click_does_not_open_twice() {
         let (_env, mut rt) = grid_runtime("grid-double", 20);

@@ -201,7 +201,13 @@ Source-only repo for now; no releases yet.
   grid gutter and casts a shadow (`El::shadow`) so it reads as floating.
   Drag-to-scroll is desktop-only in Settings (on Android it would claim the
   touch pan). The settings panel shrink-wraps to content (`max_h`, no
-  full-height empty tail).
+  full-height empty tail). Thumbnail requests decode a full viewport past
+  the visible area (`THUMB_PREFETCH_VIEWPORTS` in `grid/layout.rs`); the
+  mounted band stays ±200 px. First ready appearances fade via a wrapper
+  child (the virtual key deliberately excludes tile state so the card
+  survives Loading→Ready); the seen set is claimed in `drain_thumbs`,
+  consumed by the builder, and cleared on every visible-grid reset —
+  toggling fade off keeps the plain card image and claims no state.
 - Animated detail images decode the Native tier on every platform
   (`ImageCache::file` keeps motion; `file_scaled` decodes frame 0 only — that
   was the Android GIF freeze). Stills stay Display on Android even zoomed.

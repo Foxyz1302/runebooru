@@ -28,8 +28,15 @@ pub const JUSTIFIED_MAX_PX: f32 = 420.0;
 pub const BAND_PREFETCH_PX: f32 = 200.0;
 pub const NEAR_END_PX: f32 = 800.0;
 pub const NEAR_END_REARM_PX: f32 = 1600.0;
-/// Thumbnail scheduling: band padding in tiles, initial batch and LRU cap.
-pub const BAND_PREFETCH_TILES: usize = 8;
+/// Thumbnail decode margin beyond the visible viewport, in viewport
+/// heights on each side: one viewport of lookahead starts fetching and
+/// decoding thumbnails before their tiles mount, so ordinary scrolling
+/// rarely waits on a pop-in. A viewport (not a fixed px or tile count)
+/// scales with window height and tile size on both desktop and phone;
+/// the wider band is thumbnails only, and the image LRU still evicts
+/// everything outside the mounted band.
+pub const THUMB_PREFETCH_VIEWPORTS: f32 = 1.0;
+/// Thumbnail scheduling: initial batch and LRU cap.
 pub const INITIAL_BAND: usize = 40;
 pub const IMAGE_LIMIT: usize = 80;
 
@@ -194,12 +201,24 @@ pub struct Band {
 /// The visible band plus [`BAND_PREFETCH_PX`] on both sides. Tiles must be in
 /// index order with non-decreasing `y` (both layouts guarantee that).
 pub fn band(tiles: &[Tile], offset: f32, viewport_height: f32) -> Band {
+    band_with_margin(tiles, offset, viewport_height, BAND_PREFETCH_PX)
+}
+
+/// The visible band plus [`THUMB_PREFETCH_VIEWPORTS`] of prefetch on both
+/// sides: thumbnail requests should already be in flight (or landed) for
+/// every tile the next viewport of scrolling can bring on screen.
+pub fn thumb_band(tiles: &[Tile], offset: f32, viewport_height: f32) -> Band {
+    let margin = viewport_height.max(0.0) * THUMB_PREFETCH_VIEWPORTS;
+    band_with_margin(tiles, offset, viewport_height, margin)
+}
+
+fn band_with_margin(tiles: &[Tile], offset: f32, viewport_height: f32, margin: f32) -> Band {
     if tiles.is_empty() || !(viewport_height > 0.0) {
         return Band::default();
     }
     let offset = offset.max(0.0);
-    let top = (offset - BAND_PREFETCH_PX).max(0.0);
-    let bottom = offset + viewport_height + BAND_PREFETCH_PX;
+    let top = (offset - margin).max(0.0);
+    let bottom = offset + viewport_height + margin;
     let mut first = 0;
     while first < tiles.len() && tiles[first].rect.bottom() < top {
         first += 1;
@@ -385,8 +404,9 @@ pub struct ThumbRequest {
     pub video: bool,
 }
 
-/// Requests for a band plus [`BAND_PREFETCH_TILES`], skipping ids that are
-/// pending, failed, already have a cached path, or have no media URL.
+/// Requests for exactly `band` (callers pass [`thumb_band`] for the
+/// prefetch extent), skipping ids that are pending, failed, already have a
+/// cached path, or have no media URL.
 pub fn thumb_requests(
     tiles: &[Tile],
     band: Band,
@@ -396,10 +416,8 @@ pub fn thumb_requests(
     if tiles.is_empty() || band.last <= band.first {
         return Vec::new();
     }
-    let first = band.first.saturating_sub(BAND_PREFETCH_TILES);
-    let first = first.min(tiles.len());
-    let last = band.last.saturating_add(BAND_PREFETCH_TILES);
-    let last = last.min(tiles.len()).max(first);
+    let first = band.first.min(tiles.len());
+    let last = band.last.min(tiles.len()).max(first);
     let mut requests = Vec::new();
     for tile in &tiles[first..last] {
         if pending.contains(&tile.id) || failed.contains(&tile.id) {
@@ -737,7 +755,9 @@ mod tests {
         let failed: HashSet<PostId> = [6].into_iter().collect();
         let requests = thumb_requests(&tiles, Band { first: 0, last: 10 }, &pending, &failed);
         let ids: Vec<PostId> = requests.iter().map(|request| request.id).collect();
-        let expected: Vec<PostId> = (1..=18).filter(|id| ![3, 4, 6, 7].contains(id)).collect();
+        // Exactly the band: id 3 has no media, 4 is pending, 6 is failed
+        // and already known, 7 already has a cached path.
+        let expected: Vec<PostId> = (1..=10).filter(|id| ![3, 4, 6, 7].contains(id)).collect();
         assert_eq!(ids, expected);
         assert!(
             requests
@@ -745,10 +765,10 @@ mod tests {
                 .any(|request| request.id == 9 && request.video)
         );
 
-        // The band expands by 8 tiles and clamps to the list.
+        // A smaller band requests only its own tiles.
         let requests = thumb_requests(&tiles, Band { first: 0, last: 2 }, &pending, &failed);
         assert_eq!(requests.first().map(|request| request.id), Some(1));
-        assert_eq!(requests.last().map(|request| request.id), Some(10));
+        assert_eq!(requests.last().map(|request| request.id), Some(2));
 
         let requests = thumb_requests(
             &tiles,
@@ -759,8 +779,83 @@ mod tests {
             &pending,
             &failed,
         );
-        assert_eq!(requests.first().map(|request| request.id), Some(8));
+        assert_eq!(requests.first().map(|request| request.id), Some(16));
         assert_eq!(requests.last().map(|request| request.id), Some(20));
+    }
+
+    #[test]
+    fn thumb_band_extends_one_viewport_beyond_visible_not_two() {
+        let spec = GridSpec::default();
+        let tiles = grid_tiles(120, &spec);
+        let content_height = tiles
+            .iter()
+            .map(|tile| tile.rect.bottom())
+            .fold(0.0, f32::max);
+        let viewport = 800.0;
+        let offset = content_height / 2.0;
+        let visible_top = offset;
+        let visible_bottom = offset + viewport;
+        let band = thumb_band(&tiles, offset, viewport);
+        assert!(band.last > band.first && band.first > 0 && band.last < tiles.len());
+
+        // Below the fold: tiles within one viewport past the visible
+        // bottom are in the band; tiles past two viewports are not.
+        let below = tiles
+            .iter()
+            .enumerate()
+            .filter(|(_, tile)| {
+                tile.rect.y > visible_bottom && tile.rect.y <= visible_bottom + viewport
+            })
+            .collect::<Vec<_>>();
+        assert!(!below.is_empty(), "a below-fold row sits within the margin");
+        for (index, _) in below {
+            assert!(
+                (band.first..band.last).contains(&index),
+                "below-fold tile {index} is inside the thumb band"
+            );
+        }
+        let far_below = tiles
+            .iter()
+            .enumerate()
+            .filter(|(_, tile)| tile.rect.y > visible_bottom + 2.0 * viewport)
+            .collect::<Vec<_>>();
+        assert!(!far_below.is_empty(), "tiles exist past twice the margin");
+        for (index, _) in far_below {
+            assert!(
+                !(band.first..band.last).contains(&index),
+                "tile {index} beyond twice the margin stays out"
+            );
+        }
+
+        // Above the fold mirrors it.
+        let above = tiles
+            .iter()
+            .enumerate()
+            .filter(|(_, tile)| {
+                tile.rect.bottom() < visible_top && tile.rect.bottom() >= visible_top - viewport
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            !above.is_empty(),
+            "an above-fold row sits within the margin"
+        );
+        for (index, _) in above {
+            assert!(
+                (band.first..band.last).contains(&index),
+                "above-fold tile {index} is inside the thumb band"
+            );
+        }
+        for (index, tile) in tiles.iter().enumerate() {
+            if tile.rect.bottom() < visible_top - viewport {
+                assert!(
+                    !(band.first..band.last).contains(&index),
+                    "tile {index} above twice the margin stays out"
+                );
+            }
+        }
+
+        assert_eq!(thumb_band(&tiles, 0.0, 0.0), Band::default());
+        assert_eq!(thumb_band(&[], 0.0, viewport), Band::default());
     }
 
     #[test]

@@ -172,6 +172,13 @@ pub fn poll(shell: &mut Shell, now: f64, tx: &mut Tx) -> bool {
     if shell.drain_thumbs() {
         changed = true;
     }
+    if shell.take_thumb_fade_due() {
+        // A thumbnail landed ready for its one-time fade-in. Poll commits
+        // are unprompted (new mounts would land at once); mark this one
+        // animated so the wrapper entrance plays, as the detail open
+        // below does for the same reason.
+        tx.animated();
+    }
 
     if let Some(answer) = shell.tasks.auth.take() {
         if shell.handle_auth_answer(answer) {

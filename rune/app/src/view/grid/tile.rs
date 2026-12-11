@@ -3,7 +3,9 @@
 use std::rc::Rc;
 
 use rune::tok::{self, type_};
-use rune::{Drag, El, Image, SurfaceFit, TextStyle, Tx, el, row, text};
+use rune::{
+    Anim, Curve, Drag, Easing, El, Image, SurfaceFit, TextStyle, Transition, Tx, el, row, text,
+};
 
 use crate::grid::drag::DragScroll;
 use crate::grid::tile::{Tile, TileState};
@@ -23,6 +25,10 @@ pub(crate) fn tile_el(
     total: usize,
     selected: bool,
     image: Option<&Image>,
+    // `None` = fade setting off (image paints on the card, as before);
+    // `Some(true)` = this mount is the post's first ready appearance and
+    // the wrapper fades in; `Some(false)` = settled wrapper.
+    image_fade: Option<bool>,
     theme: &tok::Theme,
     gutter: f32,
     drag_scroll: Rc<DragScroll>,
@@ -64,20 +70,37 @@ pub(crate) fn tile_el(
             drag_scroll.step_tile(drag, tx);
         });
     }
-    if selected {
-        // A ring above the thumbnail (the tile's own border paints under the
-        // image) and inside the rounded clip.
-        card = card.a11y_selected(true).child(
-            el().key("active-ring")
-                .absolute(0.0, 0.0)
-                .size(rect.width, rect.height)
-                .radius(TILE_RADIUS)
-                .outline(2.0, -2.0, tok::accent(0, true))
-                .a11y_hidden(),
-        );
-    }
     if let Some(image) = image {
-        card = card.pixels_fit(image.pixels(), SurfaceFit::Fill);
+        match image_fade {
+            // The fade rides a container wrapper, never the image leaf:
+            // the card stays mounted from Loading, the wrapper mounts
+            // when the image lands, and animated thumbnails keep playing
+            // untouched under the opacity track. Settled tiles keep the
+            // same wrapper with no transition, so the node never swaps
+            // representation mid-fade.
+            Some(animate) => {
+                let mut wrap = el()
+                    .key(format!("thumb-fade-{}", tile.id))
+                    .absolute(0.0, 0.0)
+                    .size(rect.width, rect.height)
+                    .enter_in_instant()
+                    .transition(if animate {
+                        Transition::opacity()
+                    } else {
+                        Transition::none()
+                    });
+                if animate {
+                    wrap = wrap.transition_opacity_motion(
+                        Curve::tween(0.18, Easing::EASE_OUT),
+                        Anim::INSTANT,
+                    );
+                }
+                card = card.child(wrap.pixels_fit(image.pixels(), SurfaceFit::Fill));
+            }
+            None => {
+                card = card.pixels_fit(image.pixels(), SurfaceFit::Fill);
+            }
+        }
     } else {
         let label = match tile.state {
             TileState::Failed => "unavailable",
@@ -95,6 +118,18 @@ pub(crate) fn tile_el(
                     .color(theme.text_secondary)
                     .a11y_hidden(),
             );
+    }
+    if selected {
+        // A ring above the thumbnail (the tile's own border and the image
+        // wrapper both paint under it) and inside the rounded clip.
+        card = card.a11y_selected(true).child(
+            el().key("active-ring")
+                .absolute(0.0, 0.0)
+                .size(rect.width, rect.height)
+                .radius(TILE_RADIUS)
+                .outline(2.0, -2.0, tok::accent(0, true))
+                .a11y_hidden(),
+        );
     }
     if !no_overlays && let Some(overlay) = overlay(tile, rect.width, rect.height) {
         card = card.child(overlay);
