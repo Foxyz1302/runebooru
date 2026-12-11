@@ -78,7 +78,7 @@ Source-only repo for now; no releases yet.
 
 ## Commands
 
-- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (440; +9 `leaf-pasteboard`, +4 `leaf-ui`; core via `core/Cargo.toml`, its `avif_media_decodes_for_ui_shells` fails pre-existing under the rune workspace's `default-features = false` core build, unrelated).
+- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (440; +9 `leaf-pasteboard`, +4 `leaf-ui`; core via `core/Cargo.toml`, its `avif_media_decodes_for_ui_shells` fails pre-existing under the rune workspace's `default-features = false` core build, unrelated). With `--features profile`: +3 collector unit tests run, +3 ignored manual harnesses (`profile_sheet_scroll_stages`, `profile_band_scroll_stages`, `profile_sheet_gpu_passes`).
 - Compiler cache: `kache` via `rustc-wrapper` in `~/.cargo/config.toml`
   (machine-global, wrapper line only — do not run `kache init`: no fish
   shims, daemon, or auto-delete wanted). Content-addressed store with
@@ -802,6 +802,55 @@ Pending on-device checks, accumulated 2026-12-11:
   GIF/WebP tiles in the band (band transport pauses during fast scroll,
   resumes at rest); idle 10 s then first-swipe spike size (expect
   unchanged — no warmup shipped, see idle verdict below).
+- **Desktop frame-profile pass (2026-12-11, `profile-pass` branch; release
+  build, desktop GPU headless + Runtime harnesses — NOT Adreno evidence)**:
+  opt-in `profile` feature (off by default, never in `build.sh`): Rune
+  `frame-profile` rows (`RUNE_FRAME_LOG`, `RUNE_COMMIT_BUDGET_MS=1`) plus
+  app collector (`LEAFBOORU_PROFILE_JSONL`, 17 stage spans + memo/paint
+  cache counts per frame); scripts `rune/scripts/profile-{grid,detail,sheet}.json`
+  (sheet at 1280×400 so its content overflows), commands in
+  `rune/scripts/README.md` §5. Stage p50 (CPU wall; commit is inclusive of
+  view/layout/text, paint/apply/upload/encode/submit separate):
+  grid wheel-scroll (stills, 60f) total 2.94 ms — commit 1.36 (view 0.51,
+  layout 0.13, overhead ~0.7), paint 0.87, apply 0.33, upload 0.02
+  (mean 0.15, p95 0.32), encode 0.17, submit 0.32; paint misses ~291/
+  frame (new band tiles) vs ~56 at rest. Detail drag+settle (72f) total
+  0.79–0.99 — commit 0.21–0.26, paint ~0.10, upload p50 0.015–0.019
+  (page-change spikes drive p95 2.67 on drag 2), encode ~0.08, submit
+  ~0.30; memo counts are 0/0 in every scenario (no `memo()`/`cached()` on
+  these paths). Sheet scroll frosted-gated (17f, fixture 7 tags) total
+  1.18 — commit 0.38 (layout 0.003: retained), paint 0.23, upload 0.008,
+  encode 0.09, submit 0.29; plain (frost off in sandbox config) redraw
+  p50 0.80, encode 0.045, submit 0.12. Many-tag Runtime harness (release,
+  200 tags → 60-chip cap): scroll frame p50 0.79 ms vs 0.07 no-tags —
+  paint walk 0.45 (57%), commit 0.36, layout/text ~0. `HeadlessStepper`
+  GPU timestamps (desktop, scale 1): sheet frame-pass `gpu_ms` p50
+  0.382 ms at rest-frosted AND wheel-scroll, extra passes 0 both.
+  Animated band (Runtime harness, CPU only): playing-slow vs paused-fast
+  scroll totals both ~0.10 ms p50 — the shipped velocity gate's CPU
+  effect is ≈0; its saving is GPU uploads, unmeasurable headless
+  (fixture posts are stills; `Runtime` has no upload stage).
+  **Verdicts — no app fix proven for any scenario, none shipped:**
+  desktop CPU stages and desktop GPU time are 1–3 ms where the phone
+  pays 15–42 ms, so the phone cost is GPU execution/upload at device
+  scale with real media (presence-layer re-raster suspect for the sheet
+  stands unproven/unrefuted; the previously rejected memo/cache/virtual
+  sheet fixes target the ~0.8 ms CPU paint/content walk, which the
+  profile confirms cannot be the phone bottleneck — do not re-add).
+  Idle/first-frame: the only encode spike is frame 0 (redraw 14.8–109.7 ms
+  across runs, encode stage 10–105 ms, text-warm ~19 ms — first-frame
+  pipeline/text compiles, upstream #6123 hides builds in Encode);
+  first-gesture-after-rest frames show no encode/text-warm spike
+  (grid k48 encode 0.34 vs slice p50 0.17; sheet k96 0.10; detail k72
+  0.05) — headless proves no app-side rebuild exists to fix and cannot
+  reproduce phone DVFS/governor states; the Perfetto capture below is
+  still the decider. **Android verdict:** none of the profile hooks fire
+  in the embed host at this pin (frame-profile log is headless-only,
+  live-window log is window-hosts-only, `on_frame_stage` docs list
+  desktop/web/headless only, `platform/embed.rs` delivers no
+  `FrameReports`; `build.sh` passes no features so `profile` is off in
+  the APK regardless) — phone re-measure stays HUD poll sampler +
+  Perfetto per the items below, not frame logs.
 - **Idle-ramp Perfetto capture** (decides DVFS vs rest-trim/PaintKeep
   cold vs pipeline builds; upstream #6123 hides builds inside Encode):
   on the phone, `adb shell atrace --async_start -z -b 32768
