@@ -137,6 +137,28 @@ fn media_enter_transition(shell: &Shell) -> rune::Transition {
     }
 }
 
+/// Clone-blur ambience tuning (prototype-measured, see AGENTS.md): the
+/// clone is the video rect scaled about its centre by this factor, blurred
+/// at this device-pixel sigma, at this opacity.
+const GLOW_CLONE_SCALE: f32 = 1.45;
+/// Blur sigma in device pixels (`El::blur` takes points, so the view
+/// divides by the UI scale; Rune caps the device sigma at 64).
+const GLOW_CLONE_BLUR_DEVICE_PX: f32 = 56.0;
+const GLOW_CLONE_OPACITY: f32 = 0.85;
+
+/// `bounds` scaled about its own centre: the clone rect whose blurred
+/// edges bleed outward past the sharp video rect.
+fn glow_clone_bounds(bounds: Rect, scale: f32) -> Rect {
+    let cx = bounds.x + bounds.width * 0.5;
+    let cy = bounds.y + bounds.height * 0.5;
+    Rect::new(
+        cx - bounds.width * scale * 0.5,
+        cy - bounds.height * scale * 0.5,
+        bounds.width * scale,
+        bounds.height * scale,
+    )
+}
+
 fn detail_image_el(shell: &Shell, post_id: PostId, bounds: Rect, image: &Image) -> El {
     el().key(format!("detail-image-{post_id}"))
         .absolute(bounds.x, bounds.y)
@@ -172,28 +194,80 @@ fn detail_media_content(shell: &Shell, theme: &tok::Theme, post: &Post) -> El {
         if let Some((id, session)) = &shell.detail.video
             && *id == post.id
         {
-            if let Some(surface) = session.surface() {
+            // The front element is built first: it owns the one-shot media
+            // enter fade (`media_enter_transition` consumes its flag).
+            let bounds = shell.detail.zoom.image_bounds();
+            let front = if let Some(surface) = session.surface() {
                 // Until the first frame lands, fall through to the loading
                 // slot (poster preview + status) instead of a blank quad.
-                if session.has_frame() {
-                    let bounds = shell.detail.zoom.image_bounds();
-                    return el()
+                session.has_frame().then(|| {
+                    el()
                         .key(format!("detail-video-{}", post.id))
                         .absolute(bounds.x, bounds.y)
                         .size(bounds.width, bounds.height)
                         .enter_in_instant()
                         .transition(media_enter_transition(shell))
-                        .native_surface(surface, SurfaceFit::Fill);
-                }
+                        .native_surface(surface, SurfaceFit::Fill)
+                })
             } else if session.size().0 > 0 {
-                let bounds = shell.detail.zoom.image_bounds();
-                return el()
-                    .key(format!("detail-video-{}", post.id))
-                    .absolute(bounds.x, bounds.y)
-                    .size(bounds.width, bounds.height)
-                    .enter_in_instant()
-                    .transition(media_enter_transition(shell))
-                    .pixels_fit(session.pixels(), SurfaceFit::Fill);
+                Some(
+                    el()
+                        .key(format!("detail-video-{}", post.id))
+                        .absolute(bounds.x, bounds.y)
+                        .size(bounds.width, bounds.height)
+                        .enter_in_instant()
+                        .transition(media_enter_transition(shell))
+                        .pixels_fit(session.pixels(), SurfaceFit::Fill),
+                )
+            } else {
+                None
+            };
+            if let Some(front) = front {
+                // GPU clone-blur ambience: the same video texture drawn a
+                // second time, enlarged about the video centre and blurred
+                // hard, behind the sharp front element. Desktop shares the
+                // worker `Pixels` handle; Android shares the `NativeSurface`
+                // (Rune draws one surface from multiple elements without
+                // duplicating the GPU frame). The blur edge melting into
+                // the poster ambient behind it is the beam falloff. Gated
+                // on a settled page + ambience on (see
+                // `Shell::ambilight_clone_visible`); during pager/dismiss
+                // drags the clone hides and the poster ambient shows.
+                if shell.ambilight_clone_visible(post.id) {
+                    let grown = glow_clone_bounds(bounds, GLOW_CLONE_SCALE);
+                    let clone = if let Some(surface) = session.surface() {
+                        el()
+                            .key(format!("detail-video-glow-{}", post.id))
+                            .absolute(grown.x, grown.y)
+                            .size(grown.width, grown.height)
+                            .enter_in_instant()
+                            .transition(rune::Transition::none())
+                            .a11y_hidden()
+                            .native_surface(surface, SurfaceFit::Fill)
+                    } else {
+                        el()
+                            .key(format!("detail-video-glow-{}", post.id))
+                            .absolute(grown.x, grown.y)
+                            .size(grown.width, grown.height)
+                            .enter_in_instant()
+                            .transition(rune::Transition::none())
+                            .a11y_hidden()
+                            .pixels_fit(session.pixels(), SurfaceFit::Fill)
+                    };
+                    let sigma =
+                        GLOW_CLONE_BLUR_DEVICE_PX / shell.ui.scale.get().max(0.1);
+                    return el()
+                        .key(format!("detail-video-stack-{}", post.id))
+                        .absolute(0.0, 0.0)
+                        .w_full()
+                        .h_full()
+                        .enter_in_instant()
+                        .transition(rune::Transition::none())
+                        .a11y_hidden()
+                        .child(clone.blur(sigma).layer_opacity(GLOW_CLONE_OPACITY))
+                        .child(front);
+                }
+                return front;
             }
         }
         let label = match &shell.detail.video_state {
@@ -1423,5 +1497,147 @@ mod tests {
             "and the poll frame pump wakes for it"
         );
         let _ = std::fs::remove_file(&cleanup);
+    }
+
+    /// A shell settled on the fixture video with a manually opened session
+    /// that has landed a frame (the chrome tests' pattern). `None` where
+    /// libmpv/the clip is unavailable on this host.
+    fn video_shell_with_frame(name: &str) -> Option<(TestEnv, Shell, usize, PostId)> {
+        let env = TestEnv::new(name);
+        let mut shell = env.shell_with_posts(20);
+        let (index, id) = {
+            let tiles = shell.grid.tiles.borrow();
+            tiles
+                .iter()
+                .enumerate()
+                .find(|(_, tile)| tile.video)
+                .map(|(index, tile)| (index, tile.id))?
+        };
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/clip.mp4");
+        if !path.exists() {
+            return None;
+        }
+        let mut session = crate::detail::video::VideoSession::open(
+            crate::detail::video::VideoSource::Path(path),
+            (640, 360),
+            100,
+            false,
+            false,
+            std::sync::Arc::new(|| {}),
+            0,
+        )
+        .ok()?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !session.has_frame() && std::time::Instant::now() < deadline {
+            session.poll();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if !session.has_frame() {
+            return None;
+        }
+        shell.page = Page::Detail;
+        shell.detail.index = index;
+        shell.detail.width = 1280.0;
+        shell.detail.height = 800.0;
+        shell.detail.pager.set_count(shell.post_count());
+        shell.detail.pager.jump_to(index as f32);
+        shell.detail.video = Some((id, session));
+        shell.detail.video_request = Some((id, 1));
+        shell.detail.video_state = VideoState::Paused;
+        shell.update_zoom_bounds();
+        Some((env, shell, index, id))
+    }
+
+    fn glow_blur_opacity(rt: &rune::Runtime<Shell>, id: PostId) -> Option<(f32, f32)> {
+        let key = format!("detail-video-glow-{id}");
+        rt.elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some(key.as_str()))
+            .map(|e| (e.blur, e.layer_opacity))
+    }
+
+    #[test]
+    fn clone_glow_mounts_enlarged_blurred_behind_the_video() {
+        let Some((_env, shell, _index, id)) = video_shell_with_frame("glow-clone-mounts") else {
+            return;
+        };
+        let mut rt = run(shell, 1280.0, 800.0);
+        let glow_key = format!("detail-video-glow-{id}");
+        let front_key = format!("detail-video-{id}");
+        let (glow, _) = rt
+            .presented(&glow_key)
+            .expect("the clone mounts behind a settled video");
+        let (front, _) = rt.presented(&front_key).expect("the front video mounts");
+        assert!(front[2] > 10.0 && front[3] > 10.0, "front rect: {front:?}");
+        // Enlarged about the same centre at the clone scale.
+        assert!(
+            (glow[2] - front[2] * GLOW_CLONE_SCALE).abs() < 2.0
+                && (glow[3] - front[3] * GLOW_CLONE_SCALE).abs() < 2.0,
+            "clone is {GLOW_CLONE_SCALE}x the front: glow {glow:?} front {front:?}"
+        );
+        assert!(
+            (glow[0] + glow[2] / 2.0 - (front[0] + front[2] / 2.0)).abs() < 2.0
+                && (glow[1] + glow[3] / 2.0 - (front[1] + front[3] / 2.0)).abs() < 2.0,
+            "clone shares the front centre: glow {glow:?} front {front:?}"
+        );
+        let (blur, opacity) = glow_blur_opacity(&rt, id).expect("glow element info");
+        assert!(
+            (blur - GLOW_CLONE_BLUR_DEVICE_PX).abs() < 1.0,
+            "blur sigma at scale 1 is the device-px budget in points: {blur}"
+        );
+        assert!(
+            (opacity - GLOW_CLONE_OPACITY).abs() < 0.02,
+            "clone opacity: {opacity}"
+        );
+        let _ = &mut rt;
+    }
+
+    #[test]
+    fn clone_glow_hides_while_the_pager_drags() {
+        let Some((_env, shell, _index, id)) = video_shell_with_frame("glow-clone-drag") else {
+            return;
+        };
+        let mut rt = run(shell, 1280.0, 800.0);
+        let glow_key = format!("detail-video-glow-{id}");
+        assert!(rt.find(&glow_key).is_some(), "clone shows at rest");
+        rt.update(|s, _tx| {
+            s.detail.pager.begin_drag(crate::detail::pager::Point::new(640.0, 400.0));
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.find(&glow_key).is_none(),
+            "the settled gate hides the clone mid-drag (poster ambient shows)"
+        );
+        assert!(
+            rt.find(&format!("detail-video-{id}")).is_some(),
+            "the front video stays mounted"
+        );
+    }
+
+    #[test]
+    fn clone_glow_hides_when_ambience_is_toggled_off() {
+        let Some((_env, shell, _index, id)) =
+            video_shell_with_frame("glow-clone-toggle")
+        else {
+            return;
+        };
+        shell
+            .model()
+            .expect("model")
+            .settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .video_ambience = false;
+        let mut rt = run(shell, 1280.0, 800.0);
+        assert!(
+            rt.find(&format!("detail-video-glow-{id}")).is_none(),
+            "toggle off removes the clone"
+        );
+        assert!(
+            rt.find(&format!("detail-video-{id}")).is_some(),
+            "the front video is unaffected"
+        );
+        let _ = &mut rt;
     }
 }
