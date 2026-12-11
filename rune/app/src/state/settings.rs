@@ -315,6 +315,46 @@ impl Shell {
         self.grid.band_dirty.set(true);
     }
 
+    pub(crate) fn tile_overlays(&self) -> bool {
+        self.model()
+            .map(|model| {
+                model
+                    .settings
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .tile_overlays
+            })
+            .unwrap_or(true)
+    }
+
+    pub(crate) fn toggle_tile_overlays(&mut self) {
+        let enabled = !self.tile_overlays();
+        self.update_settings(|settings| settings.tile_overlays = enabled);
+        self.grid
+            .no_overlays
+            .set(crate::util::env::no_overlays() || !enabled);
+        self.bump_grid();
+    }
+
+    pub(crate) fn rounded_tiles(&self) -> bool {
+        self.model()
+            .map(|model| {
+                model
+                    .settings
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .rounded_tiles
+            })
+            .unwrap_or(true)
+    }
+
+    pub(crate) fn toggle_rounded_tiles(&mut self) {
+        let enabled = !self.rounded_tiles();
+        self.grid.rounded_tiles.set(enabled);
+        self.update_settings(|settings| settings.rounded_tiles = enabled);
+        self.bump_grid();
+    }
+
     pub(crate) fn toggle_thumb_fade(&mut self) {
         let enabled = !self.thumb_fade();
         self.grid.thumb_fade.set(enabled);
@@ -761,6 +801,34 @@ pub(crate) fn settings_prefetch_thumbs(model: &Result<Arc<AppModel>, String>) ->
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .prefetch_thumbs
+        })
+        .unwrap_or(true)
+}
+
+pub(crate) fn settings_tile_overlays(model: &Result<Arc<AppModel>, String>) -> bool {
+    model
+        .as_ref()
+        .ok()
+        .map(|model| {
+            model
+                .settings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .tile_overlays
+        })
+        .unwrap_or(true)
+}
+
+pub(crate) fn settings_rounded_tiles(model: &Result<Arc<AppModel>, String>) -> bool {
+    model
+        .as_ref()
+        .ok()
+        .map(|model| {
+            model
+                .settings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .rounded_tiles
         })
         .unwrap_or(true)
 }

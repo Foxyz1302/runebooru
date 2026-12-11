@@ -658,3 +658,205 @@ fn phone_sheet_harness() {
         stepper.runtime().state.detail.sheet_offset.get()
     );
 }
+
+thread_local! {
+    static OVERLAY_SHELL: std::cell::RefCell<Option<Shell>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn overlay_init() -> Shell {
+    OVERLAY_SHELL
+        .with(|slot| slot.borrow_mut().take())
+        .expect("overlay harness shell staged")
+}
+
+/// Phone-geometry grid overlay/rounding GPU harness (manual, ignored):
+/// fixture tiles (with info chips + tag badges) at 508x1130 pt @2.4,
+/// tile_width 280 (2 columns), through Rune's `HeadlessStepper`, for
+/// baseline / overlays-off / radius0 / both-off. Scripted wheel scroll
+/// (-160 pt/frame). Reports per-pass CPU+GPU (`PassTimings`) plus stage
+/// medians and paint-cache counts. Desktop GPU only: absolutes are
+/// indicative, variant ratios are the deliverable.
+///
+/// ```sh
+/// cargo test --manifest-path rune/Cargo.toml --release \
+///   -p rune-leafbooru --features profile phone_overlay_rounding_harness \
+///   -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "manual phone overlay/rounding harness: cargo test --release --features profile phone_overlay_rounding_harness -- --ignored --nocapture"]
+fn phone_overlay_rounding_harness() {
+    use rune::tooling::{HeadlessStepperConfig, PassTimings};
+
+    fn pct(mut vals: Vec<f64>, p: f64) -> f64 {
+        vals.retain(|v| v.is_finite());
+        if vals.is_empty() {
+            return f64::NAN;
+        }
+        vals.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        vals[((vals.len() - 1) as f64 * p) as usize]
+    }
+    fn report(label: &str, frames: &[PassTimings]) {
+        let gpu: Vec<f64> = frames.iter().filter_map(|t| t.gpu_ms).collect();
+        eprintln!(
+            "overlay-rounding {label}: gpu_ms p50 {:.3} p95 {:.3} (n_gpu={}/{}) update p50 {:.3} p95 {:.3} layout p50 {:.3} paint p50 {:.3} p95 {:.3} encode(cpu) p50 {:.3} p95 {:.3} total_cpu p50 {:.3} instances p50 {:.0} extra_passes p50 {:.1} layer_targets {} layer_alloc_sum {} paint_hits_med {:.0} paint_misses_med {:.0}",
+            pct(gpu.clone(), 0.5),
+            pct(gpu, 0.95),
+            frames.iter().filter(|t| t.gpu_ms.is_some()).count(),
+            frames.len(),
+            pct(frames.iter().map(|t| t.update_ms).collect(), 0.5),
+            pct(frames.iter().map(|t| t.update_ms).collect(), 0.95),
+            pct(frames.iter().map(|t| t.layout_ms).collect(), 0.5),
+            pct(frames.iter().map(|t| t.paint_ms).collect(), 0.5),
+            pct(frames.iter().map(|t| t.paint_ms).collect(), 0.95),
+            pct(frames.iter().map(|t| t.encode_ms).collect(), 0.5),
+            pct(frames.iter().map(|t| t.encode_ms).collect(), 0.95),
+            pct(frames.iter().map(|t| t.total_cpu_ms()).collect(), 0.5),
+            pct(frames.iter().map(|t| t.instance_count as f64).collect(), 0.5),
+            pct(frames.iter().map(|t| t.extra_passes as f64).collect(), 0.5),
+            frames.last().map_or(0, |t| t.layer_targets),
+            frames.iter().map(|t| t.layer_allocations).sum::<u64>(),
+            pct(frames.iter().map(|t| t.cache_counts.paint_hits as f64).collect(), 0.5),
+            pct(frames.iter().map(|t| t.cache_counts.paint_misses as f64).collect(), 0.5),
+        );
+        for pass in ["upload", "frame", "compositor", "alpha", "submit"] {
+            let cpu: Vec<f64> = frames
+                .iter()
+                .flat_map(|t| t.passes.iter().filter(|p| p.name == pass).map(|p| p.cpu_ms))
+                .collect();
+            if cpu.is_empty() {
+                continue;
+            }
+            let pgpu: Vec<f64> = frames
+                .iter()
+                .flat_map(|t| {
+                    t.passes
+                        .iter()
+                        .filter(|p| p.name == pass)
+                        .filter_map(|p| p.gpu_ms)
+                })
+                .collect();
+            eprintln!(
+                "overlay-rounding {label} pass {pass}: cpu p50 {:.3} p95 {:.3} gpu p50 {:.3} (n_gpu_pass={})",
+                pct(cpu.clone(), 0.5),
+                pct(cpu, 0.95),
+                pct(pgpu.clone(), 0.5),
+                pgpu.len(),
+            );
+        }
+    }
+
+    fn phone_shell(env: &TestEnv, overlays: bool, rounded: bool) -> Shell {
+        let mut shell = env.shell_with_posts(240);
+        shell.grid.viewport_width = 508.0;
+        shell.grid.spec.tile_width = 280.0;
+        shell.relayout();
+        let model = shell.model().expect("model").clone();
+        let ids: Vec<_> = shell.grid.tiles.borrow()[..160]
+            .iter()
+            .map(|t| t.id)
+            .collect();
+        for id in ids {
+            let post = model
+                .post_at(shell.tile_index_of(id).expect("tile"))
+                .expect("post")
+                .clone();
+            let path = model
+                .media_path(id, MediaVariant::Thumbnail, post.is_video())
+                .expect("fixture thumb");
+            let tile = shell.tile_index_of(id).expect("tile");
+            let mut tiles = shell.grid.tiles.borrow_mut();
+            tiles[tile].thumb_path = Some(path);
+            tiles[tile].state = crate::grid::tile::TileState::Ready;
+        }
+        if !overlays {
+            shell.toggle_tile_overlays();
+            assert!(!shell.tile_overlays());
+        }
+        if !rounded {
+            shell.toggle_rounded_tiles();
+            assert!(!shell.rounded_tiles());
+        }
+        shell
+    }
+
+    for (label, overlays, rounded) in [
+        ("baseline", true, true),
+        ("overlays-off", false, true),
+        ("radius0", true, false),
+        ("both-off", false, false),
+    ] {
+        let env = TestEnv::new(&format!("overlay-rounding-{label}"));
+        let shell = phone_shell(&env, overlays, rounded);
+        OVERLAY_SHELL.with(|slot| *slot.borrow_mut() = Some(shell));
+        let spec = rune::AppSpec {
+            fonts: &[include_bytes!("../assets/lucide.ttf")],
+            setup: Some(crate::app::setup),
+            poll: Some(crate::app::poll),
+            ..rune::AppSpec::new("runebooru", (508.0, 1130.0), overlay_init, view)
+        };
+        let mut stepper = rune::App::new(spec)
+            .headless_stepper(
+                HeadlessStepperConfig::default()
+                    .size(508.0, 1130.0)
+                    .scale(2.4)
+                    .fps(60.0)
+                    .gpu_timestamps(true)
+                    .run_on_ready(false),
+            )
+            .expect("headless stepper");
+
+        stepper.step_frames(16).expect("warmup frames");
+        let rest = stepper.step_frames(8).expect("rest frames");
+        report(&format!("{label}-rest"), &rest);
+
+        let tile_cards: Vec<f32> = stepper
+            .runtime()
+            .elements()
+            .iter()
+            .filter(|e| {
+                e.key.as_deref().is_some_and(|key| {
+                    let parts: Vec<&str> =
+                        key.strip_prefix("tile-").unwrap_or("").split('-').collect();
+                    parts.len() >= 2
+                        && parts[..2].iter().all(|part| {
+                            !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())
+                        })
+                })
+            })
+            .map(|e| e.radius)
+            .collect();
+        let overlay_texts = stepper
+            .runtime()
+            .elements()
+            .iter()
+            .filter(|e| !e.exiting)
+            .filter_map(|e| e.text.as_deref())
+            .filter(|text| {
+                text.contains("KB") || text.contains("series_") || text.contains("artist_")
+            })
+            .count();
+        eprintln!(
+            "overlay-rounding {label}: elements={} tile_cards={} tile_radius_first={:?} overlay_texts={} grid_offset={:.1} content_height={:.1} overlays_setting={} rounded_setting={}",
+            stepper.runtime().elements().len(),
+            tile_cards.len(),
+            tile_cards.first(),
+            overlay_texts,
+            stepper.runtime().state.grid.offset.get(),
+            stepper.runtime().state.grid.content_height.get(),
+            stepper.runtime().state.tile_overlays(),
+            stepper.runtime().state.rounded_tiles(),
+        );
+        let mut frames = Vec::new();
+        for _ in 0..24 {
+            stepper.runtime_mut().wheel(254.0, 565.0, -160.0);
+            frames.push(stepper.step_frame().expect("scroll frame"));
+        }
+        report(&format!("{label}-wheel-scroll"), &frames);
+        eprintln!(
+            "overlay-rounding {label}-wheel-scroll: grid_offset_after={:.1} elements={}",
+            stepper.runtime().state.grid.offset.get(),
+            stepper.runtime().elements().len()
+        );
+    }
+}

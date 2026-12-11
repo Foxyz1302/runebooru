@@ -100,6 +100,14 @@ pub struct StoredSettings {
     /// requests the mounted band only. Old files keep the default (`true`)
     /// through the container serde default.
     pub prefetch_thumbs: bool,
+    /// Grid: draw the per-tile overlay chips (file/resolution info,
+    /// duration and tag badges). Off draws the thumbnail only. Old files
+    /// keep the default (`true`) through the container serde default.
+    pub tile_overlays: bool,
+    /// Grid: round tile corners (radius 10 with a rounded clip). Off is
+    /// square tiles at radius 0 with no rounded clip. Old files keep the
+    /// default (`true`) through the container serde default.
+    pub rounded_tiles: bool,
     /// Posts requested per search page (the Flutter `postsPerPage`): the UI
     /// only writes a `PAGE_SIZE_OPTIONS` value, but the file stores whatever
     /// it is given and shells normalize at the point of use. Old files
@@ -150,6 +158,8 @@ impl Default for StoredSettings {
             thumb_fade: true,
             animate_thumbs: true,
             prefetch_thumbs: true,
+            tile_overlays: true,
+            rounded_tiles: true,
             page_size: PAGE_SIZE,
         }
     }
@@ -601,6 +611,31 @@ mod tests {
             serde_json::from_str(r#"{"animate_thumbs": false, "prefetch_thumbs": false}"#).unwrap();
         assert!(!written.animate_thumbs);
         assert!(!written.prefetch_thumbs);
+    }
+
+    #[test]
+    fn tile_overlays_and_rounded_tiles_round_trip_and_default_on() {
+        assert!(StoredSettings::default().tile_overlays);
+        assert!(StoredSettings::default().rounded_tiles);
+
+        let path = temp_path();
+        let mut settings = StoredSettings::default();
+        settings.tile_overlays = false;
+        settings.rounded_tiles = false;
+        save_settings_to(&path, &settings).unwrap();
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded, settings);
+        assert!(!loaded.tile_overlays);
+        assert!(!loaded.rounded_tiles);
+
+        let written: StoredSettings = serde_json::from_str("{}").unwrap();
+        assert!(written.tile_overlays);
+        assert!(written.rounded_tiles);
+
+        let written: StoredSettings =
+            serde_json::from_str(r#"{"tile_overlays": false, "rounded_tiles": false}"#).unwrap();
+        assert!(!written.tile_overlays);
+        assert!(!written.rounded_tiles);
     }
 
     #[test]
