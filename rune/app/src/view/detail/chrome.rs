@@ -674,7 +674,7 @@ pub(crate) fn detail_feedback(shell: &Shell, theme: &tok::Theme, safe: [f32; 4])
         Transition::opacity().combined(Transition::scale(0.85))
     };
     Some(
-        el().key(format!("detail-feedback-{}", shell.detail.feedback_seq))
+        el().key(format!("detail-feedback-{}", shell.toast_seq()))
             .absolute(x, y)
             .size(PILL_W, PILL_H)
             .center()

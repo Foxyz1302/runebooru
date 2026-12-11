@@ -5,7 +5,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use rune::tok::{self, type_};
-use rune::{Color, Drag, El, Phase, TextStyle, Tx, col, el, row, text};
+use rune::{Color, Curve, Drag, Easing, El, Phase, TextStyle, Transition, Tx, col, el, row, text};
 
 use crate::grid::tile::BadgeKind;
 use crate::state::Shell;
@@ -398,6 +398,56 @@ pub(crate) fn modal_layer(
                         .focus_return(trigger_key),
                 ),
         )
+}
+
+/// Transient text-toast pill (copy feedback and similar), centred in a
+/// `rel_w`-wide row at `rel_x`/`rel_y` (relative to the parent's padding
+/// box). Returns `None` when no text toast is up; video-feedback toasts
+/// render through the detail feedback pill instead. Handlerless and
+/// `a11y_hidden`, like that pill: the toast never intercepts presses.
+pub(crate) fn toast_pill(
+    shell: &Shell,
+    theme: &tok::Theme,
+    rel_x: f32,
+    rel_y: f32,
+    rel_w: f32,
+) -> Option<El> {
+    let toast = shell.ui.toast.as_ref()?;
+    if toast.feedback.is_some() {
+        return None;
+    }
+    let transition = if shell.ui.reduced_motion.get() {
+        Transition::opacity()
+    } else {
+        Transition::opacity().combined(Transition::scale(0.92))
+    };
+    let mut pill = row().gap(8.0).items_center();
+    if let Some(glyph) = toast.icon {
+        pill = pill.child(icon_text(glyph, 16.0, theme.text));
+    }
+    pill = pill.child(text(toast.text.clone()).font(type_::LABEL).color(theme.text));
+    Some(
+        row()
+            .key(format!("toast-{}", toast.seq))
+            .absolute(rel_x, rel_y)
+            .w(rel_w.max(1.0))
+            .justify_center()
+            .a11y_hidden()
+            .transition(transition)
+            .transition_opacity_motion(
+                Curve::tween(0.12, Easing::EASE_OUT),
+                Curve::tween(0.18, Easing::EASE_IN),
+            )
+            .child(
+                el().px(14.0)
+                    .py(8.0)
+                    .center()
+                    .radius(20.0)
+                    .fill(theme.card.alpha(0.95))
+                    .shadow(2.0, 12.0, Color::BLACK.alpha(0.35))
+                    .child(pill),
+            ),
+    )
 }
 
 pub(crate) fn chip(label: &str, fill: Color, text_color: Color, max_w: f32) -> El {

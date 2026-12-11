@@ -101,7 +101,10 @@ pub(crate) fn detail_view(shell: &Shell, cx: &mut Cx<Shell>, theme: &tok::Theme)
         .transition(rune::Transition::scale(0.97))
         // Opaque fill (not the transparent clear color): the enter fade must
         // blend over page background, not black.
-        .fill(theme.bg);
+        .fill(theme.bg)
+        // Tab toggles the tags sheet here (before focus navigation);
+        // see `input::key_preview`.
+        .on_key_preview(input::key_preview);
     root = super::window_corners(root, cx);
     root = root.child(area);
     for chrome in detail_chrome(shell, theme, [top, right, bottom, left]) {
@@ -118,10 +121,19 @@ pub(crate) fn detail_view(shell: &Shell, cx: &mut Cx<Shell>, theme: &tok::Theme)
     {
         root = root.child(sheet);
     }
-    // Media affordances (gated/failed/loading-over-sheet) mount last so
-    // they paint and take presses above the sheet and its scrim.
+<    // Media affordances (gated/failed/loading-over-sheet) mount above the
+    // sheet and its scrim so they paint and take presses there.
     if let Some(overlay) = media::detail_media_overlay(shell, theme, [top, right, bottom, left]) {
         root = root.child(overlay);
+    }
+    // Text toasts paint last, above the sheet, so copy feedback stays
+    // visible while the tags sheet is open.
+    let content_width = (shell.detail.width - left - right).max(1.0);
+    let content_height = (shell.detail.height - top - bottom).max(1.0);
+    if let Some(toast) =
+        super::controls::toast_pill(shell, theme, left, top + (content_height - 100.0).max(0.0), content_width)
+    {
+        root = root.child(toast);
     }
     root
 }

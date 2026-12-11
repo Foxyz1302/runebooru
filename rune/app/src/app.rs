@@ -83,6 +83,9 @@ pub fn poll(shell: &mut Shell, now: f64, tx: &mut Tx) -> bool {
     let poll_start = std::time::Instant::now();
     let frame_dt = now - shell.ui.last_now;
     shell.ui.now = now;
+    if shell.poll_toast(now, tx) {
+        changed = true;
+    }
     shell.sync_video_cursor(tx);
     let _perf_hud = shell.model().is_some_and(|model| {
         model
@@ -427,7 +430,7 @@ fn flush_settings(shell: &mut Shell, _tx: &mut Tx) {
     }
 }
 
-pub(crate) fn on_key(shell: &mut Shell, key: &rune::KeyEvent, _tx: &mut Tx) -> bool {
+pub(crate) fn on_key(shell: &mut Shell, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
     if shell.settings.open && matches!(key.key, rune::Key::Escape) {
         shell.settings.open = false;
         return true;
@@ -442,10 +445,30 @@ pub(crate) fn on_key(shell: &mut Shell, key: &rune::KeyEvent, _tx: &mut Tx) -> b
     {
         return true;
     }
+    // Grid desktop shortcuts (see `state::shortcuts`): a focused text
+    // field keeps its native editing/copy — Rune's editor consumes edit
+    // commands before this fallback, and `text_focused` guards the paths
+    // where this handler runs first. The settings panel's modal ownership
+    // above keeps every shortcut off while it is open.
+    if shell.page == Page::Grid
+        && let Some(action) =
+            crate::state::grid_shortcut(key, tx.text_focused(), shell.settings.open)
+    {
+        return match action {
+            crate::state::GridShortcut::Copy => shell.copy_grid_link(tx),
+            crate::state::GridShortcut::FocusSearch => {
+                tx.focus("query", true);
+                true
+            }
+        };
+    }
     if shell.page != Page::Detail {
         return false;
     }
     shell.note_video_activity();
+    if let Some(action) = shell.detail_shortcut_for(key, tx.text_focused()) {
+        return shell.apply_detail_shortcut(action, tx);
+    }
     match &key.key {
         rune::Key::Escape => {
             if shell.detail.zoom.is_zoomed() {
