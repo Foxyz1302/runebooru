@@ -5,6 +5,41 @@ Experimental Rust booru client (Sankaku/Gelbooru + synthetic fixtures) built on
 Android, pursuing measured performance over the previous Flutter build.
 Source-only repo for now; no releases yet.
 
+## Working principles
+
+- **Foxyz's apps are real** — working Flutter prototypes (not yet public;
+  "experiment" means unpublished, not toy):
+  [projects](https://foxyz1302.github.io/projects/). The goal is Rune
+  equivalents, used like Flutter: one codebase, desktop + Android. This app
+  is the proof of viability: it started at ~30 fps and, working directly
+  with the Rune maintainers, measured better than the Flutter build within
+  days. Rune is rapidly growing (428 commits in 19 h observed 2026-12-11)
+  against a plateaued Flutter and is already superior in several measured
+  fields; it is still early and imperfect (the first-gesture/idle ramp is
+  not fully gone) — treat imperfections as upstream-fixable, with data.
+- **Upstream-first (default, not absolute):** Rune issues get bot-confirmed
+  almost instantly and fixes merge within hours. Before hacking around a
+  Rune limitation, check upstream issues/PRs and post-pin merges, and
+  report/ask. Prefer a pin bump over a local workaround. Work around only
+  when blocked and waiting costs more; record the upstream link and the
+  removal condition, and keep the workaround small and removable.
+- **Performance decides tradeoffs**, measured on device. Label claims
+  verified vs unverified; a hypothesis is not a gotcha.
+- **No experimental/placeholder UI by default.** User-visible work ships
+  properly, fancily styled the first time. Experiments only when the owner
+  asks for one: label it, timebox it, and set a keep-or-revert decision.
+- **Reuse-ready for the other media apps** (Kemono, Pixiv, SwarmUI, ComfyUI,
+  Meme collector, …): generic machinery (pager/zoom/dismiss/velocity,
+  ambient, grid layout/drag, video sizing/session, HUD sampler) stays free
+  of `Shell`/`Post`/booru types; booru specifics (sources, auth, tags) stay
+  app-side. Protect that boundary now; extract a `media-ui` tier move-only
+  when safe; design generic grid/detail APIs against a second real app,
+  not hypothetically.
+- **Open tooling gap:** no Flutter-style timeline profiler yet, and the
+  ramp-up is still perceptible. Check upstream tooling/issues first; report
+  the profiler need with measurements rather than building throwaway
+  local tooling.
+
 ## Stack
 
 - Rune pinned at `fdfcc0b21db9a108533f60e89ed9603e8d095084` (dev: #5594
@@ -25,7 +60,7 @@ Source-only repo for now; no releases yet.
 
 ## Commands
 
-- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (208).
+- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (209).
 - Desktop: `cargo run --manifest-path rune/Cargo.toml --release -p rune-leafbooru`
   (needs system libmpv).
 - Android APK: fetch a Rune worktree at the pin, then
@@ -38,9 +73,11 @@ Source-only repo for now; no releases yet.
 
 - Android video is in Rune's scene (`push_hardware_buffer`): the `ImageReader`
   must stay RGBX_8888 (mpv EGL output format 0x2; RGBA mismatches), 6 buffers
-  (raised from 4: the freeze-on-large-videos report fits BufferQueue starvation
-  — mailbox + importer cache + completion closure hold ~3 slots before mpv
-  writes the next frame). The Java image closes in Rune's `on_release`;
+  (raised from 4: the freeze-on-large-videos report *fits* BufferQueue
+  starvation — mailbox + importer cache + completion closure hold ~3 slots
+  before mpv writes the next frame. Unverified hypothesis: needs a
+  reproducing freeze clip before treating it as settled). The Java image
+  closes in Rune's `on_release`;
   generation numbers guard stale readers. Stream cache is tuned for starting
   sooner: `cache-secs=30`, `demuxer-max-bytes=300MiB`, `cache-pause-wait=0.5`.
 - Detail chrome is unified for images and videos: tap toggles it (bottom band
@@ -144,7 +181,26 @@ Source-only repo for now; no releases yet.
   Neighbour previews use the retained zoom transform; unzoomed vertical
   release dismisses (media only; ambient fades with the dismiss offset).
   Pinch commits are `Tx::instant()` so zoom tracks fingers 1:1.
-  Ambient is one 64 px box-blurred `Pixels` texture — no `El::blur`/dissolve.
+  Ambient is one 64 px box-blurred `Pixels` texture — keep the baked recipe
+  (owned static source). Live chrome frost is `El::backdrop_blur`, which
+  exists at the pin (batched, compact union copy, CPU-parity); `El::shader`
+  never receives backdrop pixels and `system_material` falls back to fill
+  on Android. Frost capsule/chips/sheet/video-bar only after on-phone
+  measurement (moving backdrop re-blurs every frame); scrims stay plain dim.
+- Desktop corners: `Titlebar::own_frame(true)` makes Rune square and
+  shadowless by design, and the clear colour comes from the outermost
+  `app-root` fill — leave it unfilled and clipped corners go black. The
+  proper fix is upstream draft PR #2360 (own-titlebar frame with shadow and
+  rounded corners); push/verify there instead of a transparent-window hack
+  (fallback only: no shadow, no tiled-edge API).
+- A shared `CARGO_TARGET_DIR` across worktrees can silently relink stale
+  artifacts (identical binary hash despite source changes; `touch` does not
+  always fix it). After a suspicious rebuild, verify with sha256/`strings`
+  or `cargo clean -p <pkg>` before trusting the binary.
+- Desktop builds from a worktree keep data in the same config dir; Android
+  reinstalls that must preserve app data need the existing debug keystore
+  copied into `rune/android/build/` first, else `adb install -r` fails
+  with `INSTALL_FAILED_UPDATE_INCOMPATIBLE`.
 - Credentials live in the local config in plain text; never log them.
 - Fixtures are synthetic by design; never commit real-post media as fixtures.
   README screenshots are owner-provided device captures and may show real
