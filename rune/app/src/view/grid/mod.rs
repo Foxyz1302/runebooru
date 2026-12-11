@@ -7,7 +7,7 @@ pub(crate) mod tile;
 use std::rc::Rc;
 
 use rune::tok;
-use rune::{Drag, El, ScrollPos, ScrollSpec, Tx, WheelEvent, col, el};
+use rune::{Curve, Drag, Easing, El, ScrollPos, ScrollSpec, Tx, WheelEvent, col, el};
 
 use crate::grid::layout;
 use crate::state::Shell;
@@ -21,8 +21,18 @@ pub(crate) fn grid_view(shell: &Shell, theme: &tok::Theme) -> El {
         shell.grid.spec.gutter,
         shell.grid.spec.tile_width,
     );
+    // The content element keys on the search-content epoch/direction:
+    // a push landing, a typed replace landing, or a grid-landing pop
+    // remounts it, playing the directional fade/slide (see
+    // `state::search_stack`). The scroll container key stays stable, so
+    // scroll state and the restore-scroll poll logic are untouched.
+    let content_key = format!(
+        "grid-content-{}-{}",
+        shell.grid.content_epoch,
+        shell.grid.content_dir.tag()
+    );
     let Some(items) = shell.grid_items() else {
-        return el().key("grid-content").w_full().h(1.0);
+        return el().key(content_key).w_full().h(1.0);
     };
     items.set_metrics(gutter, tile_width);
     items.refresh_band();
@@ -43,7 +53,13 @@ pub(crate) fn grid_view(shell: &Shell, theme: &tok::Theme) -> El {
         }
     };
     let content = el()
-        .key("grid-content")
+        .key(content_key)
+        .transition(shell.grid.content_dir.transition())
+        .transition_motion(
+            Curve::tween(0.18, Easing::EASE_OUT),
+            Curve::tween(0.15, Easing::EASE_IN),
+        )
+        .enter_in_instant()
         .w_full()
         .h((height + 24.0).max(1.0))
         .virtual_items({

@@ -112,6 +112,13 @@ pub fn poll(shell: &mut Shell, now: f64, tx: &mut Tx) -> bool {
                     shell.adopt_posts();
                     shell.relayout();
                     shell.rearm_near_end();
+                    // A pushed/replaced search animates its content in
+                    // as it lands; the entrance plays even in this
+                    // instant commit via `enter_in_instant` on the
+                    // rekeyed grid content.
+                    if let Some(dir) = shell.grid.pending_content_anim.take() {
+                        shell.bump_content_anim(dir);
+                    }
                     tx.scroll_to("grid-scroll", 0.0, 0.0);
                     tx.instant();
                     changed = true;
@@ -127,6 +134,8 @@ pub fn poll(shell: &mut Shell, now: f64, tx: &mut Tx) -> bool {
                     }
                 }
                 Err(error) => {
+                    // No content landed, so no content animation.
+                    shell.grid.pending_content_anim = None;
                     shell.grid.error = Some(error);
                     shell.set_status();
                     changed = true;
