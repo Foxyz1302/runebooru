@@ -1031,6 +1031,65 @@ Pending on-device checks, accumulated 2026-12-11:
   script's paint_hits series after the pin bump; if offset-change
   frames still miss-all, file the upstream question above with
   these counts attached.
+- **Phone-geometry profile + transform-translate verdict (2026-12-11,
+  branch `phone-geometry-profile`; desktop GPU headless at 508x1130 pt
+  @2.4, `--features profile` app collector + Rune frame log — stage
+  proportions transferable, absolutes NOT Adreno)**:
+  scripts `rune/scripts/profile-phone-{grid,grid-slowwheel,grid-drag,
+  settings,sheet}.json`, analyzer `rune/scripts/profile-phone-analyze.py`,
+  60-chip sheet via the ignored `phone_sheet_harness` (`HeadlessStepper`,
+  GPU timestamps); commands in `rune/scripts/README.md` §6. Grid wheel
+  fling (dy -300 x30, slices by script-event frames; commit inclusive of
+  view/layout/text, never sum stages): tw420 (2 col, 16 mounted tiles,
+  ~222 paint nodes) redraw-span p50 1.92 / p95 2.98 ms — commit 0.63,
+  view 0.21, layout 0.04, text 0.00, paint 0.47, apply 0.20, upload 0.21,
+  encode 0.13, submit 0.30, present 0.000 (offscreen sink); paint hits/
+  misses median **6/219 on every offset-change frame** (stationary
+  175/30). tw160 (3 col, 34-38 tiles, ~453 nodes): redraw p50 2.90 —
+  commit 1.05, paint 0.87, upload 0.40, encode 0.21, submit 0.34;
+  hits/misses **3/454** (stationary 399/65). Slow wheel dy-20 (tw420):
+  same miss-all 6/207 even on zero-commit frames (commit p50 0.000,
+  paint 0.48 vs 0.14 stationary) — offset change alone repaints all,
+  app commit or not. Slow drag (tw420, drag-active slice): redraw 1.63,
+  paint 0.46, hits/misses 48/164 (tw160: 2.48, 0.78, 91/347) — partial
+  retention on small native-scroll deltas, unlike wheel steps. Settings
+  wheel (offset-change frames seq48-66, then bottom-clamped): paint
+  p50 0.67 vs 0.19 stationary, hits/misses 170/177 of 347 nodes (the
+  static chrome ~170 keeps). Sheet fixture script at phone geometry
+  does not scroll (content fits; hits unchanged 92/9 — control only);
+  60-chip `HeadlessStepper` sheet: rest total_cpu p50 0.60 ms, GPU
+  frame pass 1.63 ms; wheel-scroll (offset 180 pt) total_cpu 0.91,
+  GPU 1.80, paint CPU 0.32 (p95 0.92), encode CPU 0.44 of which submit
+  pass 0.30, frame-pass CPU 0.12, upload ~0.003; hits/misses 105/69,
+  extra passes 0. So at phone geometry on desktop the suspected
+  paint/encode CPU split is **neither dominant**: the GPU frame pass
+  (1.6-1.8 ms at full 1220x2712 device px) dwarfs every CPU stage;
+  whether Adreno's frame pass is the phone's 34-42 ms sheet / 14-17 ms
+  grid class stays a Perfetto question (existing capture item).
+  **Transform-translate prototype measured and discarded** (scratch,
+  uncommitted, patch not kept): `.scroll()` replaced by full-height
+  content clipped by the container with offset as pose — variant B
+  `El::offset(0,-offset)` (pager/dismiss path) and variant C
+  `live_offset` on the wrapper tied to the offset cell (zero-commit
+  phone frames, `Tx::live_only` when the band is unchanged). Neither
+  engages retention: tw420 wheel frames B 3/222, C 3/222 (current
+  6/219), tw160 B 3/454 (current 3/454); paint p50 unchanged (0.44-0.47
+  tw420, 0.92 tw160); variant B totals worse (commit every wheel frame:
+  tw420 redraw 2.31 vs 1.92, tw160 4.10 vs 2.90; drag B 6/207 vs
+  current 48/164). Variant C slow-wheel zero-commit frames still
+  miss-all (6/183-207, paint 0.50) — live/pose translation is inside
+  the paint-keep key for descendants at this pin, same conclusion as
+  the PaintKeep audit above, now for both pose paths. Prototype
+  correctness checks that did pass: hit-testing (script tap on the
+  presented centre of a scrolled tile opened exactly that post),
+  overscan band mounting via the offset cell (mounted tiles and
+  instances identical to current: 16 tw420 / 38 tw160, 450/1060
+  instances), presented tile rects fractional in both mechanisms.
+  **Verdict: no structural refactor recommended.** The remaining
+  lever is upstream (scroll-shift PaintKeep for `VirtualItems` /
+  `virtual_rows`-style rebasing) — the already-recorded upstream
+  question, now with phone-geometry counts attached. Do not re-run
+  the pose prototype unless upstream changes the paint-keep key.
 - **Perf-bisect audit + owner A/B (2026-12-11, branch `perf-bisect`)**:
   toggles shipped — Settings `animate thumbnails` (`animate_thumbs`) and
   `prefetch thumbnails` (`prefetch_thumbs`), both default ON on desktop

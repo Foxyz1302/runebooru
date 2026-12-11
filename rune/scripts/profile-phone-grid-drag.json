@@ -1,0 +1,18 @@
+{
+ "events": [
+  {
+   "t": 0.8,
+   "type": "drag",
+   "x": 254,
+   "y": 565,
+   "dx": 0,
+   "dy": -700,
+   "dur": 1.2
+  },
+  {
+   "t": 2.6,
+   "type": "mark",
+   "name": "profile-phone-grid-drag-end"
+  }
+ ]
+}
