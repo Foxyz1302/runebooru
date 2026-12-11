@@ -222,7 +222,7 @@ Source-only repo for now; no releases yet.
   never receives backdrop pixels and `system_material` falls back to fill
   on Android. Frost capsule/chips/sheet/video-bar only after on-phone
   measurement (moving backdrop re-blurs every frame); scrims stay plain dim.
-- Desktop corners: transparent window on desktop only
+<- Desktop corners: transparent window on desktop only
   (`App::transparent(!cfg!(target_os = "android"))` in `app.rs`; Android
   stays opaque), outermost `app-root` fill alpha-0 (`app_root_fill`),
   inner roots paint `theme.bg` inside the rounded clip
@@ -238,6 +238,14 @@ Source-only repo for now; no releases yet.
   visual + compositing WM else opaque fallback. Upstream draft PR
   #2360 (own-frame with shadow/rounded corners) is still open; if it
   lands, revisit/revert this workaround.
+- Caption controls contrast: Rune draws the own-frame caption glyphs itself
+  (transparent fill, OS-scheme polarity) over app content, so white glyphs
+  vanished over bright posts. `view::controls::caption_backdrop` paints a
+  dark pill sized to the `ChromeInsets` reserve behind them on grid+detail
+  (stays when detail chrome hides; handlerless, so presses pass through and
+  the later-painted caption row wins), and `view` pins
+  `cx.caption_color(theme.text)` since the app theme is always dark. Gated
+  on non-zero insets, so it is absent headless/native-frame/full-screen.
 - A shared `CARGO_TARGET_DIR` across worktrees can silently relink stale
   artifacts (identical binary hash despite source changes; `touch` does not
   always fix it). After a suspicious rebuild, verify with sha256/`strings`

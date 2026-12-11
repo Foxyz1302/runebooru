@@ -4,7 +4,9 @@ use rune::tok::{self, type_};
 use rune::{Curve, Drag, Easing, El, Phase, Transition, Tx, el, row, text};
 
 use crate::state::{Shell, VideoState};
-use crate::view::controls::{action_chip, icon_chip, icon_text, icon_text_chip, icons};
+use crate::view::controls::{
+    action_chip, caption_backdrop, icon_chip, icon_text, icon_text_chip, icons,
+};
 
 const EDGE: f32 = 12.0;
 const COUNTER_W: f32 = 92.0;
@@ -50,13 +52,25 @@ fn speed_label(speed: f64) -> String {
 
 pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -> Vec<El> {
     let count = shell.post_count();
-    if count == 0 || !shell.detail.chrome_visible {
-        return Vec::new();
-    }
     let [safe_top, safe_right, safe_bottom, safe_left] = safe;
+    let mut chrome = Vec::new();
+    // Behind the caption buttons, under every chrome chip below: it stays
+    // mounted (and opaque) even when the chrome itself hides over a playing
+    // video, because the window controls never hide with it.
+    if let Some(backdrop) = caption_backdrop(
+        theme,
+        safe,
+        shell.ui.chrome_leading.get(),
+        shell.ui.chrome_trailing.get(),
+        shell.ui.chrome_height.get(),
+    ) {
+        chrome.push(backdrop);
+    }
+    if count == 0 || !shell.detail.chrome_visible {
+        return chrome;
+    }
     let content_width = (shell.detail.width - safe_left - safe_right).max(1.0);
     let content_height = (shell.detail.height - safe_top - safe_bottom).max(1.0);
-    let mut chrome = Vec::new();
     let leading = shell.ui.chrome_leading.get();
     let trailing = shell.ui.chrome_trailing.get();
     // Reversed (thumb-reach) layout: back/tags anchor to the bottom strip
@@ -589,6 +603,38 @@ mod tests {
         assert!(
             (next[0] + next[2] - (1280.0 - EDGE)).abs() <= 0.5,
             "next hugs the right edge (the trailing reserve is top-only): {next:?}"
+        );
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "macos")))]
+    #[test]
+    fn detail_backdrop_stays_when_chrome_hides() {
+        let env = TestEnv::new("detail-backdrop-hidden-chrome");
+        let mut shell = env.shell_with_posts(20);
+        shell.page = Page::Detail;
+        shell.detail.index = 0;
+        shell.detail.width = 1280.0;
+        shell.detail.height = 800.0;
+        shell.ui.chrome_trailing.set(138.0);
+        shell.ui.chrome_height.set(44.0);
+        shell.detail.chrome_visible = false;
+        let mut rt = Runtime::new(shell, chrome_stage, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        let (backdrop, _) = rt
+            .presented("titlebar-backdrop")
+            .expect("the caption backdrop stays mounted when chrome hides");
+        assert!(
+            (backdrop[0] - 1136.0).abs() <= 0.5
+                && (backdrop[1] - 5.0).abs() <= 0.5
+                && (backdrop[2] - 138.0).abs() <= 0.5
+                && (backdrop[3] - 34.0).abs() <= 0.5,
+            "the backdrop keeps its place behind the window controls: {backdrop:?}"
+        );
+        assert!(
+            rt.presented("detail-counter").is_none(),
+            "the counter itself hides with the chrome"
         );
     }
 

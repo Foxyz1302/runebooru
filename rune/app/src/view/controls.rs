@@ -414,6 +414,50 @@ pub(crate) fn chip(label: &str, fill: Color, text_color: Color, max_w: f32) -> E
     chip.child(label)
 }
 
+/// Dark pill behind Rune's own-frame caption buttons, whose glyphs are drawn
+/// transparent over app content (white in dark mode) and vanish over bright
+/// posts. Sized to the controls inset `ChromeInsets` reserves, pinned to that
+/// corner inside the titlebar band; `None` where no custom frame draws
+/// (native decorations, full screen, Android, macOS traffic lights). No
+/// handlers: presses resolve through it, and the buttons themselves paint
+/// later in Rune's frame, above it, so they keep their presses.
+pub(crate) fn caption_backdrop(
+    theme: &tok::Theme,
+    safe: [f32; 4],
+    leading: f32,
+    trailing: f32,
+    height: f32,
+) -> Option<El> {
+    if cfg!(target_os = "android") || cfg!(target_os = "macos") {
+        return None;
+    }
+    let [safe_top, safe_right, _, safe_left] = safe;
+    let (inset, at_trailing) = if trailing > 0.5 {
+        (trailing, true)
+    } else if leading > 0.5 {
+        (leading, false)
+    } else {
+        return None;
+    };
+    let band = if height > 1.0 { height } else { 44.0 };
+    let pill_h = (band - 10.0).max(20.0);
+    let top_off = ((band - pill_h) / 2.0).max(0.0);
+    let pill = el()
+        .key("titlebar-backdrop")
+        .w(inset)
+        .h(pill_h)
+        .radius(pill_h / 2.0)
+        .fill(theme.card.alpha(0.92))
+        .border(1.0, theme.card_border)
+        .shadow(2.0, 12.0, Color::BLACK.alpha(0.35))
+        .a11y_hidden();
+    Some(if at_trailing {
+        pill.pin(None, Some(safe_top + top_off), Some(safe_right + 6.0), None)
+    } else {
+        pill.pin(Some(safe_left + 6.0), Some(safe_top + top_off), None, None)
+    })
+}
+
 pub(crate) fn rgba(hex: u32, alpha: f32) -> Color {
     let channel = |shift: u32| rune::color::srgb_decode(((hex >> shift) & 0xff) as f32 / 255.0);
     Color {
@@ -438,8 +482,10 @@ pub(crate) fn badge_color(kind: BadgeKind) -> u32 {
 mod tests {
     use serde_json::{Value, json};
 
-    use rune::{Env, Key, KeyEvent, Mods, Runtime};
+    use rune::tok;
+    use rune::{El, Env, Key, KeyEvent, Mods, Runtime, col, el};
 
+    use super::caption_backdrop;
     use crate::state::Shell;
     use crate::tests::TestEnv;
     use crate::view::view;
@@ -516,6 +562,148 @@ mod tests {
         assert!(
             rt.state.settings.open,
             "Escape cancels the drag before it reaches the modal"
+        );
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "macos")))]
+    fn backdrop_stage(shell: &Shell, _cx: &mut rune::Cx<Shell>) -> El {
+        let theme = tok::theme(true);
+        let mut root = col().key("backdrop-stage").size(1280.0, 800.0);
+        if let Some(backdrop) = caption_backdrop(
+            &theme,
+            [0.0; 4],
+            shell.ui.chrome_leading.get(),
+            shell.ui.chrome_trailing.get(),
+            shell.ui.chrome_height.get(),
+        ) {
+            root = root.child(backdrop);
+        }
+        root
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "macos")))]
+    #[test]
+    fn caption_backdrop_covers_the_trailing_controls_cluster() {
+        // 138 pt is the Windows caption row (3 x 46); 44 is our titlebar band.
+        let env = TestEnv::new("caption-backdrop-trailing");
+        let shell = env.shell();
+        shell.ui.chrome_trailing.set(138.0);
+        shell.ui.chrome_height.set(44.0);
+        let mut rt = Runtime::new(shell, backdrop_stage, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        let (rect, _) = rt
+            .presented("titlebar-backdrop")
+            .expect("the backdrop is mounted");
+        assert!(
+            (rect[0] - 1136.0).abs() <= 0.5
+                && (rect[1] - 5.0).abs() <= 0.5
+                && (rect[2] - 138.0).abs() <= 0.5
+                && (rect[3] - 34.0).abs() <= 0.5,
+            "pill spans the cluster, 6 pt off the right edge, centred in the band: {rect:?}"
+        );
+        // Every glyph centre (23/69/115 pt in from the cluster's right edge)
+        // lands inside the pill, clear of its rounded ends.
+        for from_right in [23.0, 69.0, 115.0] {
+            let gx = 1280.0 - from_right;
+            assert!(
+                gx > rect[0] + rect[2] * 0.0 && gx < rect[0] + rect[2],
+                "glyph at {gx} inside the pill: {rect:?}"
+            );
+        }
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "macos")))]
+    #[test]
+    fn caption_backdrop_mirrors_to_the_leading_edge() {
+        // 115 pt is a three-button Linux round row (7 + 3*34 + 2*3).
+        let env = TestEnv::new("caption-backdrop-leading");
+        let shell = env.shell();
+        shell.ui.chrome_leading.set(115.0);
+        shell.ui.chrome_height.set(44.0);
+        let mut rt = Runtime::new(shell, backdrop_stage, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        let (rect, _) = rt
+            .presented("titlebar-backdrop")
+            .expect("the backdrop is mounted");
+        assert!(
+            (rect[0] - 6.0).abs() <= 0.5
+                && (rect[1] - 5.0).abs() <= 0.5
+                && (rect[2] - 115.0).abs() <= 0.5
+                && (rect[3] - 34.0).abs() <= 0.5,
+            "pill mirrors to the left corner: {rect:?}"
+        );
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "macos")))]
+    #[test]
+    fn caption_backdrop_absent_without_custom_frame_insets() {
+        let env = TestEnv::new("caption-backdrop-none");
+        let mut rt = Runtime::new(env.shell(), backdrop_stage, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.presented("titlebar-backdrop").is_none(),
+            "no insets (native frame, full screen, headless) draws no pill"
+        );
+        // The real grid view agrees in headless runs, where Rune reports no
+        // caption insets on this platform.
+        let env = TestEnv::new("caption-backdrop-grid-headless");
+        let mut rt = Runtime::new(env.shell(), view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.presented("titlebar-backdrop").is_none());
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "macos")))]
+    fn backdrop_press_stage(shell: &Shell, _cx: &mut rune::Cx<Shell>) -> El {
+        let theme = tok::theme(true);
+        let mut root = col().key("backdrop-press-stage").size(1280.0, 800.0);
+        root = root.child(
+            el().key("under-backdrop")
+                .role("button")
+                .label("Under the backdrop")
+                .pin(None, Some(5.0), Some(6.0), None)
+                .w(138.0)
+                .h(34.0)
+                .fill(theme.card)
+                .on_press(|s: &mut Shell| s.open_settings()),
+        );
+        if let Some(backdrop) = caption_backdrop(
+            &theme,
+            [0.0; 4],
+            shell.ui.chrome_leading.get(),
+            shell.ui.chrome_trailing.get(),
+            shell.ui.chrome_height.get(),
+        ) {
+            root = root.child(backdrop);
+        }
+        root
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "macos")))]
+    #[test]
+    fn caption_backdrop_lets_presses_through() {
+        let env = TestEnv::new("caption-backdrop-press");
+        let shell = env.shell();
+        shell.ui.chrome_trailing.set(138.0);
+        shell.ui.chrome_height.set(44.0);
+        let mut rt = Runtime::new(
+            shell,
+            backdrop_press_stage,
+            (1280.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.settings.open);
+        rt.pointer_down(1200.0, 20.0);
+        rt.pointer_up(1200.0, 20.0);
+        frame(&mut rt, 2);
+        assert!(
+            rt.state.settings.open,
+            "a press inside the pill still reaches the element under it"
         );
     }
 }

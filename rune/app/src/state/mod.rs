@@ -38,6 +38,8 @@ pub(crate) struct UiState {
     /// Own-frame window controls reserved at the top of the detail page.
     pub(crate) chrome_leading: Cell<f32>,
     pub(crate) chrome_trailing: Cell<f32>,
+    /// Titlebar band height from `ChromeInsets.height`; 0 where no custom frame draws.
+    pub(crate) chrome_height: Cell<f32>,
     /// Top system inset; the grid viewport starts at the window top, so this
     /// joins `BAR_SPACE` in the tile layout instead of padding the root.
     pub(crate) safe_top: Cell<f32>,
@@ -61,6 +63,7 @@ impl Default for UiState {
             reduced_motion: Cell::new(false),
             chrome_leading: Cell::new(0.0),
             chrome_trailing: Cell::new(0.0),
+            chrome_height: Cell::new(0.0),
             safe_top: Cell::new(0.0),
             safe_bottom: Cell::new(0.0),
             status: String::new(),

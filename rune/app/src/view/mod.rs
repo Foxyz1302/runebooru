@@ -13,7 +13,7 @@ use crate::state::{AuthPhase, Page, Shell, hud};
 use crate::util::env;
 use crate::util::format::format_bytes;
 
-use controls::action_chip;
+use controls::{action_chip, caption_backdrop};
 use detail::detail_view;
 use grid::grid_view;
 use settings::settings_panel;
@@ -172,6 +172,13 @@ pub fn view(shell: &Shell, cx: &mut Cx<Shell>) -> El {
     let insets = cx.chrome_insets();
     shell.ui.chrome_leading.set(insets.leading);
     shell.ui.chrome_trailing.set(insets.trailing);
+    shell.ui.chrome_height.set(insets.height);
+    // Rune's default caption glyph polarity follows the OS colour scheme,
+    // but this app's theme is always dark: pin the glyphs to theme.text so
+    // they match the backdrop pill regardless of the host's mode.
+    if !cfg!(target_os = "android") {
+        cx.caption_color(theme.text);
+    }
     shell.ui.scale.set(cx.env().scale);
     shell.ui.safe_top.set(cx.safe_area()[0]);
     shell.ui.safe_bottom.set(cx.safe_area()[2]);
@@ -362,7 +369,17 @@ pub fn view(shell: &Shell, cx: &mut Cx<Shell>) -> El {
         .pl(left)
         .fill(root_fill(theme.bg));
     root = window_corners(root, cx);
-    root = root.child(body).child(top_bar(
+    root = root.child(body);
+    if let Some(backdrop) = caption_backdrop(
+        &theme,
+        [top, right, bottom, left],
+        insets.leading,
+        insets.trailing,
+        insets.height,
+    ) {
+        root = root.child(backdrop);
+    }
+    root = root.child(top_bar(
         shell,
         &theme,
         &status,
