@@ -250,3 +250,28 @@ Source-only repo for now; no releases yet.
   phone the user is testing. Treat the phone as intermittently available
   (locked / charging / 10-minute screen timeout), not a rig on demand —
   see "Testing split" in Working principles.
+
+## Parked parity queue (Flutter audit 2026-12-11, parked by owner)
+
+Flutter reference app: `/mnt/torrents/G_drive_backup/.Projects/SoyDev/Flutter/leafbooru`;
+copy/save multiplatform reference: Flutter package `fox_utils`
+(`Flutter/.shared/fox_utils/`). Parked in audit rank order: (1) save/download
+to user-visible storage, (2) copy/open actions bundle, (3) related
+parent/children row (incl. Gelbooru `parent_id` parse fix), (4) tag
+autocomplete, (5) detail minimap strip, (6) facts polish (favorites/source
+ID/upstream source; Gelbooru tag counts are 0 — show conditionally),
+(7) prefer-sample grid setting (cache-key split needed), (8) tile retry +
+context menu, (9) draggable details panel, (10) pixiv layout, (11) hero
+flight (wait for framework), (12) video hold-for-2x. Deliberately NOT
+porting: per-chip frosted glass, playback-lab knobs as user settings,
+raw-JSON sheet as user UI, Flutter's page-size `hasMore` bug.
+
+**Top want (active, next): search navigation stack.** Clicking a tag (or
+quick search) PUSHES a new search instead of overwriting the current one;
+back returns to the previous search with its posts/scroll/cursor intact.
+Flutter pushes a nested SearchView (good UX, heavy implementation); Rune
+equivalent: bounded stack (cap ~16) of grid snapshots on `Shell`
+(query/source/posts/cursor/scroll offset), cleared on source switch;
+back via top-bar back affordance + Esc + Android system back (verify Rune
+back-event API at implementation time). Tag click = push exact-tag search;
+long-press add/exclude mutates current query in place (see audit #3).
