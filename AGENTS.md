@@ -92,6 +92,14 @@ Source-only repo for now; no releases yet.
   APK lands in `rune/android/build/arm64-v8a/`.
 - Headless: `cargo run --manifest-path rune/Cargo.toml -p rune-leafbooru -- --snap <png> --tree <json> --realtime`
   (debug build, or release with `--features tooling`).
+- Upstream watch — check at session start and before any upstream-related
+  work, so answers/decisions never sit stale: `gh api notifications`, plus
+  latest comments on tracked anomalyco/rune threads: **#6176** (profiler:
+  Android hook delivery, timeline export, build events), **#6123**
+  (pipeline-build stall), **PR #2360** (own-frame corners). The upstream
+  bot (`opencodejr`) confirms/reports fast and marks decision asks
+  `needs_decision` — surface those in your reply the same session. Add new
+  threads here when filing.
 
 ## Gotchas
 
