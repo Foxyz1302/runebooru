@@ -367,6 +367,14 @@ impl VideoSession {
         let _ = self.engine.set_volume(f64::from(self.volume));
     }
 
+    pub fn volume(&self) -> u8 {
+        self.volume
+    }
+
+    pub fn muted(&self) -> bool {
+        self.muted
+    }
+
     pub fn set_muted(&mut self, muted: bool) {
         self.muted = muted;
         let _ = self.engine.set_muted(muted);
@@ -442,10 +450,15 @@ impl VideoSession {
             .filter(|value| value.is_finite() && *value > 0.0)
     }
 
+    /// mpv's `paused-for-cache` FLAG: true only while playback (never a
+    /// user pause) waits on the demuxer cache. It must be read as
+    /// `bool` (`MPV_FORMAT_FLAG`): mpv rejects format-mismatched reads,
+    /// so an `i64` read errors and silently reports "not buffering"
+    /// forever. Streams set `cache-pause=yes`; local files run
+    /// `cache=no` and never report it.
     pub fn buffering(&self) -> bool {
         self.engine
-            .get_property::<i64>("paused-for-cache")
-            .map(|value| value != 0)
+            .get_property::<bool>("paused-for-cache")
             .unwrap_or(false)
     }
 
@@ -604,5 +617,63 @@ mod tests {
             "mpv reports the clip duration"
         );
         assert!(session.position().is_some(), "mpv reports a playhead");
+    }
+
+    #[test]
+    fn paused_for_cache_is_a_flag_and_volume_accessors_roundtrip() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/clip.mp4");
+        if !path.exists() {
+            return;
+        }
+        let waker: rune::Waker = std::sync::Arc::new(|| {});
+        let mut session = match VideoSession::open(
+            VideoSource::Path(path),
+            (640, 360),
+            100,
+            false,
+            false,
+            waker,
+            0,
+        ) {
+            Ok(session) => session,
+            Err(_) => return, // no libmpv on this host: the desktop gate runs it where installed
+        };
+        // Root-cause pin: mpv exposes `paused-for-cache` as a FLAG.
+        // Reading it as INT64 errors (mpv rejects format mismatches),
+        // which made `buffering()` silently false forever.
+        // The property exists only once mpv has the file open, so wait
+        // for the duration like real polling does.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline && session.duration().is_none() {
+            session.poll();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            session
+                .engine
+                .get_property::<bool>("paused-for-cache")
+                .is_ok(),
+            "the flag read succeeds"
+        );
+        assert!(
+            session.engine.get_property::<i64>("paused-for-cache").is_err(),
+            "the int64 read mpv rejects"
+        );
+        assert!(
+            !session.buffering(),
+            "local clip (cache=no) is never paused for cache"
+        );
+
+        session.set_volume(37);
+        assert_eq!(session.volume(), 37);
+        let loudness = session.engine.get_property::<f64>("volume").unwrap_or(0.0);
+        assert!((loudness - 37.0).abs() < 0.1, "engine volume applied: {loudness}");
+        session.set_muted(true);
+        assert!(session.muted());
+        assert_eq!(
+            session.engine.get_property::<bool>("mute").unwrap_or(false),
+            true,
+            "engine mute applied"
+        );
     }
 }

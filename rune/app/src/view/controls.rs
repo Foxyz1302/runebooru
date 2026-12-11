@@ -5,7 +5,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use rune::tok::{self, type_};
-use rune::{Color, Drag, El, Phase, TextStyle, Tx, col, el, row, text};
+use rune::{Color, Drag, El, Icon, Phase, TextStyle, Tx, col, el, icon, row, text};
 
 use crate::grid::tile::BadgeKind;
 use crate::state::Shell;
@@ -25,6 +25,51 @@ pub(crate) fn slider_control(
     theme: &tok::Theme,
     on_change: OnValue,
 ) -> El {
+    slider_control_sized(key, label, value, min, max, step, readout, theme, None, on_change)
+}
+
+/// [`slider_control`] at a fixed width instead of full width (compact
+/// sliders in dense rows, e.g. the video-controls volume slider).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compact_slider_control(
+    key: &str,
+    label: &str,
+    value: f32,
+    min: f32,
+    max: f32,
+    step: f32,
+    readout: &str,
+    theme: &tok::Theme,
+    width: f32,
+    on_change: OnValue,
+) -> El {
+    slider_control_sized(
+        key,
+        label,
+        value,
+        min,
+        max,
+        step,
+        readout,
+        theme,
+        Some(width),
+        on_change,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn slider_control_sized(
+    key: &str,
+    label: &str,
+    value: f32,
+    min: f32,
+    max: f32,
+    step: f32,
+    readout: &str,
+    theme: &tok::Theme,
+    width: Option<f32>,
+    on_change: OnValue,
+) -> El {
     let span = (max - min).max(f32::EPSILON);
     let fraction = ((value - min) / span).clamp(0.0, 1.0);
     let fill = fraction;
@@ -38,7 +83,7 @@ pub(crate) fn slider_control(
         on_change.clone(),
         on_change,
     );
-    el().key(key)
+    let slider = el().key(key)
         .cursor(rune::Cursor::Pointer)
         .role("slider")
         .label(label)
@@ -47,7 +92,6 @@ pub(crate) fn slider_control(
         .range_step(step as f64)
         .focusable(true)
         .keyboard_focus_only()
-        .w_full()
         .h(22.0)
         .items_center()
         .on_step(move |s: &mut Shell, delta: i32, _tx: &mut Tx| {
@@ -108,7 +152,11 @@ pub(crate) fn slider_control(
                         .fill(tok::accent(0, true)),
                 )
                 .child(el().grow(rest.max(0.0001)).h_full()),
-        )
+        );
+    match width {
+        Some(width) => slider.w(width),
+        None => slider.w_full(),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -356,6 +404,41 @@ pub(crate) fn icon_text_chip(
                         .color(ink)
                         .a11y_hidden(),
                 ),
+        )
+}
+
+static LOADER_RING: Icon = Icon {
+    name: "detail-loader-ring",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="2" fill="none"/>"#,
+};
+
+static LOADER_ARC: Icon = Icon {
+    name: "detail-loader-arc",
+    view: 16.0,
+    body: r#"<path d="M8 2A6 6 0 0 1 13.258 10.89" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none"/>"#,
+};
+
+/// The loading spinner: a faint ring with a rotating arc. The rotation
+/// is a `LoopSpec` on the icon leaf (Rune rotates icon leaves only);
+/// callers that mount it must keep the app pumping frames while it is
+/// up (see `detail_spinner_visible` + the buffering stall in poll).
+pub(crate) fn loading_spinner(color: Color) -> El {
+    el().key("detail-loading-spinner")
+        .size(16.0, 16.0)
+        .child(
+            icon(&LOADER_RING, 16.0)
+                .key("spinner-ring")
+                .absolute(0.0, 0.0)
+                .color(color)
+                .opacity(0.2),
+        )
+        .child(
+            icon(&LOADER_ARC, 16.0)
+                .key("spinner-arc")
+                .absolute(0.0, 0.0)
+                .color(color)
+                .looping(rune::LoopSpec::rotation(1.0).fps(24.0)),
         )
 }
 

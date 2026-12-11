@@ -9,19 +9,7 @@ use crate::detail::media::image_decoded_ok;
 use crate::detail::zoom::{Rect, Size};
 use crate::model::DownloadProgress;
 use crate::state::{Page, Shell, VideoState};
-use crate::view::controls::{icon_text, icons};
-
-static LOADER_RING: Icon = Icon {
-    name: "detail-loader-ring",
-    view: 16.0,
-    body: r#"<circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="2" fill="none"/>"#,
-};
-
-static LOADER_ARC: Icon = Icon {
-    name: "detail-loader-arc",
-    view: 16.0,
-    body: r#"<path d="M8 2A6 6 0 0 1 13.258 10.89" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none"/>"#,
-};
+use crate::view::controls::{icon_text, icons, loading_spinner};
 
 static FAILED_ICON: Icon = Icon {
     name: "detail-media-failed",
@@ -34,25 +22,6 @@ static DOWNLOAD_ICON: Icon = Icon {
     view: 16.0,
     body: r#"<path d="M8 2v7M5 6.2 8 9.2l3-3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M2.8 11.4v2.4h10.4v-2.4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none"/>"#,
 };
-
-fn loading_spinner(color: rune::Color) -> El {
-    el().key("detail-loading-spinner")
-        .size(16.0, 16.0)
-        .child(
-            icon(&LOADER_RING, 16.0)
-                .key("spinner-ring")
-                .absolute(0.0, 0.0)
-                .color(color)
-                .opacity(0.2),
-        )
-        .child(
-            icon(&LOADER_ARC, 16.0)
-                .key("spinner-arc")
-                .absolute(0.0, 0.0)
-                .color(color)
-                .looping(rune::LoopSpec::rotation(1.0).fps(24.0)),
-        )
-}
 
 pub(crate) fn detail_spinner_visible(shell: &Shell) -> bool {
     if shell.page != Page::Detail {

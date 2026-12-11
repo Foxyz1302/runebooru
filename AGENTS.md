@@ -78,7 +78,7 @@ Source-only repo for now; no releases yet.
 
 ## Commands
 
-- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (357; +9 `leaf-pasteboard`, +4 `leaf-ui`).
+- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (367; +9 `leaf-pasteboard`, +4 `leaf-ui`).
 - Compiler cache: `kache` via `rustc-wrapper` in `~/.cargo/config.toml`
   (machine-global, wrapper line only — do not run `kache init`: no fish
   shims, daemon, or auto-delete wanted). Content-addressed store with
@@ -216,6 +216,24 @@ Source-only repo for now; no releases yet.
   format follows the total: tenths under 60 s, whole-second `m:ss`
   (minutes past 59 as `mmm:ss`, unknown total included) at/above it,
   fixed per video once the total lands.
+  A buffering stall is mpv `paused-for-cache` under playing intent
+  (`buffering_stall` in `state/detail/video.rs`; user-paused cache fill
+  is not a stall, and local `cache=no` files never report it): poll
+  reads the flag every poll (50 ms ticks visible, 0.5 s otherwise,
+  vsync-paced while stalled via the app-poll pump), onset folds the
+  extrapolated shown position into the anchor so seek fill and digits
+  freeze with no snap-back, stall samples refresh only duration/cache,
+  and resume re-anchors then resyncs to mpv's playhead (hop ≤ onset
+  lag). The "Buffering…" chip (spinner icon + text, centred above the
+  seek track) is media state, not chrome: it mounts regardless of
+  chrome visibility, while the time label stays visible frozen.
+  The read must be `bool` (`MPV_FORMAT_FLAG`): mpv rejects the INT64
+  read with `PropertyFormat`, which silently disabled buffering
+  detection (and its freeze/cursor gates) until the video-round-2 fix.
+  The video-controls row carries a compact 80 pt volume slider after
+  the mute chip, through the same `set_video_volume` path as the
+  Settings slider (one persisted `video_volume`, applied live to the
+  session, unmutes when raised above 0).
 - Loading UI in detail is unobtrusive: poster preview at the contained rect, a
   small bottom-left status chip (`bytes · %` for downloads) and a hairline
   progress bar on the image's bottom edge — no centred dialog for loading.
@@ -425,7 +443,12 @@ Source-only repo for now; no releases yet.
   shifted chord keeps the plain direct link copy.
   `+`/`−` (=/_ too) step zoom ×1.25, `0` fits, F/M/L take the
   fullscreen/mute/loop chip paths (video, sheet-closed), Ctrl+F or `/`
-  focuses the search capsule. Precedence: settings modal first (Esc
+  focuses the search capsule. Detail arrows (`DetailArrow` in
+  `state/shortcuts.rs`, same text/settings/copy-menu guards): Left/Right
+  seek ∓10 s with the double-tap feedback pill on video posts (paused
+  included; behind the tags sheet they fall back to paging) and page
+  prev/next on images; Up/Down page prev/next on every detail post;
+  PgUp/PgDn/Home/End page/jump on all posts, unchanged. Precedence: settings modal first (Esc
   close), then the copy menu when open (Esc closes it before the detail
   stack; Android back lands here), then a focused text field keeps native
   edit/copy (Rune's editor consumes edit commands before the focused
@@ -511,6 +534,9 @@ Pending on-device checks, accumulated 2026-12-11:
 - Video/media regression after pin bump: fixture 4K60 landscape
   (baseline p50 17.6/p95 34.0) and capped vertical (16.7/25.3) re-measure;
   animated WebP playback; huge-panorama (>8192px) decode after fix.
+  Video round 2: stall a streamed video (Buffering chip with chrome
+  hidden, frozen seek/digits, no snap-back on resume); volume slider
+  drag audibility + persistence; touch-dragging the 80 pt slider.
 - Grid: real rotation anchor; tile fade-in cost at 120 Hz (toggle off
   comparison); dynamic zoom pinch feel on hi-res vs small images.
 - Shell: immersive system bars in detail, IME/search focus, bottom_ui.

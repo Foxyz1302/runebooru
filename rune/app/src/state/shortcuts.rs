@@ -8,7 +8,8 @@
 //! Escape and modal ownership: no shortcut fires while it is open. The
 //! existing bindings keep their order around these (`Escape` stack in
 //! detail: zoom reset, sheet close, detail close; grid `Escape` pops the
-//! search stack; arrows/Home/End/Page and Space keep their handlers).
+//! search stack; Home/End/Page and Space keep their handlers; detail
+//! arrows decide in [`DetailArrow`] below).
 //! Copy results report through the toast (`state::toast`) from
 //! leaf-pasteboard outcomes: the crate re-encodes decoded images to PNG
 //! itself, so the toast carries the exact delivered byte size when the
@@ -75,8 +76,9 @@ fn plain_char(key: &KeyEvent) -> Option<char> {
 }
 
 /// A detail-page shortcut decision. Existing detail bindings (Escaping
-/// the zoom/sheet/detail stack, arrows/Page/Home/End paging, Space
-/// play-pause) are not represented here; they keep their `on_key` arms.
+/// the zoom/sheet/detail stack, Page/Home/End paging, Space play-pause)
+/// are not represented here; they keep their `on_key` arms. Arrows have
+/// their own layer ([`DetailArrow`]) beside this one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DetailShortcut {
     Copy,
@@ -127,6 +129,45 @@ pub(crate) fn detail_shortcut(
         'f' if is_video && !sheet_open => Some(DetailShortcut::Fullscreen),
         'm' if is_video && !sheet_open => Some(DetailShortcut::Mute),
         'l' if is_video && !sheet_open => Some(DetailShortcut::Loop),
+        _ => None,
+    }
+}
+
+/// A detail arrow-key decision. On a video post Left/Right seek ∓10 s
+/// (the double-tap thirds path, feedback pill included); on an image
+/// Left/Right keep paging posts, and Up/Down page prev/next on every
+/// detail post. PgUp/PgDn/Home/End are not arrows and keep their
+/// page/first/last arms in `app::on_key` on all posts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DetailArrow {
+    SeekBack10,
+    SeekForward10,
+    PrevPost,
+    NextPost,
+}
+
+/// Decide a detail arrow key. Precedence mirrors [`detail_shortcut`]:
+/// a focused text field, the settings modal or the copy menu own the
+/// keyboard and decide nothing here. Seek is gated to video posts
+/// with the tags sheet closed (the sheet covers the video controls,
+/// like `F`/`M`/`L`); behind the sheet Left/Right fall back to paging,
+/// as they always did. Up/Down paging is not sheet-gated.
+pub(crate) fn detail_arrow(
+    key: &KeyEvent,
+    text_focused: bool,
+    settings_open: bool,
+    copy_menu_open: bool,
+    sheet_open: bool,
+    is_video: bool,
+) -> Option<DetailArrow> {
+    if text_focused || settings_open || copy_menu_open {
+        return None;
+    }
+    match key.key {
+        Key::Left if is_video && !sheet_open => Some(DetailArrow::SeekBack10),
+        Key::Right if is_video && !sheet_open => Some(DetailArrow::SeekForward10),
+        Key::Left | Key::Up => Some(DetailArrow::PrevPost),
+        Key::Right | Key::Down => Some(DetailArrow::NextPost),
         _ => None,
     }
 }
@@ -760,6 +801,35 @@ impl Shell {
             .is_some_and(|post| post.is_video())
     }
 
+    /// Apply a decided detail arrow. Always consumed: the decision
+    /// already applied the precedence guards, so `app::on_key` must
+    /// not fall through to its old paging arms for an undecided arrow.
+    pub(crate) fn apply_detail_arrow(&mut self, action: DetailArrow, tx: &mut Tx) -> bool {
+        match action {
+            DetailArrow::SeekBack10 => self.seek_video_with_feedback(-10.0, tx.clock()),
+            DetailArrow::SeekForward10 => self.seek_video_with_feedback(10.0, tx.clock()),
+            DetailArrow::PrevPost => self.step_detail(-1),
+            DetailArrow::NextPost => self.step_detail(1),
+        }
+        true
+    }
+
+    /// The decided detail arrow for `key` in the current state.
+    pub(crate) fn detail_arrow_for(
+        &self,
+        key: &KeyEvent,
+        text_focused: bool,
+    ) -> Option<DetailArrow> {
+        detail_arrow(
+            key,
+            text_focused,
+            self.settings.open,
+            self.detail.copy_menu.is_some(),
+            self.detail.sheet,
+            self.current_post_is_video(),
+        )
+    }
+
     /// The decided detail shortcut for `key` in the current state.
     pub(crate) fn detail_shortcut_for(&self, key: &KeyEvent, text_focused: bool) -> Option<DetailShortcut> {
         detail_shortcut(
@@ -1141,6 +1211,177 @@ mod tests {
             KeyEvent { key: Key::Right, mods: Mods::default() },
         ] {
             assert_eq!(decide(&key, false, false, false, true), None, "{key:?}");
+        }
+    }
+
+    fn arrow_event(key: Key) -> KeyEvent {
+        KeyEvent {
+            key,
+            mods: Mods::default(),
+        }
+    }
+
+    #[test]
+    fn detail_arrow_decisions_by_kind_sheet_and_guards() {
+        let decide = |key: Key, text: bool, settings: bool, menu: bool, sheet: bool, video: bool| {
+            detail_arrow(
+                &arrow_event(key),
+                text,
+                settings,
+                menu,
+                sheet,
+                video,
+            )
+        };
+        // Video: Left/Right seek, Up/Down page.
+        assert_eq!(
+            decide(Key::Left, false, false, false, false, true),
+            Some(DetailArrow::SeekBack10)
+        );
+        assert_eq!(
+            decide(Key::Right, false, false, false, false, true),
+            Some(DetailArrow::SeekForward10)
+        );
+        assert_eq!(
+            decide(Key::Up, false, false, false, false, true),
+            Some(DetailArrow::PrevPost)
+        );
+        assert_eq!(
+            decide(Key::Down, false, false, false, false, true),
+            Some(DetailArrow::NextPost)
+        );
+        // Image: all four arrows page, Left/Right exactly as before.
+        assert_eq!(
+            decide(Key::Left, false, false, false, false, false),
+            Some(DetailArrow::PrevPost)
+        );
+        assert_eq!(
+            decide(Key::Right, false, false, false, false, false),
+            Some(DetailArrow::NextPost)
+        );
+        assert_eq!(
+            decide(Key::Up, false, false, false, false, false),
+            Some(DetailArrow::PrevPost)
+        );
+        assert_eq!(
+            decide(Key::Down, false, false, false, false, false),
+            Some(DetailArrow::NextPost)
+        );
+        // Sheet open: seek falls back to paging on video (the sheet
+        // covers the controls, like F/M/L); Up/Down paging unchanged.
+        assert_eq!(
+            decide(Key::Left, false, false, false, true, true),
+            Some(DetailArrow::PrevPost)
+        );
+        assert_eq!(
+            decide(Key::Right, false, false, false, true, true),
+            Some(DetailArrow::NextPost)
+        );
+        assert_eq!(
+            decide(Key::Down, false, false, false, true, true),
+            Some(DetailArrow::NextPost)
+        );
+        // Guards own every arrow: text focus, settings, copy menu.
+        for key in [Key::Left, Key::Right, Key::Up, Key::Down] {
+            assert_eq!(decide(key.clone(), true, false, false, false, true), None, "{key:?} text");
+            assert_eq!(decide(key.clone(), false, true, false, false, true), None, "{key:?} settings");
+            assert_eq!(decide(key.clone(), false, false, true, false, true), None, "{key:?} menu");
+            assert_eq!(decide(key.clone(), true, false, false, false, false), None, "{key:?} image text");
+        }
+        // Non-arrows are not this layer: PgUp/PgDn/Home/End keep their arms.
+        for key in [Key::PageUp, Key::PageDown, Key::Home, Key::End] {
+            assert_eq!(decide(key.clone(), false, false, false, false, true), None, "{key:?}");
+            assert_eq!(decide(key.clone(), false, false, false, false, false), None, "{key:?} image");
+        }
+    }
+
+    #[test]
+    fn arrows_seek_on_video_posts_and_page_with_up_down() {
+        let env = TestEnv::new("arrows-video");
+        let mut shell = env.shell_with_posts(20);
+        let (index, _url) = video_index(&shell);
+        shell.detail.width = 1280.0;
+        shell.detail.height = 800.0;
+        shell.open_detail(index);
+        let id = shell.current_detail_id().expect("current post");
+        shell.detail.video_request = Some((id, 3));
+        shell.detail.video_state = crate::state::VideoState::Paused;
+        let mut rt = runtime(shell);
+        assert_eq!(rt.state.detail.index, index);
+
+        // Left/Right seek with the double-tap feedback pill; no paging.
+        rt.key(arrow_event(Key::Left));
+        frame(&mut rt, 3);
+        assert_eq!(rt.state.detail.index, index, "Left on video seeks, never pages");
+        assert_eq!(rt.state.detail_feedback_kind_code(), Some(0), "-10s pill");
+        rt.key(arrow_event(Key::Right));
+        frame(&mut rt, 3);
+        assert_eq!(rt.state.detail.index, index);
+        assert_eq!(rt.state.detail_feedback_kind_code(), Some(1), "+10s pill");
+
+        // Up/Down page on video too.
+        rt.key(arrow_event(Key::Down));
+        frame(&mut rt, 40);
+        assert_eq!(rt.state.detail.index, index + 1, "Down pages to the next post");
+        rt.key(arrow_event(Key::Up));
+        frame(&mut rt, 40);
+        assert_eq!(rt.state.detail.index, index, "Up pages back");
+
+        // PgDn keeps paging on video (unchanged everywhere).
+        rt.key(arrow_event(Key::PageDown));
+        frame(&mut rt, 40);
+        assert_eq!(rt.state.detail.index, index + 1, "PgDn still pages on video");
+    }
+
+    #[test]
+    fn arrows_page_on_images_and_settings_owns_them() {
+        let env = TestEnv::new("arrows-image");
+        let mut shell = env.shell_with_posts(20);
+        let index = {
+            let tiles = shell.grid.tiles.borrow();
+            tiles
+                .iter()
+                .enumerate()
+                .find(|(index, tile)| *index > 0 && !tile.video)
+                .map(|(index, _)| index)
+                .expect("fixture image past the first post")
+        };
+        shell.detail.width = 1280.0;
+        shell.detail.height = 800.0;
+        shell.open_detail(index);
+        let mut rt = runtime(shell);
+
+        rt.key(arrow_event(Key::Left));
+        frame(&mut rt, 40);
+        assert_eq!(rt.state.detail.index, index - 1, "Left pages on images");
+        rt.key(arrow_event(Key::Right));
+        frame(&mut rt, 40);
+        assert_eq!(rt.state.detail.index, index, "Right pages on images");
+        rt.key(arrow_event(Key::Down));
+        frame(&mut rt, 40);
+        assert_eq!(rt.state.detail.index, index + 1, "Down pages on images");
+        rt.key(arrow_event(Key::Up));
+        frame(&mut rt, 40);
+        assert_eq!(rt.state.detail.index, index, "Up pages on images");
+
+        // While settings is open, arrows are inert in detail: no seek
+        // feedback, no paging behind the modal.
+        let env = TestEnv::new("arrows-settings-guard");
+        let mut shell = env.shell_with_posts(20);
+        let (index, _url) = video_index(&shell);
+        shell.detail.width = 1280.0;
+        shell.detail.height = 800.0;
+        shell.open_detail(index);
+        let id = shell.current_detail_id().expect("current post");
+        shell.detail.video_request = Some((id, 3));
+        shell.detail.video_state = crate::state::VideoState::Paused;
+        shell.settings.open = true;
+        let mut rt = runtime(shell);
+        for key in [Key::Left, Key::Right, Key::Down] {
+            rt.key(arrow_event(key.clone()));
+            frame(&mut rt, 3);
+            assert_eq!(rt.state.detail.index, index, "{key:?} inert behind settings");
+            assert_eq!(rt.state.detail_feedback_kind_code(), None, "{key:?} no seek pill");
         }
     }
 
