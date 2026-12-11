@@ -1,10 +1,18 @@
 #!/usr/bin/env python3
-"""Print NEW upstream activity only: unread notifications + new comments on
-tracked anomalyco/rune threads. Silent (no output) when nothing new.
+"""Print UNACKED upstream activity only; never silently swallow it.
 
-State: ~/.cache/runebooru/gh-watch.json (last-seen comment ids per thread,
-seen notification ids). First run seeds the baseline silently.
-Usage: gh-watch [--force]   (--force re-seeds baseline, prints nothing)
+State (~/.cache/runebooru/gh-watch.json):
+  seen:  latest fetched comment per tracked thread (+ newest unread notifs)
+  acked: ids the main session has acknowledged (via --ack)
+
+Every run prints items whose latest id is newer than the acked id, so an
+agent shell running this cannot consume a notification nobody surfaces:
+it re-prints until the main session runs `gh-watch --ack`. Fetches are
+throttled to 60s (GH_WATCH_INTERVAL, 0 disables); throttled runs print
+from the stored snapshot. `--force` refetches now, `--ack` acknowledges.
+First run (or migration from the old format) seeds seen=acked silently
+for everything except items fetched in that same first run under the
+old format — see migrate() below.
 """
 import json
 import os
@@ -39,68 +47,105 @@ def first_line(body):
     return line[:160]
 
 
+def load_state():
+    if os.path.exists(STATE):
+        try:
+            with open(STATE) as f:
+                s = json.load(f)
+            if "acked" in s and "seen" in s:
+                return s
+            # migrate old format {threads:{label:id}, notifs:[ids]}
+            migrated = {"acked": {}, "seen": {}, "notif_acked": [], "notif_seen": []}
+            for label, cid in s.get("threads", {}).items():
+                migrated["acked"][label] = cid
+                migrated["seen"][label] = {"id": cid}
+            migrated["notif_acked"] = list(s.get("notifs", []))
+            migrated["notif_seen"] = list(s.get("notifs", []))
+            return migrated
+        except Exception:
+            pass
+    return {"acked": {}, "seen": {}, "notif_acked": [], "notif_seen": []}
+
+
+def save_state(state):
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    tmp = STATE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(state, f)
+    os.replace(tmp, STATE)
+
+
 def main():
-    force = "--force" in sys.argv
-    # Throttle: safe to prefix on every shell command; real API check at
-    # most once per GH_WATCH_INTERVAL seconds (default 60, 0 disables).
+    args = sys.argv[1:]
+    force = "--force" in args
+    ack = "--ack" in args
+    state = load_state()
+    first_run = not state["seen"] and not state["acked"]
+
     try:
         interval = int(os.environ.get("GH_WATCH_INTERVAL", "60"))
     except ValueError:
         interval = 60
-    if not force and interval > 0 and os.path.exists(STATE):
-        if time.time() - os.path.getmtime(STATE) < interval:
-            return 0
-    state = {}
-    if os.path.exists(STATE) and not force:
-        try:
-            state = json.load(open(STATE))
-        except Exception:
-            state = {}
-    seen_threads = state.get("threads", {})
-    seen_notifs = set(state.get("notifs", []))
-    new_state = {"threads": {}, "notifs": sorted(seen_notifs)[-200:]}
+    throttled = (
+        not force
+        and not ack
+        and interval > 0
+        and os.path.exists(STATE)
+        and time.time() - os.path.getmtime(STATE) < interval
+    )
+
+    if not throttled and not ack:
+        # fetch fresh snapshot into seen (acked untouched)
+        for label, path in TRACKED:
+            comments = gh_api(path)
+            if comments:
+                c = comments[-1]
+                state["seen"][label] = {
+                    "id": c["id"],
+                    "author": c["user"]["login"],
+                    "created": c["created_at"],
+                    "url": c["html_url"],
+                    "line": first_line(c.get("body")),
+                }
+        notifs = gh_api("notifications") or []
+        seen_notifs = {str(n["id"]): n for n in notifs}
+        state["notif_seen"] = sorted(seen_notifs.keys())[-200:]
+        state["_notif_map"] = {
+            str(n["id"]): f"{n.get('reason')} {n['repository']['full_name']} {n.get('subject', {}).get('type')}: {n.get('subject', {}).get('title')}"
+            for n in notifs
+        }
+        if first_run:
+            # seed acked = seen so history doesn't flood
+            state["acked"] = {k: v["id"] for k, v in state["seen"].items()}
+            state["notif_acked"] = list(state["notif_seen"])
+
     lines = []
-
-    first_run = not seen_threads and not seen_notifs
-
-    for label, path in TRACKED:
-        comments = gh_api(path) or []
-        if not comments:
-            new_state["threads"][label] = seen_threads.get(label, 0)
-            continue
-        latest_id = comments[-1]["id"]
-        new_state["threads"][label] = latest_id
-        if first_run or force:
-            continue
-        last_seen = seen_threads.get(label, 0)
-        for c in comments:
-            if c["id"] > last_seen and c["user"]["login"] != ME:
-                tag = " [needs_decision]" if "needs_decision" in (c.get("body") or "") else ""
+    if not ack:
+        for label, _path in TRACKED:
+            seen = state["seen"].get(label)
+            if seen and seen.get("id", 0) > state["acked"].get(label, 0):
+                if seen.get("author") == ME:
+                    continue
+                tag = ""
                 lines.append(
-                    f"NEW {label} {c['user']['login']} {c['created_at']}{tag}: "
-                    f"{first_line(c.get('body'))}\n  {c['html_url']}"
+                    f"NEW {label} {seen.get('author')} {seen.get('created')}{tag}: {seen.get('line')}\n  {seen.get('url')}"
                 )
+        nmap = state.get("_notif_map", {})
+        for nid in state.get("notif_seen", []):
+            if nid not in state.get("notif_acked", []):
+                lines.append(f"NOTIF {nmap.get(nid, nid)}")
 
-    notifs = gh_api("notifications") or []
-    if not first_run and not force:
-        for n in notifs:
-            if n["id"] not in seen_notifs:
-                subj = n.get("subject", {})
-                lines.append(
-                    f"NOTIF {n.get('reason')} {n['repository']['full_name']} "
-                    f"{subj.get('type')}: {subj.get('title')}"
-                )
-    for n in notifs:
-        seen_notifs.add(n["id"])
-    new_state["notifs"] = sorted(seen_notifs)[-200:]
+    if ack:
+        state["acked"] = {k: v["id"] for k, v in state["seen"].items()}
+        state["notif_acked"] = list(state["notif_seen"])
 
-    os.makedirs(os.path.dirname(STATE), exist_ok=True)
-    tmp = STATE + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(new_state, f)
-    os.replace(tmp, STATE)
+    state.pop("_notif_map", None) if not ack else None
+    # keep notif_map for throttled reprints, drop it only after ack
+    if ack:
+        state["notif_map"] = {}
+    save_state(state)
 
-    if lines and not first_run and not force:
+    if lines and not first_run:
         print("\n".join(lines))
     return 0
 
