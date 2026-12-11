@@ -109,3 +109,44 @@ many-tag phase harness, the animated-band gate harness, and the
 GPU/CPU — never Adreno evidence. On Android the embed host delivers none of
 these hooks at the current pin, so the phone still needs the HUD poll
 sampler + Perfetto (see `AGENTS.md` phone backlog).
+
+## 6. Phone-geometry profile (508x1130 @2.4, desktop GPU)
+
+Same collectors at the owner's phone geometry (508x1130 pt, scale 2.4).
+Tile width comes from the sandbox config's `waterfall_tile_width`
+(420 = 2 cols, 160 = 3 cols at 508 pt); the drag script additionally
+needs `"drag_scroll": true` there. Scenarios: `profile-phone-grid.json`
+(wheel fling, dy -300 x30), `profile-phone-grid-slowwheel.json` (dy -20
+x30), `profile-phone-grid-drag.json` (slow mouse drag, needs drag_scroll),
+`profile-phone-settings.json` (settings panel wheel; launch with
+`--settings`), `profile-phone-sheet.json` (fixture-tags sheet — at phone
+geometry the fixture sheet content fits, so this is a no-scroll control;
+the 60-chip staging is `phone_sheet_harness` below).
+
+```sh
+export LEAFBOORU_PROFILE_DIR=/tmp/opencode/phoneprof-sandbox
+mkdir -p $LEAFBOORU_PROFILE_DIR/config/leafbooru
+# write config.json with waterfall_tile_width 420 (or 160) [+ drag_scroll:true
+# for the drag script]; source "fixture", defaults otherwise.
+export RUNE_FRAME_LOG=/tmp/opencode/phoneprof-out/tw420-wheel-rune.jsonl
+export LEAFBOORU_PROFILE_JSONL=/tmp/opencode/phoneprof-out/tw420-wheel-app.jsonl
+cargo run --release --manifest-path rune/Cargo.toml -p rune-leafbooru \
+  --features profile -- \
+  --script rune/scripts/profile-phone-grid.json \
+  --tree /tmp/opencode/phoneprof-out/tw420-wheel-tree.json \
+  --size 508x1130 --scale 2.4 --realtime --at mark:profile-phone-grid-end
+python3 rune/scripts/profile-phone-analyze.py tw420-wheel \
+  $LEAFBOORU_PROFILE_JSONL $RUNE_FRAME_LOG wheel
+# 60-chip sheet at phone geometry (HeadlessStepper GPU timestamps):
+cargo test --manifest-path rune/Cargo.toml --release -p rune-leafbooru \
+  --features profile phone_sheet_harness -- --ignored --nocapture
+```
+
+The analyzer slices by the 60 fps virtual timeline (seq == k): wheel-event
+frames (Rune rows with script events, first cluster only), the fling
+window, and stationary pre+tail; frames 0-9 (first-frame compiles) are
+excluded. Stage spans can overlap (commit is inclusive of view/layout/
+text; never sum them). `present` reads 0.000 on the offscreen sink.
+Desktop-GPU numbers at phone geometry: stage proportions transfer,
+absolutes are not Adreno evidence (see the `AGENTS.md` phone backlog
+entry for the measured table and the transform-translate verdict).
