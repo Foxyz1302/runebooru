@@ -74,6 +74,10 @@ pub struct StoredSettings {
     pub waterfall_tile_width: u32,
     /// Blurred tile thumbnails behind the tag/info chips (frosted glass).
     pub frosted_tags: bool,
+    /// Grid: a post's thumbnail fades in the first time it becomes ready
+    /// this search session instead of popping in. Old files keep the
+    /// default (`true`) through the container serde default.
+    pub thumb_fade: bool,
     /// Posts requested per search page (the Flutter `postsPerPage`): the UI
     /// only writes a `PAGE_SIZE_OPTIONS` value, but the file stores whatever
     /// it is given and shells normalize at the point of use. Old files
@@ -107,6 +111,7 @@ impl Default for StoredSettings {
             justified_row_height: 220,
             waterfall_tile_width: 280,
             frosted_tags: true,
+            thumb_fade: true,
             page_size: PAGE_SIZE,
         }
     }
@@ -388,6 +393,10 @@ mod tests {
             settings.edge_paging,
             "an old file keeps the current edge-paging default"
         );
+        assert!(
+            settings.thumb_fade,
+            "an old file keeps the thumb-fade default"
+        );
         assert_eq!(
             settings.page_size, 20,
             "an old file without page_size keeps the pre-setting page size"
@@ -460,6 +469,19 @@ mod tests {
         let loaded = load_settings_from(&path);
         assert_eq!(loaded, settings);
         assert!(!loaded.edge_paging);
+    }
+
+    #[test]
+    fn thumb_fade_round_trips_and_defaults_on() {
+        assert!(StoredSettings::default().thumb_fade);
+
+        let path = temp_path();
+        let mut settings = StoredSettings::default();
+        settings.thumb_fade = false;
+        save_settings_to(&path, &settings).unwrap();
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded, settings);
+        assert!(!loaded.thumb_fade);
     }
 
     #[test]

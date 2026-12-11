@@ -338,6 +338,13 @@ pub(crate) fn settings_panel(
             theme,
             |s| s.toggle_bottom_ui(),
         ))
+        .child(toggle(
+            "thumb-fade-toggle",
+            "fade in thumbnails",
+            settings.thumb_fade,
+            theme,
+            |s| s.toggle_thumb_fade(),
+        ))
         .child(slider_row(
             "neighbor preload",
             format!("{} posts", settings.preload_neighbors),
@@ -587,6 +594,7 @@ mod tests {
             "page-size-slider",
             "drag-toggle",
             "edge-paging-toggle",
+            "thumb-fade-toggle",
             "volume-slider",
             "video-mute",
             "video-loop",
@@ -614,6 +622,7 @@ mod tests {
             "drag-toggle",
             "edge-paging-toggle",
             "bottom-ui-toggle",
+            "thumb-fade-toggle",
             "preload-slider",
             "large-gate-slider",
             "volume-slider",

@@ -139,6 +139,7 @@ impl Shell {
             Err(_) => (String::new(), GridMode::Waterfall, GridSpec::default()),
         };
         let drag_scroll = settings::settings_drag_scroll(&model);
+        let thumb_fade = settings::settings_thumb_fade(&model);
         let query_edit = TextEdit::new(&query);
         Self {
             model,
@@ -146,7 +147,7 @@ impl Shell {
             page: Page::Grid,
             query: query_edit,
             search_stack: Vec::new(),
-            grid: GridState::new(spec, mode, query, drag_scroll),
+            grid: GridState::new(spec, mode, query, drag_scroll, thumb_fade),
             detail: DetailState::default(),
             settings: SettingsState::default(),
             tasks: Tasks::default(),
