@@ -162,12 +162,6 @@ pub(crate) struct DetailState {
     /// against [`Shell::video_cursor_should_hide`] so transitions apply
     /// exactly once.
     pub(crate) cursor_hidden: bool,
-    /// Transient video double-tap feedback: kind and the `Tx::clock` time
-    /// it was shown. Cleared by poll after the feedback window.
-    pub(crate) feedback: Option<(DetailFeedback, f64)>,
-    /// Monotonic counter bumped per feedback show so repeated double-taps
-    /// remount the feedback element and replay its entrance.
-    pub(crate) feedback_seq: u64,
     /// Preformatted 1 Hz video stats line for the debug HUD.
     pub(crate) video_stats: String,
     /// Video fullscreen toggle (Android: orientation lock; desktop: window
@@ -234,8 +228,6 @@ impl Default for DetailState {
             chrome_tap_suppressed: false,
             hover_last: [-1.0e9, -1.0e9],
             cursor_hidden: false,
-            feedback: None,
-            feedback_seq: 0,
             video_stats: String::new(),
             video_fullscreen: false,
             sheet: false,
@@ -280,7 +272,7 @@ impl Shell {
         self.detail.chrome_visible = true;
         self.detail.chrome_deadline = None;
         self.detail.chrome_tap_suppressed = false;
-        self.detail.feedback = None;
+        self.clear_feedback_toast();
         self.refresh_detail_ambient();
         crate::detail::video::set_system_immersive(true);
     }

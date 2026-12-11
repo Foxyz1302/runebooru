@@ -118,5 +118,14 @@ pub(crate) fn detail_view(shell: &Shell, cx: &mut Cx<Shell>, theme: &tok::Theme)
     {
         root = root.child(sheet);
     }
+    // Text toasts paint last, above the sheet, so copy feedback stays
+    // visible while the tags sheet is open.
+    let content_width = (shell.detail.width - left - right).max(1.0);
+    let content_height = (shell.detail.height - top - bottom).max(1.0);
+    if let Some(toast) =
+        super::controls::toast_pill(shell, theme, left, top + (content_height - 100.0).max(0.0), content_width)
+    {
+        root = root.child(toast);
+    }
     root
 }

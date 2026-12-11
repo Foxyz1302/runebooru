@@ -1100,13 +1100,13 @@ mod tests {
             Some(3),
             "paused + middle double-tap shows play feedback"
         );
-        let key = format!("detail-feedback-{}", rt.state.detail.feedback_seq);
+        let key = format!("detail-feedback-{}", rt.state.toast_seq());
         assert!(rt.find(&key).is_some(), "feedback pill is mounted: {key}");
-        let seq = rt.state.detail.feedback_seq;
+        let seq = rt.state.toast_seq();
 
         frame(&mut rt, 80);
         assert!(
-            rt.state.detail.feedback.is_none(),
+            rt.state.ui.toast.is_none(),
             "the feedback pill expires"
         );
         assert!(rt.find(&key).is_none(), "the feedback pill unmounts");
@@ -1116,7 +1116,7 @@ mod tests {
         double_tap(&mut rt, 200.0, 400.0);
         assert_eq!(rt.state.detail_feedback_kind_code(), Some(0));
         assert!(
-            rt.state.detail.feedback_seq > seq,
+            rt.state.toast_seq() > seq,
             "a repeated double-tap retriggers the feedback"
         );
         assert!(!rt.state.detail.chrome_visible);

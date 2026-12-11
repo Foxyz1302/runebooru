@@ -396,6 +396,16 @@ pub fn view(shell: &Shell, cx: &mut Cx<Shell>) -> El {
     if let Some(panel) = settings_panel(shell, &theme, [top, right, bottom, left]) {
         root = root.child(panel);
     }
+    // Text toasts (copy link feedback) paint last on the grid too. The row
+    // is relative to the root's padding box: full padding width, lifted
+    // clear of the bottom edge (and of the docked capsule under
+    // `bottom_ui`).
+    let win_h = cx.window_size().1;
+    let pad_w = (window_width - left - right).max(1.0);
+    let pad_h = (win_h - root_top - root_bottom).max(1.0);
+    if let Some(toast) = controls::toast_pill(shell, &theme, 0.0, (pad_h - 100.0).max(0.0), pad_w) {
+        root = root.child(toast);
+    }
     if env::frame_log() {
         eprintln!(
             "view {:.3} ms grid",

@@ -191,7 +191,7 @@ impl Shell {
         self.detail.chrome_toggle_at = None;
         self.detail.chrome_toggle_fired = None;
         self.detail.chrome_tap_suppressed = false;
-        self.detail.feedback = None;
+        self.clear_feedback_toast();
         self.clear_time_digit_rolls();
         self.detail.video_stats.clear();
         if self.detail.video_fullscreen {
@@ -462,25 +462,15 @@ impl Shell {
     /// x over `width`, when a seek/pause action applies (playing, paused
     /// or ended; opening/failed/idle show nothing). The zone split matches
     /// the input handler's thirds. `now` is a `Tx::clock` timestamp
-    /// (poll's epoch); the sequence bumps so a repeated double-tap
-    /// remounts and replays the entrance.
+    /// (poll's epoch); the toast sequence bumps so a repeated double-tap
+    /// remounts and replays the entrance. The pill itself is a kind-coded
+    /// toast (see `state::toast`); poll expires it after the feedback
+    /// window.
     pub(crate) fn show_video_double_tap_feedback(&mut self, x: f32, width: f32, now: f64) {
         let Some(kind) = self.detail_feedback_for_double_tap(x, width) else {
             return;
         };
-        self.detail.feedback_seq = self.detail.feedback_seq.wrapping_add(1);
-        self.detail.feedback = Some((kind, now));
-    }
-
-    /// 0 = back 10s, 1 = forward 10s, 2 = pause, 3 = play, for the view's
-    /// icon/label mapping (the feedback enum itself stays state-private).
-    pub(crate) fn detail_feedback_kind_code(&self) -> Option<u8> {
-        self.detail.feedback.map(|(kind, _)| match kind {
-            DetailFeedback::Back10 => 0,
-            DetailFeedback::Forward10 => 1,
-            DetailFeedback::Pause => 2,
-            DetailFeedback::Play => 3,
-        })
+        self.show_toast("", None, Some(kind), DETAIL_FEEDBACK_SECS, now);
     }
 
     fn detail_feedback_for_double_tap(
@@ -857,21 +847,9 @@ impl Shell {
                 );
             }
         }
-        // Expire the double-tap feedback pill on the poll clock; the
-        // clearing commit is marked animated below so its exit fade plays.
-        let mut feedback_expired = false;
-        if let Some((_, shown_at)) = self.detail.feedback {
-            let expiry = shown_at + DETAIL_FEEDBACK_SECS;
-            if now >= expiry {
-                self.detail.feedback = None;
-                feedback_expired = true;
-                changed = true;
-            } else {
-                tx.wake_after(Duration::from_secs_f64(
-                    (expiry - now).clamp(0.01, DETAIL_FEEDBACK_SECS),
-                ));
-            }
-        }
+        // The double-tap feedback pill expires in `poll_toast` (called
+        // from `poll` on both pages); its clearing commit is marked
+        // animated there so the exit fade plays.
         // Rolling time digits tick on the poll clock like the pager:
         // frame-paced wakes for the ~0.18 s bursts only.
         let rolls_animating = self.tick_time_digit_rolls(now);
@@ -1058,10 +1036,11 @@ impl Shell {
             tx.wake_after(due);
         }
         // A poll commit is unprompted, so mounts/unmounts land at once and
-        // the chrome/feedback fades would pop. When poll itself flipped
-        // chrome visibility or cleared the feedback pill, ask for an
-        // animated commit so the exit/enter transitions play.
-        if self.detail.chrome_visible != chrome_visible_before || feedback_expired {
+        // the chrome fade would pop. When poll itself flipped chrome
+        // visibility, ask for an animated commit so the exit/enter
+        // transitions play. (Toast expiry marks its own commit animated
+        // in `poll_toast`.)
+        if self.detail.chrome_visible != chrome_visible_before {
             tx.animated();
         }
         changed
