@@ -6,12 +6,12 @@ mod grid_keys;
 pub(crate) mod hud;
 mod search_stack;
 mod settings;
-mod shortcuts;
+pub(crate) mod shortcuts;
 pub(crate) mod tasks;
 mod toast;
 
 pub(crate) use search_stack::{ContentAnim, SearchFrame};
-pub(crate) use shortcuts::{DetailShortcut, GridShortcut, grid_shortcut};
+pub(crate) use shortcuts::{CopyMenuItem, DetailShortcut, GridShortcut, grid_shortcut};
 pub(crate) use leaf_ui::ToastState;
 
 use std::cell::Cell;
@@ -27,7 +27,8 @@ use hud::FrameStats;
 
 use detail::DetailState;
 pub(crate) use detail::{
-    DetailFeedback, DigitRoll, TimeLabelFormat, VideoState, format_time_pair, time_label_format,
+    CopyMenuState, DetailFeedback, DigitRoll, TimeLabelFormat, VideoState, format_time_pair,
+    time_label_format,
 };
 use grid::GridState;
 pub(crate) use settings::AuthPhase;

@@ -14,17 +14,50 @@
 //! itself, so the toast carries the exact delivered byte size when the
 //! encode path ran, and omits it (never estimates) on Rune's fallback
 //! path where the size is unknowable here.
+//!
+//! The detail copy menu: plain Ctrl/Cmd+C on a video and Ctrl/Cmd+Shift+C
+//! on either kind open it instead of copying directly (plain Ctrl+C on an
+//! image and on the grid keep their direct copies). Rune's `KeyEvent`
+//! distinguishes the shifted chord: `is_command('c')` matches both forms
+//! ("check `mods.shift` for ⇧⌘ chords" — rune-edit `keys.rs`), and
+//! Ctrl+Shift+C is not an edit command, so it reaches `on_key` instead of
+//! a focused text field. While the menu is open it owns the keyboard and
+//! Escape closes it before the zoom/sheet/detail stack.
+
+use std::path::PathBuf;
 
 use leafbooru_core::models::Post;
-use rune::{Key, KeyEvent, Tx};
+use rune::{Image, Key, KeyEvent, Tx};
 
-use super::{Page, Shell};
+use super::{CopyMenuState, Page, Shell};
 
 /// Whether `key` is the platform copy command: Ctrl+C off macOS, Cmd+C on
 /// macOS (`KeyEvent::is_command` matches the `Key::Command` form Rune sends
-/// for command chords on every platform).
+/// for command chords on every platform). Matches the shifted chord too;
+/// use [`copy_chord`] to tell them apart.
 pub(crate) fn is_copy_command(key: &KeyEvent) -> bool {
     key.is_command('c')
+}
+
+/// Which copy chord `key` is, at the pin's `KeyEvent` (`rune-edit`): the
+/// letter arrives as `Key::Command('c')` for both forms and `mods.shift`
+/// carries the difference, so Ctrl+Shift+C is told apart from Ctrl+C by
+/// the shift flag alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CopyChord {
+    Plain,
+    Shifted,
+}
+
+pub(crate) fn copy_chord(key: &KeyEvent) -> Option<CopyChord> {
+    if !is_copy_command(key) {
+        return None;
+    }
+    Some(if key.mods.shift {
+        CopyChord::Shifted
+    } else {
+        CopyChord::Plain
+    })
 }
 
 /// The single character `key` types with no command modifiers held
@@ -47,6 +80,7 @@ fn plain_char(key: &KeyEvent) -> Option<char> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DetailShortcut {
     Copy,
+    CopyMenu,
     ToggleSheet,
     ZoomIn,
     ZoomOut,
@@ -59,20 +93,27 @@ pub(crate) enum DetailShortcut {
 /// Decide a detail shortcut. `Tab` (plain only) and `S` toggle the tags
 /// sheet; zoom and video keys (`F`/`M`/`L`) are video/media actions that
 /// stay off while the sheet covers the media; copy works in every detail
-/// state (its toast paints above the sheet). A text-focused or
-/// settings-open keyboard decides nothing.
+/// state (its toast paints above the sheet). Plain Ctrl/Cmd+C copies an
+/// image directly but opens the copy menu on a video; the shifted chord
+/// always opens the menu. A text-focused, settings-open or
+/// copy-menu-open keyboard decides nothing here (the menu's own keys are
+/// handled by `Shell::handle_copy_menu_key` before this decision).
 pub(crate) fn detail_shortcut(
     key: &KeyEvent,
     text_focused: bool,
     settings_open: bool,
     sheet_open: bool,
     is_video: bool,
+    copy_menu_open: bool,
 ) -> Option<DetailShortcut> {
-    if text_focused || settings_open {
+    if text_focused || settings_open || copy_menu_open {
         return None;
     }
-    if is_copy_command(key) {
-        return Some(DetailShortcut::Copy);
+    match copy_chord(key) {
+        Some(CopyChord::Shifted) => return Some(DetailShortcut::CopyMenu),
+        Some(CopyChord::Plain) if is_video => return Some(DetailShortcut::CopyMenu),
+        Some(CopyChord::Plain) => return Some(DetailShortcut::Copy),
+        None => {}
     }
     if matches!(key.key, Key::Tab) && !key.mods.shift && !key.mods.alt && !key.mods.cmd {
         return Some(DetailShortcut::ToggleSheet);
@@ -115,8 +156,194 @@ pub(crate) fn grid_shortcut(
     None
 }
 
+/// One copy-menu row's action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CopyAction {
+    /// Re-encode the decoded detail image to PNG and copy it.
+    ImagePng,
+    /// Copy the downloaded image file's original bytes.
+    OriginalFile,
+    /// Copy the downloaded video file's original bytes.
+    VideoFile,
+    /// Copy the current desktop video frame as PNG.
+    FramePng,
+    /// Copy the media file URL.
+    FileUrl,
+    /// Copy the source page (post) URL.
+    PostLink,
+    /// Copy the upstream source URL (`Post::source_url`).
+    SourceUrl,
+}
+
+/// One rendered copy-menu row. Platform/post-impossible rows are absent;
+/// not-ready rows are present but `enabled: false` with an honest hint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CopyMenuItem {
+    pub action: CopyAction,
+    pub label: &'static str,
+    pub icon: &'static str,
+    /// Right-aligned hint: the delivered format/size when knowable from
+    /// post metadata without producing bytes, else why a disabled row is
+    /// not ready (`loading` / `not downloaded` / `no frame yet`).
+    pub hint: Option<String>,
+    pub enabled: bool,
+}
+
+/// What the current post can copy right now, as the shell knows it without
+/// producing any bytes (decoded-image readiness, downloaded-file paths,
+/// the live desktop frame size).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CopyAvailability {
+    pub image_ready: bool,
+    pub image_path: Option<PathBuf>,
+    pub video_path: Option<PathBuf>,
+    /// Desktop only: the live session frame's size when its pixels are
+    /// readable (Android frames paint into a native surface; the row is
+    /// hidden there).
+    pub frame_size: Option<(u32, u32)>,
+}
+
+fn file_hint(post: &Post) -> Option<String> {
+    if let Some(size) = post.file_size {
+        return Some(crate::util::format::format_bytes(size));
+    }
+    post.extension
+        .as_deref()
+        .filter(|ext| !ext.is_empty())
+        .map(|ext| ext.to_ascii_uppercase())
+}
+
+/// The copy-menu rows for `post` given `availability`, on (`is_android`)
+/// or off it. Hidden rows (never dead): a missing URL/source, the
+/// original-file row on Android (the pasteboard plan there delivers
+/// stills only as a decoded PNG re-encode and video not at all, so no
+/// original-bytes form exists), the whole video-file row off desktop
+/// (Android plan is `Unsupported` for video), and the frame row on
+/// Android (frames are GPU surfaces with no CPU pixels). Not-ready rows
+/// (image still loading, original not downloaded, no frame yet) stay
+/// visible but disabled with their hint.
+pub(crate) fn copy_menu_items(
+    post: &Post,
+    availability: &CopyAvailability,
+    is_android: bool,
+) -> Vec<CopyMenuItem> {
+    use crate::view::controls::icons;
+    fn non_empty(url: &Option<String>) -> Option<&str> {
+        url.as_deref().filter(|url| !url.is_empty())
+    }
+    let mut items = Vec::new();
+    if post.is_video() {
+        // The pasteboard plan is `Unsupported` for video on Android (no
+        // video clipboard form there), so the row hides there; enablement
+        // off Android is the local download, not the plan.
+        let video_file_supported = leaf_pasteboard::plan_file_delivery(
+            is_android,
+            Some("video/mp4"),
+        ) != leaf_pasteboard::FilePlan::Unsupported;
+        if video_file_supported {
+            let enabled = availability.video_path.is_some();
+            items.push(CopyMenuItem {
+                action: CopyAction::VideoFile,
+                label: "Copy video file",
+                icon: icons::FILE_VIDEO,
+                hint: Some(if enabled {
+                    file_hint(post).unwrap_or_else(|| "video".to_owned())
+                } else {
+                    "not downloaded".to_owned()
+                }),
+                enabled,
+            });
+        }
+        if !is_android {
+            let enabled = availability.frame_size.is_some();
+            items.push(CopyMenuItem {
+                action: CopyAction::FramePng,
+                label: "Copy frame",
+                icon: icons::FRAME,
+                hint: Some(match availability.frame_size {
+                    Some((width, height)) => format!("{width}×{height} PNG"),
+                    None => "no frame yet".to_owned(),
+                }),
+                enabled,
+            });
+        }
+        if non_empty(&post.file_url).is_some() {
+            items.push(CopyMenuItem {
+                action: CopyAction::FileUrl,
+                label: "Copy file URL",
+                icon: icons::LINK,
+                hint: None,
+                enabled: true,
+            });
+        }
+    } else {
+        items.push(CopyMenuItem {
+            action: CopyAction::ImagePng,
+            label: "Copy image",
+            icon: icons::IMAGE,
+            hint: Some(if availability.image_ready {
+                "PNG".to_owned()
+            } else {
+                "loading".to_owned()
+            }),
+            enabled: availability.image_ready,
+        });
+        if !is_android {
+            let enabled = availability.image_path.is_some();
+            items.push(CopyMenuItem {
+                action: CopyAction::OriginalFile,
+                label: "Copy original file",
+                icon: icons::FILE_IMAGE,
+                hint: Some(if enabled {
+                    file_hint(post).unwrap_or_else(|| "original".to_owned())
+                } else {
+                    "not downloaded".to_owned()
+                }),
+                enabled,
+            });
+        }
+        if non_empty(&post.file_url).is_some() {
+            items.push(CopyMenuItem {
+                action: CopyAction::FileUrl,
+                label: "Copy image URL",
+                icon: icons::LINK,
+                hint: None,
+                enabled: true,
+            });
+        }
+    }
+    if non_empty(&post.post_url).is_some() {
+        items.push(CopyMenuItem {
+            action: CopyAction::PostLink,
+            label: "Copy post link",
+            icon: icons::EXTERNAL_LINK,
+            hint: None,
+            enabled: true,
+        });
+    }
+    if non_empty(&post.source_url).is_some() {
+        items.push(CopyMenuItem {
+            action: CopyAction::SourceUrl,
+            label: "Copy source URL",
+            icon: icons::LINK_2,
+            hint: None,
+            enabled: true,
+        });
+    }
+    items
+}
+
+/// The toast line for a copied original file, from a settled outcome only:
+/// `File copied`, plus the exact byte size when the crate held the bytes.
+fn file_copied_message(outcome: &leaf_pasteboard::CopyOutcome) -> String {
+    let mut text = "File copied".to_owned();
+    if let Some(bytes) = outcome.bytes {
+        text.push_str(&format!(" · {}", leaf_pasteboard::format_bytes(bytes)));
+    }
+    text
+}
+
 impl Shell {
-    /// Ctrl/Cmd+C in detail. Consumed (returns true) whenever detail shows
     /// a post: an image copies only when its full decoded `Image` is ready
     /// (a preview or a still-downloading post toasts "Still loading…"
     /// instead of silently copying a lesser tier); a video copies its file
@@ -132,8 +359,15 @@ impl Shell {
         if post.is_video() {
             return self.copy_link(&post, "Video link copied", tx);
         }
-        let image = self
-            .detail
+        self.copy_ready_image(&post, tx)
+    }
+
+    /// The current post's decoded image when it is ready at full tier (the
+    /// native full-res handle, else the stored detail decode): the only
+    /// tier a copy may use — previews and still-downloading posts never
+    /// copy silently.
+    fn ready_detail_image(&self, post: &Post) -> Option<Image> {
+        self.detail
             .full_image
             .as_ref()
             .filter(|(id, image)| *id == post.id && image.is_ready())
@@ -144,8 +378,14 @@ impl Shell {
                     .get(&post.id)
                     .filter(|image| image.is_ready())
                     .cloned()
-            });
-        let Some(image) = image else {
+            })
+    }
+
+    /// Copy the ready detail image as PNG re-encoded by leaf-pasteboard
+    /// (the direct Ctrl+C path and the menu's Copy image row). A
+    /// still-loading post toasts "Still loading…" instead of copying.
+    fn copy_ready_image(&mut self, post: &Post, tx: &mut Tx) -> bool {
+        let Some(image) = self.ready_detail_image(post) else {
             self.show_text_toast("Still loading…", tx.clock());
             return true;
         };
@@ -160,6 +400,257 @@ impl Shell {
                 s.show_text_toast(text, tx.clock());
             }),
         );
+        true
+    }
+
+    /// What the current post can copy right now (see [`CopyAvailability`]).
+    pub(crate) fn copy_availability(&self, post: &Post) -> CopyAvailability {
+        let id = post.id;
+        let frame_size = if post.is_video() {
+            self.detail
+                .video
+                .as_ref()
+                .filter(|(video_id, _)| *video_id == id)
+                .and_then(|(_, session)| {
+                    let (width, height) = session.pixels().size();
+                    (width > 0 && height > 0).then_some((width, height))
+                })
+        } else {
+            None
+        };
+        CopyAvailability {
+            image_ready: self.ready_detail_image(post).is_some(),
+            image_path: if post.is_video() {
+                None
+            } else {
+                match self.detail.paths.get(&id) {
+                    Some(Ok(path)) => Some(path.clone()),
+                    _ => None,
+                }
+            },
+            video_path: if post.is_video() {
+                self.detail.video_paths.get(&id).cloned()
+            } else {
+                None
+            },
+            frame_size,
+        }
+    }
+
+    /// The current post's menu items (platform = this build's target), or
+    /// `None` when detail shows no post.
+    pub(crate) fn current_copy_items(&self) -> Option<Vec<CopyMenuItem>> {
+        let post = self.model()?.post_at(self.detail.index)?;
+        let availability = self.copy_availability(&post);
+        Some(copy_menu_items(
+            &post,
+            &availability,
+            cfg!(target_os = "android"),
+        ))
+    }
+
+    /// Open the copy menu on the current post, selected on its first
+    /// enabled row. A post with nothing to copy at all toasts instead of
+    /// opening an empty card.
+    pub(crate) fn open_copy_menu(&mut self, tx: &mut Tx) -> bool {
+        let Some(items) = self.current_copy_items() else {
+            return false;
+        };
+        if items.is_empty() {
+            self.show_text_toast("Nothing to copy", tx.clock());
+            return true;
+        }
+        let selected = items
+            .iter()
+            .position(|item| item.enabled)
+            .unwrap_or(0);
+        self.detail.copy_menu = Some(CopyMenuState { selected });
+        self.detail.chrome_dirty = true;
+        true
+    }
+
+    /// Close the copy menu silently (Esc, scrim tap/click, selection).
+    pub(crate) fn close_copy_menu(&mut self) {
+        self.detail.copy_menu = None;
+    }
+
+    /// Run one menu row: close the menu, then copy through leaf-pasteboard
+    /// (or, for the desktop frame, its PNG encoder + a direct offer, the
+    /// same shape the crate uses internally) and toast the settled
+    /// outcome. Returns whether the action was consumed.
+    pub(crate) fn apply_copy_action(&mut self, action: CopyAction, tx: &mut Tx) -> bool {
+        let Some(post) = self
+            .model()
+            .and_then(|model| model.post_at(self.detail.index))
+        else {
+            self.close_copy_menu();
+            return false;
+        };
+        self.close_copy_menu();
+        match action {
+            CopyAction::ImagePng => self.copy_ready_image(&post, tx),
+            CopyAction::OriginalFile => {
+                let path = self.copy_availability(&post).image_path;
+                let fallback = self.ready_detail_image(&post);
+                self.copy_original_file(path, fallback, tx)
+            }
+            CopyAction::VideoFile => {
+                let path = self.copy_availability(&post).video_path;
+                self.copy_original_file(path, None, tx)
+            }
+            CopyAction::FramePng => self.copy_video_frame(&post, tx),
+            CopyAction::FileUrl => {
+                let success = if post.is_video() {
+                    "Video link copied"
+                } else {
+                    "Image link copied"
+                };
+                self.copy_url(post.file_url.as_deref(), success, tx)
+            }
+            CopyAction::PostLink => {
+                self.copy_url(post.post_url.as_deref(), "Post link copied", tx)
+            }
+            CopyAction::SourceUrl => {
+                self.copy_url(post.source_url.as_deref(), "Source link copied", tx)
+            }
+        }
+    }
+
+    /// Copy a downloaded file's original bytes (the menu is closed first by
+    /// the caller). A missing download toasts instead of guessing.
+    fn copy_original_file(
+        &mut self,
+        path: Option<PathBuf>,
+        fallback_image: Option<Image>,
+        tx: &mut Tx,
+    ) -> bool {
+        let Some(path) = path else {
+            self.show_text_toast("Not downloaded yet", tx.clock());
+            return true;
+        };
+        self.pasteboard.copy_file_bytes(
+            path,
+            fallback_image,
+            Box::new(move |s: &mut Shell, res, tx| {
+                let text = match res {
+                    Ok(outcome) => file_copied_message(&outcome),
+                    Err(_) => "Copy failed".to_owned(),
+                };
+                s.show_text_toast(text, tx.clock());
+            }),
+        );
+        true
+    }
+
+    /// Copy the current video frame as PNG. Desktop frames live in the
+    /// session's `Pixels` handle (`VideoSession::pixels` +
+    /// `Pixels::to_rgba`, worker backend), so the pixels are already on
+    /// the UI thread: encode them here and offer the exact byte count.
+    /// Android sessions paint into a native surface and their `Pixels`
+    /// stay empty, so this toasts instead — the menu hides the row there.
+    fn copy_video_frame(&mut self, post: &Post, tx: &mut Tx) -> bool {
+        let frame = self
+            .detail
+            .video
+            .as_ref()
+            .filter(|(id, _)| *id == post.id)
+            .and_then(|(_, session)| session.pixels().to_rgba());
+        let Some((width, height, rgba)) = frame else {
+            self.show_text_toast("No frame to copy", tx.clock());
+            return true;
+        };
+        let Ok(bytes) = leaf_pasteboard::encode_png_rgba(width, height, &rgba) else {
+            self.show_text_toast("Copy failed", tx.clock());
+            return true;
+        };
+        if bytes.len() > leaf_pasteboard::MAX_FORMAT_BYTES {
+            self.show_text_toast("Copy failed", tx.clock());
+            return true;
+        }
+        let outcome = leaf_pasteboard::CopyOutcome {
+            mime: Some("image/png"),
+            bytes: Some(bytes.len()),
+            width: Some(width),
+            height: Some(height),
+            delivery: leaf_pasteboard::Delivery::EncodedPng,
+        };
+        tx.copy_formats_then(
+            rune::ClipboardOffer::new().mime("image/png", bytes),
+            move |s: &mut Shell, res, tx| {
+                let text = match res {
+                    Ok(_) => leaf_pasteboard::image_copied_message(&outcome),
+                    Err(_) => "Copy failed".to_owned(),
+                };
+                s.show_text_toast(text, tx.clock());
+            },
+        );
+        true
+    }
+
+    /// The copy menu owns the keyboard while open (called from `on_key`
+    /// before every other detail key, settings' Escape above it excepted):
+    /// arrows move among enabled rows (wrapping), Enter/Space/digits 1–5
+    /// activate, Escape closes — and closes before the zoom/sheet/detail
+    /// stack, which is also the Android back route. Every other key is
+    /// inert. Always consumed while the menu is open.
+    pub(crate) fn handle_copy_menu_key(&mut self, key: &KeyEvent, tx: &mut Tx) -> bool {
+        let Some(items) = self.current_copy_items() else {
+            self.close_copy_menu();
+            return true;
+        };
+        let selected = self
+            .detail
+            .copy_menu
+            .map(|menu| menu.selected.min(items.len().saturating_sub(1)))
+            .unwrap_or(0);
+        let enabled_at = |index: usize| items.get(index).is_some_and(|item| item.enabled);
+        let step = |from: usize, delta: i32| -> usize {
+            if items.is_empty() {
+                return 0;
+            }
+            let len = items.len() as i32;
+            let mut next = (from as i32 + delta).rem_euclid(len) as usize;
+            while !enabled_at(next) {
+                next = (next as i32 + delta).rem_euclid(len) as usize;
+                if next == from {
+                    break;
+                }
+            }
+            next
+        };
+        match &key.key {
+            Key::Escape => {
+                self.close_copy_menu();
+            }
+            Key::Up => {
+                if let Some(menu) = &mut self.detail.copy_menu {
+                    menu.selected = step(selected, -1);
+                }
+            }
+            Key::Down => {
+                if let Some(menu) = &mut self.detail.copy_menu {
+                    menu.selected = step(selected, 1);
+                }
+            }
+            Key::Enter => {
+                if enabled_at(selected) {
+                    let _ = self.apply_copy_action(items[selected].action, tx);
+                }
+            }
+            _ if plain_char(key) == Some(' ') => {
+                if enabled_at(selected) {
+                    let _ = self.apply_copy_action(items[selected].action, tx);
+                }
+            }
+            _ => {
+                if let Some(digit) = plain_char(key).and_then(|ch| ch.to_digit(10)) {
+                    let index = digit.saturating_sub(1) as usize;
+                    if enabled_at(index) {
+                        let _ = self.apply_copy_action(items[index].action, tx);
+                    }
+                }
+            }
+        }
         true
     }
 
@@ -191,12 +682,16 @@ impl Shell {
     }
 
     fn copy_link(&mut self, post: &Post, success: &'static str, tx: &mut Tx) -> bool {
-        let Some(url) = post
-            .file_url
-            .clone()
-            .or_else(|| post.post_url.clone())
-            .filter(|url| !url.is_empty())
-        else {
+        let url = post.file_url.as_deref().filter(|url| !url.is_empty()).or_else(|| {
+            post.post_url.as_deref().filter(|url| !url.is_empty())
+        });
+        self.copy_url(url, success, tx)
+    }
+
+    /// Copy one exact URL as text (a menu link row). A missing URL toasts
+    /// instead of guessing another tier.
+    fn copy_url(&mut self, url: Option<&str>, success: &'static str, tx: &mut Tx) -> bool {
+        let Some(url) = url.filter(|url| !url.is_empty()).map(str::to_owned) else {
             self.show_text_toast("No link to copy", tx.clock());
             return true;
         };
@@ -218,6 +713,7 @@ impl Shell {
     pub(crate) fn apply_detail_shortcut(&mut self, action: DetailShortcut, tx: &mut Tx) -> bool {
         match action {
             DetailShortcut::Copy => self.copy_detail(tx),
+            DetailShortcut::CopyMenu => self.open_copy_menu(tx),
             DetailShortcut::ToggleSheet => {
                 self.detail.sheet = !self.detail.sheet;
                 true
@@ -272,6 +768,7 @@ impl Shell {
             self.settings.open,
             self.detail.sheet,
             self.current_post_is_video(),
+            self.detail.copy_menu.is_some(),
         )
     }
 }
@@ -299,6 +796,25 @@ mod tests {
                 ctrl: true,
                 ..Default::default()
             },
+        }
+    }
+
+    fn copy_shift_key() -> KeyEvent {
+        KeyEvent {
+            key: Key::Command('c'),
+            mods: Mods {
+                cmd: true,
+                ctrl: true,
+                shift: true,
+                ..Default::default()
+            },
+        }
+    }
+
+    fn esc_key() -> KeyEvent {
+        KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
         }
     }
 
@@ -417,16 +933,46 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_c_on_video_copies_file_link() {
-        let env = TestEnv::new("copy-video-link");
+    fn ctrl_c_on_video_opens_copy_menu_then_enter_copies_file_link() {
+        let env = TestEnv::new("copy-video-menu");
         let mut shell = env.shell_with_posts(20);
         let (index, url) = video_index(&shell);
         shell.open_detail(index);
+        // Freeze "streaming, no frame, not downloaded" (the fixture
+        // download otherwise outruns the assertion): no path, no live
+        // request, and a guard against poll restarting either.
+        let video_id = shell.current_detail_id().expect("current post");
+        shell.detail.video_paths.remove(&video_id);
+        shell.detail.video = None;
+        shell.detail.video_request = None;
+        shell.detail.video_state = crate::state::VideoState::Idle;
+        shell.detail.requests.insert(video_id, 999);
         let mut rt = runtime(shell);
 
+        // Plain Ctrl+C on a video asks first: the menu opens, nothing is
+        // copied yet.
         rt.key(copy_key());
         frame(&mut rt, 2);
-        let write = rt.take_copy_request().expect("Ctrl+C queues a text write");
+        assert!(rt.state.detail.copy_menu.is_some(), "Ctrl+C opens the copy menu on video");
+        assert!(rt.find("copy-menu").is_some(), "the menu card mounts");
+        assert!(
+            rt.take_copy_request().is_none(),
+            "opening the menu copies nothing"
+        );
+        // The streaming fixture video is not downloaded and has no live
+        // frame, so the first enabled row is the file URL: Enter copies
+        // exactly the old direct-copy link.
+        let items = rt.state.current_copy_items().expect("items");
+        let selected = rt.state.detail.copy_menu.expect("menu").selected;
+        assert_eq!(items[selected].action, CopyAction::FileUrl);
+
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        frame(&mut rt, 2);
+        assert!(rt.state.detail.copy_menu.is_none(), "selection closes the menu");
+        let write = rt.take_copy_request().expect("Enter queues a text write");
         assert_eq!(write.content().text(), url, "the copied text is the file link");
         let copy_id = write.id().expect("completion id");
         assert!(rt.complete_copy(copy_id, Ok(())));
@@ -523,7 +1069,7 @@ mod tests {
     #[test]
     fn detail_decisions_gate_on_focus_settings_sheet_and_video() {
         let decide = |key: &KeyEvent, text: bool, settings: bool, sheet: bool, video: bool| {
-            detail_shortcut(key, text, settings, sheet, video)
+            detail_shortcut(key, text, settings, sheet, video, false)
         };
         // Tab: plain only; Shift+Tab keeps native reverse navigation.
         let tab = KeyEvent {
@@ -542,9 +1088,29 @@ mod tests {
         assert_eq!(decide(&tab, false, true, false, false), None, "settings owns Tab");
         assert_eq!(decide(&copy_key(), true, false, false, false), None);
         assert_eq!(decide(&copy_key(), false, true, false, false), None);
-        // Copy works with the sheet open and on either media kind.
+        assert_eq!(decide(&copy_shift_key(), true, false, false, false), None);
+        assert_eq!(decide(&copy_shift_key(), false, true, false, false), None);
+        // Copy works with the sheet open; the chord + media kind route it:
+        // plain on an image copies directly, plain on a video and the
+        // shifted chord on either kind open the menu.
         assert_eq!(decide(&copy_key(), false, false, true, false), Some(DetailShortcut::Copy));
-        assert_eq!(decide(&copy_key(), false, false, false, true), Some(DetailShortcut::Copy));
+        assert_eq!(decide(&copy_key(), false, false, false, false), Some(DetailShortcut::Copy));
+        assert_eq!(decide(&copy_key(), false, false, true, true), Some(DetailShortcut::CopyMenu));
+        assert_eq!(decide(&copy_key(), false, false, false, true), Some(DetailShortcut::CopyMenu));
+        assert_eq!(decide(&copy_shift_key(), false, false, false, false), Some(DetailShortcut::CopyMenu));
+        assert_eq!(decide(&copy_shift_key(), false, false, true, true), Some(DetailShortcut::CopyMenu));
+        // While the menu is open this layer decides nothing (its own keys
+        // own the keyboard before the decision runs).
+        assert_eq!(
+            detail_shortcut(&copy_key(), false, false, false, false, true),
+            None,
+            "menu open: copy chord inert here"
+        );
+        assert_eq!(
+            detail_shortcut(&tab, false, false, false, false, true),
+            None,
+            "menu open: Tab does not toggle the sheet"
+        );
         // Sheet toggle alias and zoom keys (sheet-closed only).
         assert_eq!(decide(&text_key("s"), false, false, true, false), Some(DetailShortcut::ToggleSheet));
         assert_eq!(decide(&shifted("S"), false, false, false, false), Some(DetailShortcut::ToggleSheet));
@@ -782,5 +1348,589 @@ mod tests {
         });
         frame(&mut rt, 3);
         assert_eq!(rt.presented_focus_key(), Some("query"), "Ctrl+F focuses search");
+    }
+
+    #[test]
+    fn copy_chord_distinguishes_shift_by_mods_only() {
+        // At the pin, `is_command('c')` matches both chords; `mods.shift`
+        // is the sole distinguisher (rune-edit `keys.rs`).
+        assert!(is_copy_command(&copy_key()));
+        assert!(is_copy_command(&copy_shift_key()));
+        assert_eq!(copy_chord(&copy_key()), Some(CopyChord::Plain));
+        assert_eq!(copy_chord(&copy_shift_key()), Some(CopyChord::Shifted));
+        assert_eq!(copy_chord(&text_key("c")), None, "plain typing is no chord");
+        // A menu-open keyboard decides no detail shortcut at all.
+        for key in [copy_key(), copy_shift_key()] {
+            assert_eq!(
+                detail_shortcut(&key, false, false, false, false, true),
+                None,
+                "{key:?}"
+            );
+        }
+    }
+
+    fn fixture_post(env: &TestEnv) -> Post {
+        env.shell_with_posts(20)
+            .model()
+            .and_then(|model| model.post_at(0))
+            .expect("fixture post")
+            .clone()
+    }
+
+    fn actions(items: &[CopyMenuItem]) -> Vec<CopyAction> {
+        items.iter().map(|item| item.action).collect()
+    }
+
+    #[test]
+    fn menu_items_image_desktop_ready_and_downloaded() {
+        let env = TestEnv::new("menu-items-image");
+        let mut post = fixture_post(&env);
+        post.source_url = Some("https://example.invalid/src/1".to_owned());
+        post.file_size = Some(12_345);
+        let availability = CopyAvailability {
+            image_ready: true,
+            image_path: Some("/cache/full.jpg".into()),
+            video_path: None,
+            frame_size: None,
+        };
+        let items = copy_menu_items(&post, &availability, false);
+        assert_eq!(
+            actions(&items),
+            [
+                CopyAction::ImagePng,
+                CopyAction::OriginalFile,
+                CopyAction::FileUrl,
+                CopyAction::PostLink,
+                CopyAction::SourceUrl,
+            ]
+        );
+        assert!(items.iter().all(|item| item.enabled), "{items:?}");
+        assert_eq!(items[0].hint.as_deref(), Some("PNG"));
+        assert_eq!(
+            items[1].hint.as_deref(),
+            Some(crate::util::format::format_bytes(12_345).as_str()),
+            "the original row hints the metadata file size, no bytes produced"
+        );
+    }
+
+    #[test]
+    fn menu_items_image_loading_and_android_rows() {
+        let env = TestEnv::new("menu-items-image-loading");
+        let mut post = fixture_post(&env);
+        post.source_url = None;
+        // Still loading, nothing downloaded: both file rows disabled with
+        // honest hints, URL rows always available.
+        let loading = CopyAvailability::default();
+        let items = copy_menu_items(&post, &loading, false);
+        assert_eq!(
+            actions(&items),
+            [
+                CopyAction::ImagePng,
+                CopyAction::OriginalFile,
+                CopyAction::FileUrl,
+                CopyAction::PostLink,
+            ]
+        );
+        assert!(!items[0].enabled);
+        assert_eq!(items[0].hint.as_deref(), Some("loading"));
+        assert!(!items[1].enabled);
+        assert_eq!(items[1].hint.as_deref(), Some("not downloaded"));
+        assert!(items[2].enabled && items[3].enabled);
+
+        // Android: the original-file row hides (no original-bytes form);
+        // the PNG row remains.
+        let ready = CopyAvailability {
+            image_ready: true,
+            image_path: Some("/cache/full.jpg".into()),
+            video_path: None,
+            frame_size: None,
+        };
+        let items = copy_menu_items(&post, &ready, true);
+        assert_eq!(
+            actions(&items),
+            [CopyAction::ImagePng, CopyAction::FileUrl, CopyAction::PostLink],
+            "Android image menu hides the original-file row"
+        );
+    }
+
+    #[test]
+    fn menu_items_video_desktop_and_android() {
+        use leafbooru_core::models::MediaKind;
+        let env = TestEnv::new("menu-items-video");
+        let mut post = fixture_post(&env);
+        post.kind = MediaKind::Video;
+        post.source_url = Some("https://example.invalid/src/9".to_owned());
+        post.file_size = Some(9_000_000);
+
+        // Streaming, no frame yet: file rows present but honest-disabled.
+        let streaming = CopyAvailability::default();
+        let items = copy_menu_items(&post, &streaming, false);
+        assert_eq!(
+            actions(&items),
+            [
+                CopyAction::VideoFile,
+                CopyAction::FramePng,
+                CopyAction::FileUrl,
+                CopyAction::PostLink,
+                CopyAction::SourceUrl,
+            ]
+        );
+        assert!(!items[0].enabled);
+        assert_eq!(items[0].hint.as_deref(), Some("not downloaded"));
+        assert!(!items[1].enabled);
+        assert_eq!(items[1].hint.as_deref(), Some("no frame yet"));
+        assert!(items[2].enabled && items[3].enabled && items[4].enabled);
+
+        // Downloaded + live frame: both enabled, hints from metadata.
+        let ready = CopyAvailability {
+            image_ready: false,
+            image_path: None,
+            video_path: Some("/cache/clip.mp4".into()),
+            frame_size: Some((640, 360)),
+        };
+        let items = copy_menu_items(&post, &ready, false);
+        assert!(items[0].enabled);
+        assert_eq!(
+            items[0].hint.as_deref(),
+            Some(crate::util::format::format_bytes(9_000_000).as_str())
+        );
+        assert!(items[1].enabled);
+        assert_eq!(items[1].hint.as_deref(), Some("640×360 PNG"));
+
+        // Android: video-file and frame rows hide outright (the file row
+        // would be the pasteboard's `Unsupported` plan; frames have no
+        // CPU pixels), even when a path/frame is claimed available.
+        let items = copy_menu_items(&post, &ready, true);
+        assert_eq!(
+            actions(&items),
+            [CopyAction::FileUrl, CopyAction::PostLink, CopyAction::SourceUrl],
+            "Android video menu keeps only the URL rows"
+        );
+        assert!(items.iter().all(|item| item.enabled));
+    }
+
+    #[test]
+    fn menu_items_hide_missing_urls() {
+        use leafbooru_core::models::MediaKind;
+        let env = TestEnv::new("menu-items-missing-urls");
+        let mut post = fixture_post(&env);
+        post.file_url = None;
+        post.post_url = None;
+        post.source_url = Some(String::new());
+        let items = copy_menu_items(&post, &CopyAvailability::default(), false);
+        assert_eq!(
+            actions(&items),
+            [CopyAction::ImagePng, CopyAction::OriginalFile],
+            "no URL rows for a post that has none (empty source_url is missing)"
+        );
+
+        post.kind = MediaKind::Video;
+        let items = copy_menu_items(&post, &CopyAvailability::default(), false);
+        assert_eq!(
+            actions(&items),
+            [CopyAction::VideoFile, CopyAction::FramePng],
+            "a URL-less video keeps only its (here disabled) file rows"
+        );
+        let items = copy_menu_items(&post, &CopyAvailability::default(), true);
+        assert!(items.is_empty(), "an Android URL-less video menu is honestly empty");
+    }
+
+    #[test]
+    fn ctrl_shift_c_opens_menu_on_image_without_copying() {
+        let env = TestEnv::new("copy-menu-shift-image");
+        let mut shell = env.shell_with_posts(20);
+        shell.open_detail(0);
+        let id = shell.current_detail_id().expect("current post");
+        ready_image(&mut shell, id);
+        let mut rt = runtime(shell);
+
+        rt.key(copy_shift_key());
+        frame(&mut rt, 2);
+        assert!(rt.state.detail.copy_menu.is_some());
+        assert!(rt.find("copy-menu").is_some(), "the menu card mounts");
+        assert!(rt.take_copy_request().is_none(), "opening copies nothing");
+        // Default selection: the first enabled row, Copy image.
+        let items = rt.state.current_copy_items().expect("items");
+        let selected = rt.state.detail.copy_menu.expect("menu").selected;
+        assert_eq!(items[selected].action, CopyAction::ImagePng);
+    }
+
+    #[test]
+    fn menu_copy_image_row_copies_png_and_toasts_size() {
+        let env = TestEnv::new("copy-menu-image-row");
+        let mut shell = env.shell_with_posts(20);
+        shell.open_detail(0);
+        let id = shell.current_detail_id().expect("current post");
+        ready_image(&mut shell, id);
+        let mut rt = runtime(shell);
+
+        rt.key(copy_shift_key());
+        frame(&mut rt, 2);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        frame(&mut rt, 2);
+        assert!(rt.state.detail.copy_menu.is_none(), "selection closes the menu");
+        let write = rt
+            .take_copy_request()
+            .expect("Copy image queues an image clipboard write");
+        let pixels = [255, 0, 0, 255, 0, 255, 0, 255];
+        let expected_png = leaf_pasteboard::encode_png_rgba(2, 1, &pixels).expect("reference encode");
+        let payload = write
+            .clipboard_offer()
+            .and_then(|offer| offer.resolve("image/png"))
+            .expect("the queued offer carries image/png");
+        assert_eq!(payload, expected_png);
+        let copy_id = write.id().expect("completion id");
+        assert!(rt.complete_copy(copy_id, Ok(())));
+        frame(&mut rt, 2);
+        assert_eq!(
+            toast_text(&rt).as_deref(),
+            Some(format!("Image copied · 2×1 · {}", leaf_pasteboard::format_bytes(expected_png.len())).as_str())
+        );
+    }
+
+    #[test]
+    fn menu_original_file_row_copies_original_bytes() {
+        let env = TestEnv::new("copy-menu-original-row");
+        let mut shell = env.shell_with_posts(20);
+        shell.open_detail(0);
+        let id = shell.current_detail_id().expect("current post");
+        ready_image(&mut shell, id);
+        // A synthetic "JPEG": sniffable header + filler, as the
+        // leaf-pasteboard file test builds one.
+        let mut bytes = vec![0xff, 0xd8, 0xff, 0xe0];
+        bytes.extend(std::iter::repeat_n(7u8, 500));
+        let path = std::env::temp_dir().join(format!(
+            "leafbooru-copy-menu-test-{}.jpg",
+            std::process::id()
+        ));
+        std::fs::write(&path, &bytes).expect("write fixture");
+        let cleanup = path.clone();
+        shell.store_detail_path(id, Ok(path));
+        let mut rt = runtime(shell);
+
+        rt.key(copy_shift_key());
+        frame(&mut rt, 2);
+        // Copy image is row 1 and selected: Down lands on the original.
+        rt.key(KeyEvent {
+            key: Key::Down,
+            mods: Mods::default(),
+        });
+        frame(&mut rt, 1);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        // The file read settles on the pasteboard worker via poll.
+        let mut payload = None;
+        let mut copy_id = None;
+        for _ in 0..200 {
+            frame(&mut rt, 1);
+            if let Some(write) = rt.take_copy_request() {
+                payload = write
+                    .clipboard_offer()
+                    .and_then(|offer| offer.resolve("image/jpeg"));
+                copy_id = write.id();
+                break;
+            }
+        }
+        assert_eq!(payload.as_deref(), Some(bytes.as_slice()), "original bytes untouched");
+        assert!(rt.complete_copy(copy_id.expect("completion id"), Ok(())));
+        frame(&mut rt, 2);
+        assert_eq!(
+            toast_text(&rt).as_deref(),
+            Some(format!("File copied · {}", leaf_pasteboard::format_bytes(bytes.len())).as_str())
+        );
+        let _ = std::fs::remove_file(&cleanup);
+    }
+
+    #[test]
+    fn menu_arrows_skip_disabled_rows_digits_ignore_them_and_enter_activates() {
+        let env = TestEnv::new("copy-menu-nav");
+        let mut shell = env.shell_with_posts(20);
+        let (index, _) = video_index(&shell);
+        shell.open_detail(index);
+        // Freeze the "streaming, no frame" state the fixture otherwise
+        // outruns: forget any downloaded path and stand a request guard
+        // so poll cannot restart the download mid-test.
+        let video_id = shell.current_detail_id().expect("current post");
+        shell.detail.video_paths.remove(&video_id);
+        shell.detail.video = None;
+        shell.detail.video_request = None;
+        shell.detail.video_state = crate::state::VideoState::Idle;
+        shell.detail.requests.insert(video_id, 999);
+        let mut rt = runtime(shell);
+
+        rt.key(copy_key());
+        frame(&mut rt, 2);
+        let items = rt.state.current_copy_items().expect("items");
+        assert_eq!(items[0].action, CopyAction::VideoFile);
+        assert!(
+            !items[0].enabled,
+            "streaming video file row is disabled: {items:?} paths={:?}",
+            rt.state.detail.video_paths
+        );
+        assert_eq!(items[1].action, CopyAction::FramePng);
+        assert!(!items[1].enabled, "no live frame yet");
+
+        // Digit 1 names the disabled video-file row: nothing happens.
+        rt.key(text_key("1"));
+        frame(&mut rt, 2);
+        assert!(rt.state.detail.copy_menu.is_some(), "menu stays open");
+        assert!(rt.take_copy_request().is_none(), "a disabled row never copies");
+
+        // Arrows wrap among enabled rows only: Down from the file URL
+        // (selected at open) reaches the post link, skipping nothing
+        // enabled; Up returns.
+        let file_url_row = items
+            .iter()
+            .position(|item| item.action == CopyAction::FileUrl)
+            .expect("file url row");
+        assert_eq!(rt.state.detail.copy_menu.expect("menu").selected, file_url_row);
+        rt.key(KeyEvent {
+            key: Key::Down,
+            mods: Mods::default(),
+        });
+        frame(&mut rt, 1);
+        assert_eq!(
+            rt.state.detail.copy_menu.expect("menu").selected,
+            file_url_row + 1,
+            "Down lands on the next enabled row"
+        );
+        rt.key(KeyEvent {
+            key: Key::Up,
+            mods: Mods::default(),
+        });
+        frame(&mut rt, 1);
+        assert_eq!(rt.state.detail.copy_menu.expect("menu").selected, file_url_row);
+
+        // Space activates (here: the file URL), like Enter.
+        rt.key(text_key(" "));
+        frame(&mut rt, 2);
+        assert!(rt.state.detail.copy_menu.is_none());
+        let write = rt.take_copy_request().expect("Space queues the file URL copy");
+        let expected = rt
+            .state
+            .model()
+            .and_then(|model| model.post_at(rt.state.detail.index))
+            .and_then(|post| post.file_url)
+            .expect("fixture file url");
+        assert_eq!(write.content().text(), expected, "the file URL was copied");
+    }
+
+    #[test]
+    fn menu_on_loading_image_marks_file_rows_loading() {
+        let env = TestEnv::new("copy-menu-loading");
+        let mut shell = env.shell_with_posts(20);
+        shell.open_detail(0);
+        let id = shell.current_detail_id().expect("current post");
+        shell.detail.images.remove(&id);
+        shell.detail.full_image = None;
+        // Freeze the loading state: a standing request stops poll from
+        // restarting the download mid-test.
+        shell.detail.requests.insert(id, 999);
+        let mut rt = runtime(shell);
+
+        rt.key(copy_shift_key());
+        frame(&mut rt, 2);
+        assert!(rt.state.detail.copy_menu.is_some(), "the menu still opens");
+        let items = rt.state.current_copy_items().expect("items");
+        assert_eq!(items[0].action, CopyAction::ImagePng);
+        assert!(!items[0].enabled, "Copy image is disabled while loading");
+        assert_eq!(items[0].hint.as_deref(), Some("loading"));
+        assert!(!items[1].enabled);
+        assert_eq!(items[1].hint.as_deref(), Some("not downloaded"));
+        // Selection starts on the first enabled (URL) row.
+        let selected = rt.state.detail.copy_menu.expect("menu").selected;
+        assert!(items[selected].enabled, "selection never rests on a disabled row");
+        assert!(rt.take_copy_request().is_none());
+    }
+
+    #[test]
+    fn esc_closes_menu_before_sheet_and_detail() {
+        let env = TestEnv::new("copy-menu-esc-precedence");
+        let mut shell = env.shell_with_posts(20);
+        shell.open_detail(0);
+        shell.detail.sheet = true;
+        let mut rt = runtime(shell);
+
+        rt.key(copy_shift_key());
+        frame(&mut rt, 2);
+        assert!(rt.state.detail.copy_menu.is_some());
+        assert!(rt.state.detail.sheet, "sheet still open under the menu");
+
+        rt.key(esc_key());
+        frame(&mut rt, 2);
+        assert!(rt.state.detail.copy_menu.is_none(), "Esc closes the menu first");
+        assert!(rt.state.detail.sheet, "the sheet survives the first Esc");
+        assert_eq!(rt.state.page, Page::Detail, "detail survives too");
+
+        rt.key(esc_key());
+        frame(&mut rt, 2);
+        assert!(!rt.state.detail.sheet, "the next Esc closes the sheet");
+        assert_eq!(rt.state.page, Page::Detail);
+    }
+
+    #[test]
+    fn menu_other_shortcuts_are_inert_and_scrim_click_closes() {
+        let env = TestEnv::new("copy-menu-inert-scrim");
+        let mut shell = env.shell_with_posts(20);
+        let (index, _) = video_index(&shell);
+        shell.open_detail(index);
+        let before = shell.detail.index;
+        let mut rt = runtime(shell);
+
+        rt.key(copy_key());
+        frame(&mut rt, 2);
+        assert!(rt.state.detail.copy_menu.is_some());
+        // Paging/zoom/tab keys must not act behind the menu.
+        for key in [
+            KeyEvent { key: Key::Right, mods: Mods::default() },
+            KeyEvent { key: Key::Tab, mods: Mods::default() },
+            text_key("+"),
+            text_key("s"),
+        ] {
+            rt.key(key);
+            frame(&mut rt, 1);
+        }
+        assert_eq!(rt.state.detail.index, before, "no paging behind the menu");
+        assert!(!rt.state.detail.sheet, "no sheet toggle behind the menu");
+        assert!(rt.state.detail.copy_menu.is_some(), "menu still open");
+        assert!(rt.take_copy_request().is_none());
+
+        // Clicking the scrim away from the card closes silently.
+        let scrim = rt.presented("copy-menu-scrim").expect("scrim mounted").0;
+        rt.pointer_down(scrim[0] + 5.0, scrim[1] + 5.0);
+        rt.pointer_up(scrim[0] + 5.0, scrim[1] + 5.0);
+        frame(&mut rt, 2);
+        assert!(rt.state.detail.copy_menu.is_none(), "scrim click closes the menu");
+        assert!(rt.take_copy_request().is_none(), "closing copies nothing");
+        assert!(toast_text(&rt).is_none(), "cancel is silent");
+    }
+
+    #[test]
+    fn ctrl_shift_c_does_not_open_menu_while_settings_open() {
+        let env = TestEnv::new("copy-menu-settings-guard");
+        let mut shell = env.shell_with_posts(20);
+        shell.open_detail(0);
+        shell.settings.open = true;
+        let mut rt = runtime(shell);
+
+        rt.key(copy_shift_key());
+        frame(&mut rt, 2);
+        assert!(rt.state.detail.copy_menu.is_none(), "settings owns the keyboard");
+        assert!(rt.take_copy_request().is_none());
+    }
+
+    #[test]
+    fn ctrl_shift_c_with_search_focused_keeps_native_copy() {
+        let env = TestEnv::new("copy-menu-text-focused");
+        let mut rt = runtime(env.shell_with_posts(20));
+        let (x, y) = rt.find("query").expect("the search field shows");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        frame(&mut rt, 2);
+        assert_eq!(rt.presented_focus_key(), Some("query"), "search owns focus");
+
+        rt.key(copy_shift_key());
+        frame(&mut rt, 2);
+        assert!(rt.state.detail.copy_menu.is_none(), "no menu over a text copy");
+        assert!(rt.take_copy_request().is_none());
+    }
+
+    #[test]
+    fn frame_action_without_session_toasts_no_frame() {
+        let env = TestEnv::new("copy-menu-frame-missing");
+        let mut shell = env.shell_with_posts(20);
+        let (index, _) = video_index(&shell);
+        shell.open_detail(index);
+        let mut rt = runtime(shell);
+
+        rt.update(|s, tx| {
+            let _ = s.apply_copy_action(CopyAction::FramePng, tx);
+        });
+        frame(&mut rt, 2);
+        assert_eq!(toast_text(&rt).as_deref(), Some("No frame to copy"));
+        assert!(rt.take_copy_request().is_none());
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn menu_frame_row_copies_the_live_desktop_frame() {
+        use crate::detail::video::{VideoSession, VideoSource};
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/clip.mp4");
+        if !path.exists() {
+            return;
+        }
+        let waker: rune::Waker = std::sync::Arc::new(|| {});
+        let mut session = match VideoSession::open(
+            VideoSource::Path(path),
+            (640, 360),
+            100,
+            true,
+            false,
+            waker,
+            0,
+        ) {
+            Ok(session) => session,
+            Err(_) => return, // no libmpv on this host: the desktop gate runs it where installed
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline && session.size().0 == 0 {
+            session.poll();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if session.size().0 == 0 {
+            return; // fixture clip produced no frame on this host
+        }
+        let env = TestEnv::new("copy-menu-frame-live");
+        let mut shell = env.shell_with_posts(20);
+        let (index, _) = video_index(&shell);
+        let id = shell.model().unwrap().post_at(index).expect("video post").id;
+        shell.open_detail(index);
+        // Keep the hand-opened session authoritative: no downloaded path
+        // (so the frame is the first enabled row) and a request identity
+        // the async open's late answer cannot match.
+        shell.detail.video_paths.remove(&id);
+        shell.detail.requests.insert(id, 999);
+        shell.detail.video = Some((id, session));
+        shell.detail.video_request = Some((id, 4242));
+        shell.detail.video_state = crate::state::VideoState::Playing;
+        let mut rt = runtime(shell);
+
+        rt.key(copy_key());
+        frame(&mut rt, 2);
+        let items = rt.state.current_copy_items().expect("items");
+        let frame_item = items
+            .iter()
+            .find(|item| item.action == CopyAction::FramePng)
+            .expect("desktop video menu has a frame row");
+        assert!(frame_item.enabled, "live frame enables the row: {frame_item:?}");
+        // Plain Ctrl+C selection starts at the first enabled row: the
+        // frame (the video file is not downloaded in the fixture).
+        let selected = rt.state.detail.copy_menu.expect("menu").selected;
+        assert_eq!(items[selected].action, CopyAction::FramePng);
+
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        frame(&mut rt, 2);
+        let write = rt.take_copy_request().expect("Copy frame queues a PNG write");
+        let payload = write
+            .clipboard_offer()
+            .and_then(|offer| offer.resolve("image/png"))
+            .expect("the queued offer carries image/png");
+        assert!(payload.starts_with(&[0x89, b'P', b'N', b'G']), "PNG payload");
+        let copy_id = write.id().expect("completion id");
+        assert!(rt.complete_copy(copy_id, Ok(())));
+        frame(&mut rt, 2);
+        let toast = toast_text(&rt).expect("frame copy toasts");
+        assert!(
+            toast.starts_with("Image copied · "),
+            "frame toast carries the settled outcome: {toast}"
+        );
     }
 }

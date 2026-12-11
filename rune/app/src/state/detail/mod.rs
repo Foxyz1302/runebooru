@@ -100,6 +100,15 @@ pub(crate) fn format_time_pair(elapsed: f64, total: f64) -> String {
     }
 }
 
+/// The open copy menu (detail Ctrl+C on video / Ctrl+Shift+C): presence
+/// means open; `selected` indexes the current menu items (see
+/// `state::shortcuts::copy_menu_items`), kept on an enabled row by the
+/// menu key handler. Cleared on page change, detail close and selection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CopyMenuState {
+    pub(crate) selected: usize,
+}
+
 /// Transient double-tap feedback shown over a video post.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DetailFeedback {
@@ -234,6 +243,8 @@ pub(crate) struct DetailState {
     /// fullscreen). Reset with the video session.
     pub(crate) video_fullscreen: bool,
     pub(crate) sheet: bool,
+    /// The open copy menu, if any (see [`CopyMenuState`]).
+    pub(crate) copy_menu: Option<CopyMenuState>,
     /// The current gesture was handed from a zoom pan to the pager; the pager
     /// owns the rest of it and the zoom must not pan until the finger lifts.
     pub(crate) pager_handoff: bool,
@@ -299,6 +310,7 @@ impl Default for DetailState {
             video_stats: String::new(),
             video_fullscreen: false,
             sheet: false,
+            copy_menu: None,
             pager_handoff: false,
             image_ready_seen: false,
             drag_last: [0.0; 2],
@@ -360,6 +372,7 @@ impl Shell {
         self.detail.paths.clear();
         self.detail.path_order.clear();
         self.detail.sheet = false;
+        self.detail.copy_menu = None;
         self.detail.large_approved.clear();
         self.detail.pager_handoff = false;
         self.detail.dismiss.reset();
@@ -409,6 +422,8 @@ impl Shell {
             // Chrome visibility persists across page changes within detail;
             // only a fresh open resets it (see `open_detail`).
             self.detail.index = index;
+            // The copy menu belongs to the post it opened on.
+            self.detail.copy_menu = None;
             if self.detail.reset_zoom_on_page_change {
                 self.detail.reset_zoom_on_page_change = false;
                 self.detail.zoom.reset();
