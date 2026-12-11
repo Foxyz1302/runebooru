@@ -59,7 +59,11 @@ pub(crate) fn sheet_fact_columns(inner_width: f32) -> usize {
     }
 }
 
-pub(crate) fn detail_sheet(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -> Option<El> {
+pub(crate) fn detail_sheet(
+    shell: &Shell,
+    theme: &tok::Theme,
+    safe: [f32; 4],
+) -> Option<(El, El)> {
     let post = shell.model()?.post_at(shell.detail.index)?;
     let [safe_top, safe_right, safe_bottom, safe_left] = safe;
     let content_width = (shell.detail.width - safe_left - safe_right).max(1.0);
@@ -194,14 +198,13 @@ pub(crate) fn detail_sheet(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) ->
             s.detail.tag_menu = None;
         })
         .on_drag(|_: &mut Shell, _: &mut rune::Drag, _: &mut Tx| {});
-    Some(
-        el().key("detail-sheet-root")
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .child(scrim)
-            .child(sheet),
-    )
+    // No wrapper element around the pair: a wrapper mounting with the sheet
+    // plays the default presence fade itself, and an ancestor below full
+    // opacity is a Backdrop Root — the panel's blur then samples only what
+    // the wrapper's layer has drawn (nothing), so frost pops in only when
+    // the enter lands. Scrim and panel mount as siblings under the detail
+    // root instead; each carries its own timed transition.
+    Some((scrim, sheet))
 }
 
 fn tag_header(kind: TagKind, theme: &tok::Theme) -> El {
@@ -913,6 +916,99 @@ mod tests {
         assert!(
             (entering[1] - settled[1]).abs() < 2.0,
             "under reduced motion there is no slide travel: entering {entering:?} settled {settled:?}"
+        );
+    }
+
+    #[test]
+    fn sheet_keeps_its_blur_sigma_through_enter_and_exit() {
+        // The panel's backdrop blur must be presented for the whole slide,
+        // not only once the enter lands: a wrapper ancestor playing its own
+        // default fade made the panel sample an empty layer mid-enter, so
+        // frost popped in at rest. The panel (and scrim) now mount directly
+        // under the detail root — pinned by their element paths.
+        let env = TestEnv::new("sheet-frost-enter");
+        let mut shell = env.shell_with_posts(20);
+        shell.open_detail(0);
+        shell.detail.width = 1280.0;
+        shell.detail.height = 800.0;
+        let mut rt = Runtime::new(shell, view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        frame(&mut rt, 3);
+
+        let sheet_info = |rt: &Runtime<Shell>, exiting: bool| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("detail-sheet") && e.exiting == exiting)
+                .expect("the sheet is mounted")
+        };
+
+        rt.update(|shell, tx| {
+            shell.detail.sheet = true;
+            tx.animated();
+        });
+        rt.frame(0.0);
+        let entering = sheet_info(&rt, false);
+        assert!(
+            entering.opacity < 0.99,
+            "the entering sheet is still fading in: opacity {}",
+            entering.opacity
+        );
+        assert_eq!(
+            entering.backdrop_blur, super::SHEET_BLUR_SIGMA,
+            "the entering sheet presents its blur sigma from the first frame"
+        );
+        assert!(
+            entering.path.ends_with("/detail-sheet")
+                && !entering.path.contains("detail-sheet-root"),
+            "the panel mounts directly under the detail root: {}",
+            entering.path
+        );
+        let scrim = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("detail-sheet-scrim") && !e.exiting)
+            .expect("the scrim is mounted");
+        assert!(
+            scrim.path.ends_with("/detail-sheet-scrim"),
+            "the scrim mounts directly under the detail root: {}",
+            scrim.path
+        );
+        assert_eq!(
+            scrim.path.rsplit_once('/').map(|(parent, _)| parent),
+            entering.path.rsplit_once('/').map(|(parent, _)| parent),
+            "scrim and panel are siblings, with no wrapper ancestor"
+        );
+
+        // Mid-enter the blur sigma is still presented while faded.
+        frame(&mut rt, 3);
+        let mid = sheet_info(&rt, false);
+        assert!(
+            mid.opacity < 0.99,
+            "mid-enter the sheet is still fading: opacity {}",
+            mid.opacity
+        );
+        assert_eq!(mid.backdrop_blur, super::SHEET_BLUR_SIGMA);
+
+        // Settled, then the exit keeps the sigma while it plays.
+        frame(&mut rt, 30);
+        let settled = sheet_info(&rt, false);
+        assert_eq!(settled.opacity, 1.0, "the sheet has landed");
+        assert_eq!(settled.backdrop_blur, super::SHEET_BLUR_SIGMA);
+
+        rt.update(|shell, tx| {
+            shell.detail.sheet = false;
+            tx.animated();
+        });
+        frame(&mut rt, 3);
+        let exiting = sheet_info(&rt, true);
+        assert!(
+            exiting.opacity < 0.99,
+            "the exiting sheet is still fading out: opacity {}",
+            exiting.opacity
+        );
+        assert_eq!(
+            exiting.backdrop_blur, super::SHEET_BLUR_SIGMA,
+            "the exiting sheet keeps its blur until it unmounts"
         );
     }
 

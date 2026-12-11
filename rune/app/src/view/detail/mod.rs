@@ -119,9 +119,9 @@ pub(crate) fn detail_view(shell: &Shell, cx: &mut Cx<Shell>, theme: &tok::Theme)
         root = root.child(hud);
     }
     if shell.detail.sheet
-        && let Some(sheet) = detail_sheet(shell, theme, [top, right, bottom, left])
+        && let Some((scrim, sheet)) = detail_sheet(shell, theme, [top, right, bottom, left])
     {
-        root = root.child(sheet);
+        root = root.child(scrim).child(sheet);
     }
     // Media affordances (gated/failed/loading-over-sheet) mount above the
     // sheet and its scrim so they paint and take presses there.
