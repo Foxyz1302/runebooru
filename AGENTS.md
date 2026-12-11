@@ -126,8 +126,8 @@ Source-only repo for now; no releases yet.
   The grid root carries the matching exit fade and the detail root fill is
   opaque, so pages blend instead of flashing clear color. Dismiss keeps its
   travelled offset into the close so the slide continues off-screen; while
-  dismissing, the ambient upscale, neighbour slots and slot clip unmount
-  (drag frames ~10-11 ms vs 15-29 ms with them). Do not put `.modal()` on
+  dismissing, neighbour slots and the slot clip unmount (ambient stays
+  mounted). Do not put `.modal()` on
   the detail root: it shrinks its
   presented rect.
 - Detail preloads full media for neighbours within `preload_neighbors`
