@@ -459,10 +459,31 @@ Source-only repo for now; no releases yet.
   settles or a dismiss owns the page, and resumes on the settled page;
   the poster stays underneath until the first frame lands. Setting
   `video_ambience` (default on, desktop-only toggle) disables sampling
-  and falls back to the poster. Android keeps the static poster ambient:
-  its frames are `AHardwareBuffer`s in a `NativeSurface` with no CPU
-  pixels, and a GPU readback/blit per sample is not worth it — revisit
-  only with a cheap readback path. Headless proof: `--open 10` fixture
+  and falls back to the poster. Successive samples cross-blend over
+  140 ms (the 100 ms sample interval, so playback glow flows instead of
+  swapping at scene cuts): `live` stays the blend target (`LiveBlend`
+  holds the from-image + start; `AmbientKey.blend_t`/`blend_active`
+  quantize progress/active so promotion rebuilds exactly once). A
+  mid-blend retarget bakes the displayed mix (`detail/ambient.rs`
+  `blend_raw`, no scrim) as the new from-image, so there is no jump back;
+  a pager/dismiss drag *folds* the running blend at its current progress
+  into the live image (revision bumped) and the pager crossfade takes
+  over from exactly what was on screen — never layer a live blend under
+  the pager blend. `detail_ambient_wake_due` arms 60 fps frame-cadence
+  wakes while a blend runs on a settled page. The first sample of a
+  post/session still lands instantly over the poster. Android keeps the
+  static poster ambient **by design** (owner report "not working on
+  phone" is this, not a bug): its frames are `AHardwareBuffer`s in a
+  `NativeSurface` — at the `1ecebea` pin Rune exposes no CPU readback
+  (`HardwareBuffer` has no lock API, `Frame.source` is crate-private),
+  the Kotlin `ImageReader` usage is `GPU_SAMPLED_IMAGE|GPU_COLOR_OUTPUT`
+  only (no `CPU_READ`, so `AHardwareBuffer_lock` would fail and adding
+  the usage risks the GPU-copy path that is already the 4K bottleneck),
+  mpv `screenshot-to-file` via `Engine::command` would read back and
+  PNG-encode the *full surface* (up to 1220×2170) on mpv's core thread
+  with no completion callback, and a Kotlin plane copy has no CPU planes
+  on a hardware-buffer image. Revisit only if upstream exposes a cheap
+  frame grab/readback. Headless proof: `--open 10` fixture
   video at 2.5 s, ambience on vs off top-band gradient vs uniform poster.
   Live chrome frost is `El::backdrop_blur`, which
   exists at the pin (batched, compact union copy, CPU-parity); `El::shader`

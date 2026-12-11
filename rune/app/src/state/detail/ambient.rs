@@ -29,6 +29,13 @@ use super::VideoState;
 /// uncapped; the glow only needs to track colour changes, and one sample
 /// costs a 64x64 centre-sample + box blur (~0.3 ms).
 pub(crate) const AMBIENT_VIDEO_INTERVAL_SECS: f64 = 0.1;
+/// Cross-blend duration between successive live samples. Slightly longer
+/// than the 100 ms sample interval, so during continuous playback the glow
+/// is always mid-blend and scene cuts flow instead of swapping hard.
+pub(crate) const AMBIENT_BLEND_SECS: f64 = 0.14;
+/// Wake cadence while a live blend is running: one rebuild per frame tick
+/// is plenty for a 64x64 blend (~9 rebuilds per blend).
+const AMBIENT_BLEND_FRAME_SECS: f64 = 1.0 / 60.0;
 /// How far the pager page may sit from the settled integer page and still
 /// count as settled for ambilight sampling.
 const SETTLED_PAGE_EPS: f32 = 1e-3;
@@ -47,6 +54,30 @@ struct LiveAmbient {
     /// changed sample rebuilds the texture exactly once.
     rev: u64,
     image: AmbientImage,
+}
+
+/// An in-flight cross-blend between the previously displayed live image
+/// (`from`, usually the raw bake of an interrupted earlier blend) and the
+/// current `live` target. Only ever created on a settled page; a pager or
+/// dismiss drag folds it (see `fold_live_blend`) instead of layering a
+/// second blend under the pager's.
+#[derive(Clone, Debug)]
+struct LiveBlend {
+    post: PostId,
+    from: AmbientImage,
+    /// `ui.now` when the target sample landed and the blend started.
+    started_at: f64,
+}
+
+/// Quantized (0..=255) live-blend progress at `now`: 0 at the start, 255
+/// once [`AMBIENT_BLEND_SECS`] have elapsed, clamped outside the window.
+#[cfg_attr(target_os = "android", allow(dead_code))]
+fn live_blend_t(started_at: f64, now: f64) -> u8 {
+    if now <= started_at {
+        return 0;
+    }
+    let progress = (now - started_at) / AMBIENT_BLEND_SECS;
+    (progress * 255.0).round().clamp(0.0, 255.0) as u8
 }
 
 /// Whether a frame with `sig` for `post` may be sampled now: always for a
@@ -102,6 +133,15 @@ struct AmbientKey {
     next_ready: bool,
     /// Revision of the base post's live video sample (0 when none applies).
     live_rev: u64,
+    /// Quantized live-blend progress while a sample-to-sample cross-blend
+    /// runs on a settled page (0 when none applies). Changes every frame
+    /// tick during the blend, so the texture rebuilds per tick; at rest it
+    /// is 0 and the key is stable. `blend_active` distinguishes the blend
+    /// start (active, t=0, showing the *from* image) from rest/promotion
+    /// (inactive, t=0, showing the target): without it those keys collide
+    /// and the promoted texture would never rebuild.
+    blend_t: u8,
+    blend_active: bool,
 }
 
 pub(crate) struct DetailAmbient {
@@ -114,6 +154,11 @@ pub(crate) struct DetailAmbient {
     /// has landed. Preferred over the poster's static source for the base
     /// side of the blend; the poster source is kept untouched underneath.
     live: Option<LiveAmbient>,
+    /// In-flight sample-to-sample blend toward `live`, when the last
+    /// sample landed on a settled page mid-session. `live` stays the
+    /// blend *target* (its sig/at/rev keep driving the throttle and the
+    /// identical-frame guard); this holds where the blend started from.
+    live_blend: Option<LiveBlend>,
     live_rev: u64,
     /// Absolute `ui.now` deadline a throttled newer frame is waiting on, so
     /// poll can arm exactly one wake for it (paused seeks land here).
@@ -131,6 +176,7 @@ impl Default for DetailAmbient {
             pending: HashMap::new(),
             failed: HashSet::new(),
             live: None,
+            live_blend: None,
             live_rev: 0,
             live_wake_at: None,
             pixels: Pixels::new(),
@@ -156,6 +202,7 @@ impl DetailAmbient {
         self.pending.clear();
         self.failed.clear();
         self.live = None;
+        self.live_blend = None;
         self.live_rev = 0;
         self.live_wake_at = None;
         self.key = None;
@@ -196,6 +243,43 @@ impl Shell {
         // rebuilds the texture in this same refresh.
         self.poll_video_ambilight();
         let live_enabled = self.video_ambience();
+        let now = self.ui.now;
+
+        // Live-blend precedence: the blend only runs on a settled page.
+        // - settled + finished: promote (drop the blend; the target image
+        //   becomes the plain base, which renders identically at t=255);
+        // - settled + stale (target evicted or another post's): drop it;
+        // - not settled (pager/dismiss owns the page): fold the blend at
+        //   its current progress into the live image, so the pager
+        //   crossfade continues from exactly what was on screen;
+        // - ambience toggled off: drop it (the poster takes over below).
+        if !live_enabled {
+            self.detail.ambient.live_blend = None;
+        } else if ambilight_settled(&self.detail.pager, &self.detail.dismiss) {
+            let stale = self
+                .detail
+                .ambient
+                .live_blend
+                .as_ref()
+                .is_some_and(|blend| {
+                    self.detail
+                        .ambient
+                        .live
+                        .as_ref()
+                        .is_none_or(|live| live.post != blend.post)
+                });
+            let finished = self
+                .detail
+                .ambient
+                .live_blend
+                .as_ref()
+                .is_some_and(|blend| live_blend_t(blend.started_at, now) >= 255);
+            if stale || finished {
+                self.detail.ambient.live_blend = None;
+            }
+        } else {
+            self.fold_live_blend(now, base);
+        }
 
         let mut t_q = (t * 255.0).round() as u8;
         self.ensure_detail_ambient_source(base);
@@ -225,6 +309,20 @@ impl Shell {
         } else {
             0
         };
+        // A live blend only exists for the base post on a settled page
+        // (the state handling above folds or drops it otherwise), so its
+        // progress simply replaces the pager fraction for this key.
+        let active_blend = if base_live {
+            self.detail
+                .ambient
+                .live_blend
+                .as_ref()
+                .filter(|blend| blend.post == base)
+        } else {
+            None
+        };
+        let blend_t = active_blend.map_or(0, |blend| live_blend_t(blend.started_at, now));
+        let blend_from = active_blend.map(|blend| blend.from.clone());
         let key = AmbientKey {
             base,
             next,
@@ -232,6 +330,8 @@ impl Shell {
             base_ready,
             next_ready,
             live_rev,
+            blend_t,
+            blend_active: active_blend.is_some(),
         };
         if self.detail.ambient.key == Some(key) {
             return false;
@@ -264,11 +364,20 @@ impl Shell {
             None
         };
         let base_image = live_image.or_else(|| self.detail.ambient.sources.get(&base));
-        let painted = match (base_image, self.detail.ambient.sources.get(&next)) {
-            (Some(base), Some(next)) => ambient::render(Some(base), Some(next), t_q, &mut scratch),
-            (Some(base), None) => ambient::render(Some(base), None, t_q, &mut scratch),
-            (None, Some(next)) => ambient::render(None, Some(next), t_q, &mut scratch),
-            (None, None) => false,
+        // On a settled page with a live blend running, the blend replaces
+        // the pager fraction entirely: bake `from -> live target` at the
+        // blend progress (the neighbour poster plays no part at rest).
+        let painted = if let (Some(from), Some(target)) = (&blend_from, live_image) {
+            ambient::render(Some(from), Some(target), blend_t, &mut scratch)
+        } else {
+            match (base_image, self.detail.ambient.sources.get(&next)) {
+                (Some(base), Some(next)) => {
+                    ambient::render(Some(base), Some(next), t_q, &mut scratch)
+                }
+                (Some(base), None) => ambient::render(Some(base), None, t_q, &mut scratch),
+                (None, Some(next)) => ambient::render(None, Some(next), t_q, &mut scratch),
+                (None, None) => false,
+            }
         };
         if !painted {
             self.detail.ambient.scratch = scratch;
@@ -288,6 +397,38 @@ impl Shell {
         self.detail.ambient.showing = true;
         self.detail.ambient.key = Some(key);
         true
+    }
+
+    /// Fold an in-flight live blend into the live image at its current
+    /// progress and drop the blend. Called when the pager/dismiss takes
+    /// over the page: the pager crossfade then runs from the baked image,
+    /// which is exactly what was on screen, so neither a jump back to the
+    /// blend start nor to the blend target is visible. A finished blend
+    /// needs no bake (the target is already displayed).
+    fn fold_live_blend(&mut self, now: f64, base: PostId) {
+        let Some(blend) = self.detail.ambient.live_blend.take() else {
+            return;
+        };
+        if blend.post != base {
+            return;
+        }
+        let t = live_blend_t(blend.started_at, now);
+        if t >= 255 {
+            return;
+        }
+        let Some(live) = self.detail.ambient.live.as_mut() else {
+            return;
+        };
+        if live.post != base {
+            return;
+        }
+        if let Some(baked) = ambient::blend_raw(&blend.from, &live.image, t) {
+            live.image = baked;
+        }
+        // The image changed without a new sample: bump the revision so
+        // the blend key can never hit the pre-fold texture.
+        self.detail.ambient.live_rev = self.detail.ambient.live_rev.wrapping_add(1);
+        live.rev = self.detail.ambient.live_rev;
     }
 
     fn clear_detail_ambient(&mut self) -> bool {
@@ -325,17 +466,31 @@ impl Shell {
             .is_some_and(|live| !window.contains(&live.post))
         {
             self.detail.ambient.live = None;
+            self.detail.ambient.live_blend = None;
             self.detail.ambient.live_wake_at = None;
         }
     }
 
     /// How long poll should sleep until a throttled live frame is due, if
-    /// one is pending. `None` at rest, mid-drag, and on Android.
+    /// one is pending. `None` at rest, mid-drag, and on Android. While a
+    /// live blend runs on a settled page, also wake at frame cadence (and
+    /// exactly at the blend end) so its progress actually animates; the
+    /// earlier of the two deadlines wins.
     pub(crate) fn detail_ambient_wake_due(&self, now: f64) -> Option<Duration> {
-        self.detail
+        let mut due = self
+            .detail
             .ambient
             .live_wake_at
-            .map(|at| Duration::from_secs_f64((at - now).max(0.0)))
+            .map(|at| Duration::from_secs_f64((at - now).max(0.0)));
+        if ambilight_settled(&self.detail.pager, &self.detail.dismiss) {
+            if let Some(blend) = &self.detail.ambient.live_blend {
+                let end = blend.started_at + AMBIENT_BLEND_SECS;
+                let at = (now + AMBIENT_BLEND_FRAME_SECS).min(end);
+                let tick = Duration::from_secs_f64((at - now).max(0.0));
+                due = Some(due.map_or(tick, |sample| sample.min(tick)));
+            }
+        }
+        due
     }
 
     /// Fold one prepared live frame into the ambient state. Returns whether
@@ -374,6 +529,37 @@ impl Shell {
             }
             return false;
         }
+        // Successive sample in the same session: cross-blend from what is
+        // on screen now. Mid-blend that is the raw bake of the running
+        // blend at `now`, not the previous target, so retargeting never
+        // jumps backwards. A first sample for a post/session has no
+        // previous live image and lands instantly (over the poster).
+        let previous = self
+            .detail
+            .ambient
+            .live
+            .as_ref()
+            .filter(|live| live.post == post && live.sig.0 == sig.0);
+        let blend_from = previous.map(|live| {
+            let running = self
+                .detail
+                .ambient
+                .live_blend
+                .as_ref()
+                .filter(|blend| blend.post == post);
+            match running {
+                Some(blend) => {
+                    let t = live_blend_t(blend.started_at, now);
+                    if t >= 255 {
+                        live.image.clone()
+                    } else {
+                        ambient::blend_raw(&blend.from, &live.image, t)
+                            .unwrap_or_else(|| live.image.clone())
+                    }
+                }
+                None => live.image.clone(),
+            }
+        });
         self.detail.ambient.live_rev = self.detail.ambient.live_rev.wrapping_add(1);
         let rev = self.detail.ambient.live_rev;
         self.detail.ambient.live = Some(LiveAmbient {
@@ -382,6 +568,11 @@ impl Shell {
             at: now,
             rev,
             image: prepared,
+        });
+        self.detail.ambient.live_blend = blend_from.map(|from| LiveBlend {
+            post,
+            from,
+            started_at: now,
         });
         true
     }
@@ -442,6 +633,7 @@ impl Shell {
             // First frame of a new session: drop the previous viewing's
             // sample so the poster shows until this one lands below.
             self.detail.ambient.live = None;
+            self.detail.ambient.live_blend = None;
         }
         self.update_live_ambient(now, post, sig, prepared, true);
     }
@@ -722,12 +914,38 @@ mod tests {
             shell.update_live_ambient(10.31, id, (7, 3), sampled([30, 30, 220, 255]), true),
             "due now"
         );
-        assert!(shell.refresh_detail_ambient());
+        // The new sample cross-blends from the displayed frame instead of
+        // swapping: at the blend start the texture is still green, in the
+        // middle it mixes, and at the end it promotes to plain blue.
+        shell.ui.now = 10.31;
+        assert!(
+            shell.refresh_detail_ambient(),
+            "the blend rebuilds at its start"
+        );
+        assert_eq!(
+            centre(&shell),
+            green,
+            "the blend starts from the displayed frame"
+        );
+        shell.ui.now = 10.31 + AMBIENT_BLEND_SECS / 2.0;
+        assert!(shell.refresh_detail_ambient(), "mid-blend rebuilds");
+        let mid = centre(&shell);
+        assert!(
+            mid[1] > mid[0] && mid[2] > mid[0],
+            "mid-blend mixes green into blue (washed): {mid:?}"
+        );
+        shell.ui.now = 10.31 + AMBIENT_BLEND_SECS;
+        assert!(shell.refresh_detail_ambient(), "promotion rebuilds once");
         let blue = centre(&shell);
         assert!(
             blue[2] > blue[0] && blue[2] > blue[1],
             "live blue (washed): {blue:?}"
         );
+        assert!(
+            shell.detail.ambient.live_blend.is_none(),
+            "the finished blend promotes and clears"
+        );
+        assert!(!shell.refresh_detail_ambient(), "at rest again");
     }
 
     #[test]
@@ -779,10 +997,17 @@ mod tests {
         );
         shell.ui.now = 11.0;
         assert!(shell.refresh_detail_ambient());
+        let pre_blend = centre(&shell);
+        assert!(
+            pre_blend[1] > pre_blend[2],
+            "the post-settle sample blends in from green instead of swapping: {pre_blend:?}"
+        );
+        shell.ui.now = 11.0 + AMBIENT_BLEND_SECS;
+        assert!(shell.refresh_detail_ambient());
         let blue = centre(&shell);
         assert!(
             blue[2] > blue[0] && blue[2] > blue[1],
-            "live blue after settle: {blue:?}"
+            "live blue after settle and blend: {blue:?}"
         );
     }
 
@@ -816,5 +1041,224 @@ mod tests {
             "page 1 ambient is unchanged"
         );
         assert_eq!(centre(&shell), image);
+    }
+
+    #[test]
+    fn live_blend_t_scales_clamps_and_starts_at_zero() {
+        assert_eq!(live_blend_t(10.0, 9.0), 0, "before the start");
+        assert_eq!(live_blend_t(10.0, 10.0), 0, "at the start");
+        let mid = live_blend_t(10.0, 10.0 + AMBIENT_BLEND_SECS / 2.0);
+        assert!((i32::from(mid) - 127).abs() <= 1, "halfway is ~127: {mid}");
+        assert_eq!(
+            live_blend_t(10.0, 10.0 + AMBIENT_BLEND_SECS),
+            255,
+            "at the end"
+        );
+        assert_eq!(live_blend_t(10.0, 99.0), 255, "past the end clamps");
+        let mut previous = 0u8;
+        for step in 0..=20 {
+            let t = live_blend_t(10.0, 10.0 + AMBIENT_BLEND_SECS * f64::from(step) / 20.0);
+            assert!(t >= previous, "monotonic at step {step}");
+            previous = t;
+        }
+    }
+
+    #[test]
+    fn an_identical_sample_mid_blend_keeps_the_running_blend() {
+        let env = TestEnv::new("ambilight-blend-identical");
+        let mut shell = env.shell_with_posts(3);
+        let id = post_id(&shell, 0);
+        shell.open_detail(0);
+        shell.ui.now = 10.0;
+        assert!(shell.update_live_ambient(10.0, id, (7, 1), sampled([0, 180, 0, 255]), true));
+        assert!(shell.refresh_detail_ambient());
+        assert!(
+            shell.detail.ambient.live_blend.is_none(),
+            "the first sample lands instantly, no blend"
+        );
+        assert!(shell.update_live_ambient(10.2, id, (7, 2), sampled([30, 30, 220, 255]), true));
+        assert_eq!(
+            shell
+                .detail
+                .ambient
+                .live_blend
+                .as_ref()
+                .expect("blending")
+                .started_at,
+            10.2
+        );
+        // Same picture as the blend target, newer sequence: the guard
+        // holds and the running blend is not restarted.
+        assert!(
+            !shell.update_live_ambient(10.31, id, (7, 3), sampled([30, 30, 220, 255]), true),
+            "identical to the target"
+        );
+        assert_eq!(
+            shell
+                .detail
+                .ambient
+                .live_blend
+                .as_ref()
+                .expect("still blending")
+                .started_at,
+            10.2,
+            "the blend keeps its original start"
+        );
+        shell.ui.now = 10.2 + AMBIENT_BLEND_SECS;
+        assert!(
+            shell.refresh_detail_ambient(),
+            "the blend completes on schedule"
+        );
+        let blue = centre(&shell);
+        assert!(
+            blue[2] > blue[0] && blue[2] > blue[1],
+            "live blue: {blue:?}"
+        );
+        assert!(shell.detail.ambient.live_blend.is_none(), "promoted");
+    }
+
+    #[test]
+    fn a_new_sample_mid_blend_retargets_from_the_displayed_mix_without_a_jump() {
+        let env = TestEnv::new("ambilight-blend-retarget");
+        let mut shell = env.shell_with_posts(3);
+        let id = post_id(&shell, 0);
+        shell.open_detail(0);
+        shell.ui.now = 10.0;
+        assert!(shell.update_live_ambient(10.0, id, (7, 1), sampled([0, 180, 0, 255]), true));
+        assert!(shell.refresh_detail_ambient());
+        assert!(shell.update_live_ambient(10.2, id, (7, 2), sampled([30, 30, 220, 255]), true));
+        shell.ui.now = 10.32;
+        assert!(
+            shell.refresh_detail_ambient(),
+            "the green->blue blend rebuilds"
+        );
+        let displayed = centre(&shell);
+        // Scene cuts again before the blend finishes: the new blend must
+        // start from the mix on screen at 10.32, not jump back to green.
+        assert!(shell.update_live_ambient(10.32, id, (7, 3), sampled([220, 200, 30, 255]), true));
+        assert!(
+            shell.refresh_detail_ambient(),
+            "the retarget rebuilds at t=0"
+        );
+        let after = centre(&shell);
+        for channel in 0..3 {
+            assert!(
+                (i32::from(after[channel]) - i32::from(displayed[channel])).abs() <= 2,
+                "no jump at the retarget (channel {channel}): {displayed:?} -> {after:?}"
+            );
+        }
+        shell.ui.now = 10.32 + AMBIENT_BLEND_SECS;
+        assert!(shell.refresh_detail_ambient());
+        let yellow = centre(&shell);
+        assert!(
+            yellow[0] > yellow[2] && yellow[1] > yellow[2],
+            "the retargeted blend lands on the new sample: {yellow:?}"
+        );
+    }
+
+    #[test]
+    fn a_pager_drag_folds_the_running_blend_into_the_base() {
+        let env = TestEnv::new("ambilight-blend-fold");
+        let mut shell = env.shell_with_posts(3);
+        let id = post_id(&shell, 0);
+        shell.open_detail(0);
+        shell.ui.now = 10.0;
+        assert!(shell.update_live_ambient(10.0, id, (7, 1), sampled([0, 180, 0, 255]), true));
+        assert!(shell.refresh_detail_ambient());
+        assert!(shell.update_live_ambient(10.2, id, (7, 2), sampled([30, 30, 220, 255]), true));
+        shell.ui.now = 10.27;
+        assert!(shell.refresh_detail_ambient(), "mid-blend rebuilds");
+
+        shell.detail.pager.set_width(1280.0);
+        shell.detail.pager.begin_drag(Point::new(640.0, 400.0));
+        assert!(shell.detail.pager.drag(Point::new(540.0, 400.0)));
+        shell.ui.now = 10.30;
+        assert!(
+            shell.refresh_detail_ambient(),
+            "the fold rebuilds for the drag"
+        );
+        assert!(
+            shell.detail.ambient.live_blend.is_none(),
+            "the pager owns the blend now"
+        );
+        let folded = centre(&shell);
+        assert!(
+            folded[2] > folded[1] && folded[1] > folded[0] && folded[1] > 10,
+            "the base is the mix at fold time (mostly blue, green still in it): {folded:?}"
+        );
+
+        assert!(shell.detail.pager.cancel(false));
+        for _ in 0..300 {
+            if !shell.detail.pager.tick(Duration::from_millis(16), false) {
+                break;
+            }
+        }
+        assert!(ambilight_settled(
+            &shell.detail.pager,
+            &shell.detail.dismiss
+        ));
+        shell.ui.now = 10.40;
+        // No rebuild is owed here: the next post has no ambient source, so
+        // the pager fraction was held at 0 in the key throughout the drag
+        // and the fold already painted the base. The texture is the fold.
+        shell.refresh_detail_ambient();
+        assert_eq!(
+            centre(&shell),
+            folded,
+            "the folded mix survives the round trip"
+        );
+
+        // The next sample blends from the folded mix, not from blue.
+        assert!(shell.update_live_ambient(
+            11.0,
+            id,
+            (7, 3),
+            sampled([220, 200, 30, 255]),
+            ambilight_settled(&shell.detail.pager, &shell.detail.dismiss),
+        ));
+        shell.ui.now = 11.0;
+        assert!(shell.refresh_detail_ambient());
+        assert_eq!(
+            centre(&shell),
+            folded,
+            "the new blend starts at the folded mix"
+        );
+        shell.ui.now = 11.0 + AMBIENT_BLEND_SECS;
+        assert!(shell.refresh_detail_ambient());
+        let yellow = centre(&shell);
+        assert!(
+            yellow[0] > yellow[2] && yellow[1] > yellow[2],
+            "the blend from the fold lands on yellow: {yellow:?}"
+        );
+    }
+
+    #[test]
+    fn wake_due_ticks_at_frame_cadence_while_blending_and_stops_at_rest() {
+        let env = TestEnv::new("ambilight-blend-wake");
+        let mut shell = env.shell_with_posts(3);
+        let id = post_id(&shell, 0);
+        shell.open_detail(0);
+        shell.ui.now = 10.0;
+        assert!(shell.update_live_ambient(10.0, id, (7, 1), sampled([0, 180, 0, 255]), true));
+        assert_eq!(
+            shell.detail_ambient_wake_due(10.0),
+            None,
+            "no blend, no wake"
+        );
+        assert!(shell.update_live_ambient(10.2, id, (7, 2), sampled([30, 30, 220, 255]), true));
+        let due = shell
+            .detail_ambient_wake_due(10.2)
+            .expect("a running blend arms frame-cadence wakes");
+        assert!(
+            due > Duration::ZERO && due <= Duration::from_secs_f64(AMBIENT_BLEND_FRAME_SECS + 1e-9),
+            "one frame tick: {due:?}"
+        );
+        shell.ui.now = 10.2 + AMBIENT_BLEND_SECS;
+        assert!(shell.refresh_detail_ambient(), "promotion");
+        assert_eq!(
+            shell.detail_ambient_wake_due(10.2 + AMBIENT_BLEND_SECS),
+            None,
+            "promoted: no wake left"
+        );
     }
 }
