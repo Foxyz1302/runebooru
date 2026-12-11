@@ -78,7 +78,7 @@ Source-only repo for now; no releases yet.
 
 ## Commands
 
-- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (375; +9 `leaf-pasteboard`, +4 `leaf-ui`).
+- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (381; +9 `leaf-pasteboard`, +4 `leaf-ui`; core via `core/Cargo.toml`).
 - Compiler cache: `kache` via `rustc-wrapper` in `~/.cargo/config.toml`
   (machine-global, wrapper line only — do not run `kache init`: no fish
   shims, daemon, or auto-delete wanted). Content-addressed store with
@@ -265,10 +265,25 @@ Source-only repo for now; no releases yet.
   `retry_detail_media`, which forgets the registry entry). While the sheet
   covers the chip, loading duplicates as a small pill there. Decoded-ok
   means `is_ready() && error().is_none()` (`image_decoded_ok`): Rune
-  settles decode errors as ready, and painting one is a blank quad. The
-  Display tier decodes with a 16384 px source-side budget
-  (`DETAIL_SOURCE_SIDE_PX`, output still capped by the scaled target) so
-  >8192 px panoramas downscale instead of failing. The spinner
+  settles decode errors as ready, and painting one is a blank quad. Every
+  scaled still load (Display, Large, grid tile, detail preview, ambient)
+  shares `detail_source_limits()`: source side 65536 px, source pixels
+  268,435,456, source alloc 1 GiB — all three bounds must move together,
+  because Rune clamps the *output* limits (`with_max_side` ≤ 8192,
+  `max_pixels` ≤ 8192², `max_alloc` ≤ 256 MiB in `rune-image`) and a
+  scaled load inherits them as source caps otherwise. Raising only the
+  side (the earlier 16384 fix) still rejected >67 MP / >256 MiB sources,
+  and the Native tier (`cache.file`, output-capped) rejected every
+  >8192 px side with the `image` crate's "Image size exceeds limit" on
+  every retry — the owner's deterministic failure card. So tier choice
+  is dims-aware (`detail_tier(..., post_dims)` +
+  `native_output_fits`): a source over the output caps takes the Large
+  tier (scaled to 8192 px delivered) instead of a guaranteed-fail
+  Native; the error→`detail_scaled_fallback` swap remains only as the
+  unknown-dims safety net, deduped by handle id so it cannot loop.
+  Streaming PNG / DCT JPEG paths stay bounded-working-set at these
+  source caps; non-streaming formats are bounded by the 256 MP /
+  1 GiB cap above. The spinner
   must be an *icon* leaf (ring + rotating arc, rune-kit pattern): Rune applies
   `LoopSpec` rotation only to icon leaves; text glyphs never turn. Detail
   downloads live in a model-side per-post registry (`DetailDownload`): Rune's
@@ -339,7 +354,12 @@ Source-only repo for now; no releases yet.
 - Animated detail images decode the Native tier on every platform
   (`ImageCache::file` keeps motion; `file_scaled` decodes frame 0 only — that
   was the Android GIF freeze). Stills stay Display on Android even zoomed.
-  Animated decodes are current-post-only in retention.
+  Animated decodes are current-post-only in retention. Exception: an
+  animated (or zoomed desktop still) source whose reported dims exceed
+  Rune's output caps (side > 8192 or > 67,108,864 px) takes the Large
+  tier — a scaled first frame at up to 8192 px delivered — because a
+  Native decode there can only settle "Image size exceeds limit";
+  motion is lost only where Native was impossible anyway.
 - Icons are Lucide glyphs from the bundled subset font
   (`rune/app/assets/lucide.ttf`, registered via `AppSpec::fonts`, family
   `"lucide"`); glyph constants and `icon_chip`/`icon_text_chip` helpers live in
@@ -377,13 +397,25 @@ Source-only repo for now; no releases yet.
   Neighbour previews use the retained zoom transform; unzoomed vertical
   release dismisses (media only; ambient fades with the dismiss offset).
   Pinch commits are `Tx::instant()` so zoom tracks fingers 1:1. Image zoom
-  ceilings are per-post dynamic: `clamp(native_max / contained_max_at_fit,
-  5, 16)` from `Post.width/height`, recomputed in `update_zoom_bounds` on
-  open/page change/layout with the kept zoom clamped into the new ceiling
-  (16x hard cap, no headroom past 1:1); videos and missing dims keep the
-  fixed 5x. Pinch, wheel zoom and double-tap all respect it (double-tap
-  step is `max(2.5, 1:1 scale)` clamped to the ceiling); `Zoom::reset`
-  keeps the native size/ceiling so an Escape reset doesn't drop the cap.
+  ceilings are per-post dynamic: `clamp(effective_max / contained_max_at_fit
+  * 2, 3, 24)` where effective is `Post.width/height` (both parsers store
+  the *file* dims there — Gelbooru/Sankaku `width`/`height`; sample and
+  preview dims are separate fields, pinned by parser tests in
+  `core/src/net_source.rs`) capped by `delivered_max_px` (what the tiers
+  actually decode: desktop zoomed stills/animated up to the 8192 px
+  Native/Large output cap, Android stills the 1600 pt Display target at
+  window scale). Recomputed in `update_zoom_bounds` on open/page
+  change/layout with the kept zoom clamped into the new ceiling.
+  Rationale (owner feel report): the old `clamp(native/contained, 5, 16)`
+  stopped *at* 1:1 with a 5x floor — small images over-zoomed into blur
+  and panoramas in small viewports could not reach 1:1. Now 2x headroom
+  past delivered 1:1 for inspection, a 3x floor, a 24x hard cap. Videos
+  keep the fixed 5x; images with missing dims get the 3x floor. Pinch,
+  wheel zoom, keyboard steps and double-tap all respect the same
+  ceiling (double-tap step is `max(2.5, delivered-1:1 scale)` clamped
+  to it — one double-tap lands on actual delivered pixels, pinch can
+  continue to the headroom cap); `Zoom::reset` keeps the native
+  size/ceiling so an Escape reset doesn't drop the cap.
   Ambient is one 64 px box-blurred `Pixels` texture — keep the baked recipe
   (owned static source). Live chrome frost is `El::backdrop_blur`, which
   exists at the pin (batched, compact union copy, CPU-parity); `El::shader`
@@ -566,8 +598,10 @@ Pending on-device checks, accumulated 2026-12-11:
   (no original-file/frame rows expected); GIF copy format after fix.
 - Video/media regression after pin bump: fixture 4K60 landscape
   (baseline p50 17.6/p95 34.0) and capped vertical (16.7/25.3) re-measure;
-  animated WebP playback; huge-panorama (>8192px) decode after fix.
-  Video round 2: stall a streamed video (Buffering chip with chrome
+  animated WebP playback; huge-panorama (>8192px) decode after fix;
+  retuned zoom ceilings feel on device (small image stops ~3x,
+  panorama goes past the old 16x stop, double-tap lands on delivered
+  1:1). Video round 2: stall a streamed video (Buffering chip with chrome
   hidden, frozen seek/digits, no snap-back on resume); volume slider
   drag audibility + persistence; touch-dragging the 80 pt slider.
 - Grid: real rotation anchor; tile fade-in cost at 120 Hz (toggle off

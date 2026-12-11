@@ -10,11 +10,60 @@ use super::video::VideoSource;
 
 /// Longest side of a decoded detail image, in points.
 pub const DETAIL_IMAGE_PX: f32 = 1600.0;
-/// Source-side budget for the *scaled* Display decode, in pixels. Rune's
-/// default caps a scaled load's source at 8192 px a side, which rejects
-/// 10000 px-wide panoramas before downscaling; the display tier's output
-/// stays capped by the scaled target, so only the source bound moves.
-pub const DETAIL_SOURCE_SIDE_PX: u32 = 16_384;
+/// Longest side, in device pixels, of the Large tier's scaled decode: the
+/// most Rune's *output* limits allow (`MAX_SIDE`, below). Used for zoomed
+/// stills (and oversized animations) whose native size exceeds those
+/// output caps, where a Native decode is guaranteed to fail.
+pub const DETAIL_LARGE_PX: u32 = 8192;
+/// Source budget for every *scaled* still decode (Display, Large, grid
+/// preview, ambient detail file), in pixels / total pixels / intermediate
+/// allocation bytes. Raising the side alone (the previous fix) still
+/// rejected real posts three ways through Rune's `image` crate path,
+/// whose error is the screenshot's "Image size exceeds limit":
+/// `with_max_side`/`max_pixels`/`max_alloc` are hard-clamped to Rune's
+/// global output ceiling in `rune-image` (`MAX_SIDE` 8192,
+/// `MAX_PIXELS` 8192² = 67,108,864, `MAX_ALLOC` 256 MiB in
+/// `crates/rune-image/src/lib.rs` + `limits.rs`), and a scaled load
+/// inherits those output caps as its source caps unless each source
+/// bound is raised separately. So side, pixels *and* alloc all move:
+/// 65536 px a side (any plausible panorama/scan; a streamed PNG row at
+/// that width is 256 KiB), 268,435,456 total source pixels (256 MP),
+/// 1 GiB intermediate allocation. The output stays capped by the scaled
+/// target (1600 pt Display, 8192 px Large), and the streaming PNG /
+/// DCT-scaled JPEG paths never allocate the full source — the alloc cap
+/// only binds non-streaming formats (interlaced/indexed PNG, WebP,
+/// AVIF, BMP), whose full decode is therefore bounded at 256 MP /
+/// 1 GiB RGBA. That is the documented total-pixel cap for stills.
+pub const DETAIL_SOURCE_SIDE_PX: u32 = 65_536;
+pub const DETAIL_SOURCE_PIXELS: u64 = 268_435_456;
+pub const DETAIL_SOURCE_ALLOC: u64 = 1_073_741_824;
+/// Rune's global *output* ceilings (`MAX_SIDE` / `MAX_PIXELS` in
+/// `rune-image`), restated because they are `pub(crate)` upstream. A
+/// Native decode can never exceed them, whatever limits are passed.
+pub const RUNE_OUTPUT_MAX_SIDE: u32 = 8192;
+pub const RUNE_OUTPUT_MAX_PIXELS: u64 = 67_108_864;
+
+/// The shared scaled-source budget for still loads. See
+/// [`DETAIL_SOURCE_SIDE_PX`].
+pub fn detail_source_limits() -> ImageLimits {
+    ImageLimits::new()
+        .with_max_source_side(DETAIL_SOURCE_SIDE_PX)
+        .with_max_source_pixels(DETAIL_SOURCE_PIXELS)
+        .with_max_source_alloc(DETAIL_SOURCE_ALLOC)
+}
+
+/// Whether a native decode of a `width`×`height` raster can fit Rune's
+/// output ceilings. False means `ImageCache::file` settles with
+/// "Image size exceeds limit" (the `image` crate's dimension error,
+/// surfaced before Rune's own budget check) — deterministically, on
+/// every retry.
+pub fn native_output_fits(width: u32, height: u32) -> bool {
+    width > 0
+        && height > 0
+        && width <= RUNE_OUTPUT_MAX_SIDE
+        && height <= RUNE_OUTPUT_MAX_SIDE
+        && (width as u64) * (height as u64) <= RUNE_OUTPUT_MAX_PIXELS
+}
 /// Decoded detail images kept around the current post.
 pub const DETAIL_IMAGE_LIMIT: usize = 3;
 /// Decoded RGBA allowed across the detail image map (mip 0 only).
@@ -26,6 +75,13 @@ pub const DETAIL_PATH_LIMIT: usize = 32;
 pub enum DetailTier {
     /// Downscaled to [`DETAIL_IMAGE_PX`]; frame 0 only for animations.
     Display,
+    /// Scaled to [`DETAIL_LARGE_PX`] device pixels under the raised
+    /// source budget; frame 0 only. For sources too large for a Native
+    /// decode's output caps: the largest decode Rune will actually
+    /// deliver for them (up to 8192 px a side), instead of a guaranteed
+    /// "Image size exceeds limit" failure. Zoom past the delivered
+    /// resolution upscales honestly.
+    Large,
     /// Native pixels, animation kept.
     Native,
 }
@@ -34,12 +90,47 @@ pub enum DetailTier {
 /// `file_scaled` decodes only the first frame, so Android GIFs froze. A
 /// static post upgrades to native only while zoomed, and never on
 /// Android (the downscaled decode is the perf/memory choice for stills).
-pub fn detail_tier(animated: bool, zoomed: bool) -> DetailTier {
+/// `native` is the post's reported file size when known: a source whose
+/// native decode cannot fit Rune's output caps ([`native_output_fits`])
+/// takes the Large tier instead of a Native decode that deterministically
+/// fails — for animations that trades motion for a first frame, which is
+/// what the old error→fallback swap ended up showing anyway, without the
+/// failure flash. Unknown dims keep the previous behaviour (Native, with
+/// the scaled fallback in `ensure_detail_media` as the safety net).
+pub fn detail_tier(animated: bool, zoomed: bool, native: Option<(u32, u32)>) -> DetailTier {
     if animated || (zoomed && !cfg!(target_os = "android")) {
-        DetailTier::Native
+        match native {
+            Some((width, height)) if !native_output_fits(width, height) => DetailTier::Large,
+            _ => DetailTier::Native,
+        }
     } else {
         DetailTier::Display
     }
+}
+
+/// The longest edge, in pixels, the tier stack will actually deliver for
+/// a still whose file long edge is `native_max` — the resolution the
+/// zoom ceiling is derived from (see `detail::zoom`). Desktop stills
+/// upgrade on zoom (Native up to Rune's output cap, Large beyond it),
+/// so they deliver up to 8192 px; Android stills never upgrade, so they
+/// deliver the Display target (`DETAIL_IMAGE_PX` at the window scale);
+/// animated media delivers Native/Large on every platform. Never more
+/// than the file itself.
+pub fn delivered_max_px(native_max: f32, animated: bool, scale: f32) -> f32 {
+    if !native_max.is_finite() || native_max <= 0.0 {
+        return 0.0;
+    }
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale.max(0.1)
+    } else {
+        1.0
+    };
+    let cap = if animated || !cfg!(target_os = "android") {
+        DETAIL_LARGE_PX as f32
+    } else {
+        DETAIL_IMAGE_PX * scale
+    };
+    native_max.min(cap)
 }
 
 pub fn detail_image(
@@ -50,16 +141,26 @@ pub fn detail_image(
     tier: DetailTier,
 ) -> Image {
     debug_assert!(
-        !animated || tier == DetailTier::Native,
-        "animated media must use the native tier to keep motion"
+        !animated || tier != DetailTier::Display,
+        "animated media must not use the first-frame Display tier to keep motion"
     );
     match tier {
-        DetailTier::Display => cache.file_scaled_with_limits(
-            path,
-            DETAIL_IMAGE_PX,
-            scale,
-            ImageLimits::new().with_max_source_side(DETAIL_SOURCE_SIDE_PX),
-        ),
+        DetailTier::Display => {
+            cache.file_scaled_with_limits(path, DETAIL_IMAGE_PX, scale, detail_source_limits())
+        }
+        DetailTier::Large => {
+            let scale = if scale.is_finite() && scale > 0.0 {
+                scale
+            } else {
+                1.0
+            };
+            cache.file_scaled_with_limits(
+                path,
+                DETAIL_LARGE_PX as f32 / scale,
+                scale,
+                detail_source_limits(),
+            )
+        }
         DetailTier::Native => cache.file(path, DETAIL_IMAGE_PX, scale),
     }
 }
@@ -69,12 +170,7 @@ pub fn detail_image(
 /// zoomed source cannot decode at native size within Rune's output limits,
 /// but still downscales fine).
 pub fn detail_scaled_fallback(cache: &ImageCache, path: &Path, scale: f32) -> Image {
-    cache.file_scaled_with_limits(
-        path,
-        DETAIL_IMAGE_PX,
-        scale,
-        ImageLimits::new().with_max_source_side(DETAIL_SOURCE_SIDE_PX),
-    )
+    cache.file_scaled_with_limits(path, DETAIL_IMAGE_PX, scale, detail_source_limits())
 }
 
 /// True once `image` decoded successfully. Rune reports `is_ready` for a
@@ -263,19 +359,88 @@ mod tests {
 
     #[test]
     fn native_tier_only_when_zoomed() {
-        assert_eq!(detail_tier(false, false), DetailTier::Display);
+        assert_eq!(detail_tier(false, false, None), DetailTier::Display);
         assert_eq!(
-            detail_tier(true, false),
+            detail_tier(true, false, None),
             DetailTier::Native,
             "animated media keeps motion on every platform"
         );
         if cfg!(target_os = "android") {
-            assert_eq!(detail_tier(false, true), DetailTier::Display);
-            assert_eq!(detail_tier(true, true), DetailTier::Native);
+            assert_eq!(detail_tier(false, true, None), DetailTier::Display);
+            assert_eq!(detail_tier(true, true, None), DetailTier::Native);
         } else {
-            assert_eq!(detail_tier(false, true), DetailTier::Native);
-            assert_eq!(detail_tier(true, false), DetailTier::Native);
+            assert_eq!(detail_tier(false, true, None), DetailTier::Native);
+            assert_eq!(detail_tier(true, false, None), DetailTier::Native);
         }
+    }
+
+    #[test]
+    fn oversized_native_takes_the_large_tier_not_a_guaranteed_failure() {
+        // 10000x2813 (the owner's panorama): side over Rune's 8192 output
+        // cap, so Native can only settle "Image size exceeds limit".
+        assert!(!native_output_fits(10_000, 2813));
+        assert_eq!(
+            detail_tier(false, true, Some((10_000, 2813))),
+            if cfg!(target_os = "android") {
+                DetailTier::Display
+            } else {
+                DetailTier::Large
+            }
+        );
+        assert_eq!(
+            detail_tier(true, false, Some((10_000, 2813))),
+            DetailTier::Large,
+            "an oversized animation gets a first frame instead of an error loop"
+        );
+        // Within the output caps the tier choice is unchanged.
+        assert!(native_output_fits(8192, 8192));
+        assert!(native_output_fits(3840, 2160));
+        assert_eq!(
+            detail_tier(true, false, Some((3840, 2160))),
+            DetailTier::Native
+        );
+        // Over the pixel cap on a legal side, and zero dims, never fit.
+        assert!(!native_output_fits(8000, 9000));
+        assert!(!native_output_fits(0, 100));
+        assert!(!native_output_fits(100, 0));
+    }
+
+    #[test]
+    fn scaled_source_limits_raise_all_three_bounds() {
+        // The previous fix raised only the source side; pixels and alloc
+        // still inherited the output caps (67,108,864 px / 256 MiB), so
+        // sources over either kept failing. All three must be raised.
+        let limits = detail_source_limits();
+        assert_eq!(limits.max_source_side(), DETAIL_SOURCE_SIDE_PX);
+        assert_eq!(limits.max_source_pixels(), DETAIL_SOURCE_PIXELS);
+        assert_eq!(limits.max_source_alloc(), DETAIL_SOURCE_ALLOC);
+        assert!(DETAIL_SOURCE_SIDE_PX > RUNE_OUTPUT_MAX_SIDE);
+        assert!(DETAIL_SOURCE_PIXELS > RUNE_OUTPUT_MAX_PIXELS);
+        assert_eq!(
+            DETAIL_SOURCE_PIXELS * 4,
+            DETAIL_SOURCE_ALLOC,
+            "the pixel cap and the alloc cap describe the same RGBA bound"
+        );
+        // Output limits stay at Rune's defaults: the scaled target caps
+        // the delivered size, never the source budget.
+        assert_eq!(limits.max_side(), RUNE_OUTPUT_MAX_SIDE);
+        assert_eq!(limits.max_pixels(), RUNE_OUTPUT_MAX_PIXELS);
+    }
+
+    #[test]
+    fn delivered_max_px_matches_the_tier_caps() {
+        // Small file: delivers itself on every platform/tier.
+        assert_eq!(delivered_max_px(640.0, false, 1.0), 640.0);
+        assert_eq!(delivered_max_px(640.0, true, 1.0), 640.0);
+        if cfg!(target_os = "android") {
+            assert_eq!(delivered_max_px(10_000.0, false, 2.0), 3200.0);
+            assert_eq!(delivered_max_px(10_000.0, true, 2.0), 8192.0);
+        } else {
+            assert_eq!(delivered_max_px(10_000.0, false, 1.0), 8192.0);
+            assert_eq!(delivered_max_px(10_000.0, false, 2.0), 8192.0);
+        }
+        assert_eq!(delivered_max_px(0.0, false, 1.0), 0.0);
+        assert_eq!(delivered_max_px(f32::NAN, false, 1.0), 0.0);
     }
 
     #[test]
@@ -314,22 +479,35 @@ mod tests {
         assert!(video_source_for(still, &video_paths, Some(location)).is_none());
     }
 
+    /// Stream-encode a solid RGB PNG row by row: huge dimensions, tiny
+    /// file, no full-frame buffer in the test itself.
+    fn write_solid_png(path: &Path, width: u32, height: u32) {
+        use std::io::Write as _;
+        let file = std::fs::File::create(path).expect("fixture PNG writes");
+        let mut encoder = png::Encoder::new(file, width, height);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
+        encoder.set_filter(png::Filter::NoFilter);
+        let mut writer = encoder.write_header().expect("PNG header writes");
+        let mut stream = writer.stream_writer().expect("PNG stream");
+        let row = [90u8, 120, 60].repeat(width as usize);
+        for _ in 0..height {
+            stream.write_all(&row).expect("PNG row writes");
+        }
+        stream.finish().expect("PNG finish");
+    }
+
+    fn fixture_path(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("leafbooru-detail-{tag}-{}.png", std::process::id()))
+    }
+
     #[test]
     fn display_tier_decodes_sources_wider_than_the_default_scaled_side_cap() {
         // A 9000 px-wide strip: over Rune's 8192 px default source side for
         // scaled loads, far under the Display tier's raised source budget.
-        let path = std::env::temp_dir().join(format!(
-            "leafbooru-detail-wide-strip-{}.png",
-            std::process::id()
-        ));
-        {
-            let img = image::ImageBuffer::from_pixel(9000, 16, image::Rgba([90, 120, 60, 255]));
-            let mut file = std::fs::File::create(&path).expect("wide fixture writes");
-            use image::ImageEncoder as _;
-            image::codecs::png::PngEncoder::new(&mut file)
-                .write_image(img.as_raw(), 9000, 16, image::ColorType::Rgba8.into())
-                .expect("wide fixture encodes");
-        }
+        let path = fixture_path("wide-strip");
+        write_solid_png(&path, 9000, 16);
         let cache = ImageCache::new(Arc::new(|| {}));
 
         let plain = cache.file_scaled(&path, DETAIL_IMAGE_PX, 1.0);
@@ -348,6 +526,92 @@ mod tests {
         assert!(
             size[0] <= DETAIL_IMAGE_PX as u32 && size[1] <= 16,
             "the output stays capped by the scaled target: {size:?}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn huge_strips_decode_through_display_fallback_and_large() {
+        // The owner's failure class, both orientations: 12000x64 was the
+        // requested synthetic case; 20000 a side is past even the old
+        // raised 16384 side budget, and past the 8192 Native cap.
+        let cache = ImageCache::new(Arc::new(|| {}));
+        for (tag, width, height) in [
+            ("strip-12000x64", 12_000, 64),
+            ("strip-20000x64", 20_000, 64),
+            ("strip-64x20000", 64, 20_000),
+        ] {
+            let path = fixture_path(tag);
+            write_solid_png(&path, width, height);
+
+            for (label, image, cap) in [
+                (
+                    "display",
+                    detail_image(&cache, &path, 1.0, false, DetailTier::Display),
+                    DETAIL_IMAGE_PX as u32,
+                ),
+                (
+                    "fallback",
+                    detail_scaled_fallback(&cache, &path, 1.0),
+                    DETAIL_IMAGE_PX as u32,
+                ),
+                (
+                    "large",
+                    detail_image(&cache, &path, 1.0, false, DetailTier::Large),
+                    DETAIL_LARGE_PX,
+                ),
+            ] {
+                let size = image
+                    .wait()
+                    .unwrap_or_else(|e| panic!("{label} decodes {width}x{height}: {e}"));
+                assert!(image_decoded_ok(&image), "{label} ok for {width}x{height}");
+                assert!(
+                    size[0].max(size[1]) <= cap,
+                    "{label} output long edge {} stays within {cap} for {width}x{height}",
+                    size[0].max(size[1])
+                );
+                assert!(
+                    size[0] >= 1 && size[1] >= 1,
+                    "{label} keeps both dimensions for {width}x{height}: {size:?}"
+                );
+            }
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    #[test]
+    fn display_decodes_over_the_default_source_pixel_cap() {
+        // 9000x8000 = 72 MP: over Rune's default scaled source budget
+        // (8192^2 px), under the raised one. Raising only the source
+        // side (the previous state) rejected exactly this.
+        let path = fixture_path("huge-pixels");
+        write_solid_png(&path, 9000, 8000);
+        let cache = ImageCache::new(Arc::new(|| {}));
+
+        let plain = cache.file_scaled(&path, DETAIL_IMAGE_PX, 1.0);
+        assert!(
+            plain.wait().is_err(),
+            "the default scaled limits reject a >67 MP source"
+        );
+
+        let display = detail_image(&cache, &path, 1.0, false, DetailTier::Display);
+        let size = display
+            .wait()
+            .expect("the Display tier downscales the 72 MP source");
+        assert!(image_decoded_ok(&display));
+        assert_eq!(
+            size[0], DETAIL_IMAGE_PX as u32,
+            "long edge at the target: {size:?}"
+        );
+        assert!(
+            size[1] <= 1423,
+            "short edge scaled proportionally: {size:?}"
+        );
+
+        let fallback = detail_scaled_fallback(&cache, &path, 1.0);
+        assert!(
+            fallback.wait().is_ok(),
+            "the failure-branch fallback decodes the 72 MP source too"
         );
         let _ = std::fs::remove_file(&path);
     }

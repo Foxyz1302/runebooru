@@ -243,7 +243,12 @@ impl Shell {
                 .get(index)
                 .and_then(|tile| tile.thumb_path.clone());
             if let (Some(path), Some(cache)) = (path, self.grid.cache.clone()) {
-                return Some(cache.file_scaled(&path, AMBIENT_SIZE as f32 / scale, scale));
+                return Some(cache.file_scaled_with_limits(
+                    &path,
+                    AMBIENT_SIZE as f32 / scale,
+                    scale,
+                    crate::detail::media::detail_source_limits(),
+                ));
             }
         }
         let ready = self
@@ -274,8 +279,7 @@ impl Shell {
                 path,
                 AMBIENT_SIZE as f32 / scale,
                 scale,
-                rune::ImageLimits::new()
-                    .with_max_source_side(crate::detail::media::DETAIL_SOURCE_SIDE_PX),
+                crate::detail::media::detail_source_limits(),
             ));
         }
         None

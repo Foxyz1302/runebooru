@@ -1282,6 +1282,68 @@ mod tests {
     }
 
     #[test]
+    fn gelbooru_post_dims_are_the_file_dims_not_the_sample_dims() {
+        // Gelbooru's `width`/`height` are the `file_url` image's dims;
+        // the sample and preview carry their own `sample_width` /
+        // `preview_width` fields. Post.width/height feed the detail
+        // zoom ceiling and the gated/failed cards, so they must be the
+        // file size — pin that against a payload where all three differ.
+        let value = serde_json::json!({
+            "post": [{
+                "id": "55",
+                "width": "10000",
+                "height": "2813",
+                "sample_width": "1200",
+                "sample_height": "338",
+                "preview_width": "250",
+                "preview_height": "70",
+                "file_url": "https://example.invalid/original.png",
+                "sample_url": "https://example.invalid/sample.jpg",
+                "preview_url": "https://example.invalid/preview.jpg",
+                "tags": "alpha",
+                "rating": "s"
+            }]
+        });
+        let (posts, _) = HttpBooru::parse_gelbooru(&value, 0, 20);
+        let post = &posts[0];
+        assert_eq!(post.width, 10_000, "width is the file_url image");
+        assert_eq!(post.height, 2813, "height is the file_url image");
+        assert_eq!(
+            post.sample_url.as_deref(),
+            Some("https://example.invalid/sample.jpg")
+        );
+        assert_eq!(post.file_url.as_deref(), Some("https://example.invalid/original.png"));
+    }
+
+    #[test]
+    fn sankaku_post_dims_are_the_file_dims_not_the_preview_dims() {
+        // Sankaku's `width`/`height` are the file's dims (the owner's
+        // 10000x2813 gated card read them from Post), distinct from any
+        // preview/sample sizing. Same pin as Gelbooru.
+        let value = serde_json::json!({
+            "data": [{
+                "id": "66",
+                "width": 10000,
+                "height": 2813,
+                "preview_width": 250,
+                "preview_height": 70,
+                "file_url": "https://example.invalid/original.png",
+                "sample_url": "https://example.invalid/sample.jpg",
+                "preview_url": "https://example.invalid/preview.jpg",
+                "total_score": 3,
+                "rating": "s",
+                "file_size": 30_000_000,
+                "tags": []
+            }]
+        });
+        let (posts, _) = HttpBooru::parse_sankaku(&value, 1, 20);
+        let post = &posts[0];
+        assert_eq!(post.width, 10_000, "width is the file size");
+        assert_eq!(post.height, 2813, "height is the file size");
+        assert_eq!(post.file_size, Some(30_000_000));
+    }
+
+    #[test]
     fn gelbooru_parses_extended_fields() {
         let value = serde_json::json!({
             "post": [{

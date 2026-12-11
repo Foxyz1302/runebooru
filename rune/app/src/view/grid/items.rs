@@ -134,9 +134,12 @@ impl GridItems {
         if let Some(image) = self.images.borrow().get(&tile.id).cloned() {
             return Some(image);
         }
-        let image = self
-            .cache
-            .file_scaled(path, self.tile_width.get(), self.scale.get());
+        let image = self.cache.file_scaled_with_limits(
+            path,
+            self.tile_width.get(),
+            self.scale.get(),
+            crate::detail::media::detail_source_limits(),
+        );
         self.images.borrow_mut().insert(tile.id, image.clone());
         let mut lru = self.lru.borrow_mut();
         if let Some(position) = lru.iter().position(|id| *id == tile.id) {

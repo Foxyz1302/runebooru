@@ -541,20 +541,40 @@ impl Shell {
             .unwrap_or(1.0);
         let (width, height) = contain_size(viewport.width, viewport.height, aspect);
         // Dynamic zoom ceiling for images, from the post's reported native
-        // dimensions: Zoom derives it from the contained size set below.
-        // Animated images take the same rule (they are still images).
-        // Videos keep the fixed cap: a live decoded surface is GPU-bound
-        // and there is no pixel-peeping need (owner asked for images), and
-        // posts reporting no dimensions fall back to the fixed cap too.
-        let native = post.and_then(|post| {
-            if post.is_video() || post.width == 0 || post.height == 0 {
-                None
-            } else {
-                Some(ZoomSize::new(post.width as f32, post.height as f32))
+        // dimensions capped by what the tiers deliver: Zoom derives it
+        // from the contained size set below. Animated images take the
+        // same rule (they are still images). Videos keep the fixed cap:
+        // a live decoded surface is GPU-bound and there is no
+        // pixel-peeping need (owner asked for images). Images with no
+        // reported dimensions get the dynamic floor instead of the
+        // fixed cap — there is no file size to derive a ceiling from,
+        // and the old 5x invited over-zooming blur.
+        let (native, delivered_max, fallback_max) = match &post {
+            Some(post) if !post.is_video() && post.width > 0 && post.height > 0 => {
+                let animated = self.detail_post_animated(post.id);
+                (
+                    Some(ZoomSize::new(post.width as f32, post.height as f32)),
+                    Some(crate::detail::media::delivered_max_px(
+                        post.width.max(post.height) as f32,
+                        animated,
+                        self.ui.scale.get(),
+                    )),
+                    crate::detail::zoom::DYNAMIC_MIN_SCALE,
+                )
             }
-        });
-        self.detail
-            .zoom
-            .set_bounds_and_native(viewport, ZoomSize::new(width, height), native);
+            // A video: the fixed cap, unchanged.
+            Some(post) if post.is_video() => (None, None, crate::detail::zoom::FIXED_MAX_SCALE),
+            // No post (layout before the page lands): the fixed cap.
+            None => (None, None, crate::detail::zoom::FIXED_MAX_SCALE),
+            // An image without reported dimensions: the dynamic floor.
+            _ => (None, None, crate::detail::zoom::DYNAMIC_MIN_SCALE),
+        };
+        self.detail.zoom.set_bounds_and_native(
+            viewport,
+            ZoomSize::new(width, height),
+            native,
+            delivered_max,
+            fallback_max,
+        );
     }
 }

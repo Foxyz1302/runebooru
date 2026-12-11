@@ -150,6 +150,11 @@ pub struct Post {
     /// alphanumeric IDs; `id` is a stable internal key and must not be
     /// displayed as the source ID.
     pub source_id: String,
+    /// File dimensions as reported by the source (`file_url` image),
+    /// not sample/preview dims: Sankaku `width`/`height`, Gelbooru
+    /// `width`/`height` (sample/preview have separate fields). 0 when
+    /// the source reports none. Feeds aspect layout, the detail zoom
+    /// ceiling and the gated/failed dimension readouts.
     pub width: u32,
     pub height: u32,
     pub tags: Vec<Tag>,
