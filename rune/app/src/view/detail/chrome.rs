@@ -197,7 +197,11 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
             .unwrap_or_default();
         let state = &shell.detail.video_state;
         let duration = shell.detail.video_duration.max(0.0);
-        let position = shell.detail.video_position.clamp(0.0, duration.max(0.0));
+        // Extrapolated between samples while playing, exact while
+        // scrubbing/paused (see `Shell::video_display_position`).
+        let position = shell
+            .video_display_position(shell.ui.now)
+            .clamp(0.0, duration.max(0.0));
         let has_session = shell.detail.video.is_some();
         let time_label = if shell.detail.video_ui_text.is_empty() {
             format!("{position:5.1} / {duration:5.1}")
@@ -276,6 +280,7 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
                                 |x: f32| f64::from((x / width).clamp(0.0, 1.0)) * duration;
                             match drag.phase {
                                 Phase::Down => {
+                                    s.detail.video_scrubbing = true;
                                     drag.data = s.detail.video_position as f32;
                                     s.seek_video_to(to_time(drag.x));
                                 }
@@ -290,6 +295,9 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
                                         to_time(drag.x)
                                     };
                                     s.seek_video_to(target);
+                                    s.detail.video_scrubbing = false;
+                                    s.detail.video_sampled_at = tx.clock();
+                                    s.detail.video_display_tick_at = 0.0;
                                 }
                             }
                         })

@@ -73,6 +73,18 @@ pub(crate) struct DetailState {
     pub(crate) video_ui_text: String,
     /// Last sampled playhead/duration, in seconds, for the scrub bar.
     pub(crate) video_position: f64,
+    /// Position the chrome renders at: the sampled playhead extrapolated
+    /// to `ui.now` while playing (see `Shell::video_display_position`),
+    /// refreshed by poll ticks and seeks. Equals `video_position` whenever
+    /// extrapolation is gated off (paused, buffering, scrubbing).
+    pub(crate) video_shown_position: f64,
+    /// True while the seek bar is being dragged: extrapolation is off and
+    /// the shown position is exactly the drag target, with no lag.
+    pub(crate) video_scrubbing: bool,
+    /// Last extrapolated-display tick (`ui.now` seconds). Poll also runs
+    /// on every video-frame wake, so the 50 ms display cadence is gated
+    /// on this instead of rebuilding the view per frame.
+    pub(crate) video_display_tick_at: f64,
     pub(crate) video_duration: f64,
     /// Cached extent in seconds (0 when a local file has no cache).
     pub(crate) video_buffered: f64,
@@ -174,6 +186,9 @@ impl Default for DetailState {
             buffering: false,
             video_ui_text: String::new(),
             video_position: 0.0,
+            video_shown_position: 0.0,
+            video_scrubbing: false,
+            video_display_tick_at: 0.0,
             video_duration: 0.0,
             video_buffered: 0.0,
             video_speed: 1.0,

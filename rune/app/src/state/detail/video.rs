@@ -22,6 +22,12 @@ const VIDEO_OPEN_POLL_MS: u64 = 100;
 /// Playing samples position/duration/buffering at this rate. Frames themselves
 /// bypass poll through `Pixels`; this timer only keeps a stalled stream alive.
 const VIDEO_SAMPLE_SECS: f64 = 0.5;
+/// While playing with chrome visible, poll ticks at this rate to advance
+/// the extrapolated (shown) position so the seek fill/knob and time label
+/// move smoothly between 0.5 s samples instead of stepping per sample.
+/// No tick runs while chrome is hidden, buffering, or scrubbing.
+const VIDEO_DISPLAY_TICK_MS: u64 = 50;
+const VIDEO_DISPLAY_TICK_SECS: f64 = 0.05;
 /// The scrub/control bar hides after this long without input while playing.
 const CHROME_HIDE_SECS: f64 = 3.0;
 /// How long a video double-tap feedback pill stays up before poll clears it
@@ -60,6 +66,8 @@ impl Shell {
         self.detail.buffering = false;
         self.detail.video_ui_text.clear();
         self.detail.video_position = 0.0;
+        self.detail.video_shown_position = 0.0;
+        self.detail.video_scrubbing = false;
         self.detail.video_duration = 0.0;
         self.detail.video_buffered = 0.0;
         self.detail.video_speed = 1.0;
@@ -153,6 +161,8 @@ impl Shell {
         self.detail.buffering = false;
         self.detail.video_ui_text.clear();
         self.detail.video_position = 0.0;
+        self.detail.video_shown_position = 0.0;
+        self.detail.video_scrubbing = false;
         self.detail.video_duration = 0.0;
         self.detail.video_buffered = 0.0;
         self.detail.video_speed = 1.0;
@@ -250,6 +260,7 @@ impl Shell {
                 self.detail.video_wait_started = 0.0;
                 self.detail.video_sampled_at = self.ui.now;
                 self.detail.video_position = 0.0;
+                self.detail.video_shown_position = 0.0;
                 self.detail.video_duration = 0.0;
                 self.detail.video_ui_text.clear();
                 self.arm_chrome_deadline_if_visible();
@@ -523,6 +534,7 @@ impl Shell {
         if !changed {
             return;
         }
+        self.freeze_display_position(self.ui.now);
         self.detail.video_state = if play {
             VideoState::Playing
         } else {
@@ -557,6 +569,10 @@ impl Shell {
         };
         if seeked {
             self.detail.video_position = target;
+            self.detail.video_shown_position = target;
+            if self.ui.now > 0.0 {
+                self.detail.video_sampled_at = self.ui.now;
+            }
             if matches!(self.detail.video_state, VideoState::Ended) {
                 self.detail.video_state = VideoState::Paused;
             }
@@ -586,6 +602,8 @@ impl Shell {
         }
         self.detail.video_state = VideoState::Playing;
         self.detail.video_position = 0.0;
+        self.detail.video_shown_position = 0.0;
+        self.detail.video_sampled_at = self.ui.now;
         self.detail.video_ui_text = format!("{:5.1} / {duration:5.1}", 0.0);
         self.arm_chrome_deadline_if_visible();
     }
@@ -622,11 +640,48 @@ impl Shell {
             .position(|speed| (speed - self.detail.video_speed).abs() < 0.01)
             .unwrap_or(1);
         let next = VIDEO_SPEEDS[(index + 1) % VIDEO_SPEEDS.len()];
+        self.freeze_display_position(self.ui.now);
         self.detail.video_speed = next;
         if let Some((_, session)) = &mut self.detail.video {
             session.set_speed(next);
         }
         self.arm_chrome_deadline_if_visible();
+    }
+
+    /// The playhead the chrome renders at `now`: the last sampled position
+    /// extrapolated by elapsed time × playback speed while playing, clamped
+    /// to the duration. Extrapolation is off whenever it would lie —
+    /// paused/ended/opening/failed, buffering (the sampled flag at sample
+    /// time), scrubbing (the drag target is exact), before the first
+    /// sample, or with no known duration — and falls back to the sampled
+    /// position. Each 0.5 s sample re-anchors it, so drift is bounded by
+    /// one sample interval plus any mid-interval buffering stall.
+    pub(crate) fn video_display_position(&self, now: f64) -> f64 {
+        let position = self.detail.video_position.max(0.0);
+        let duration = self.detail.video_duration.max(0.0);
+        if duration <= 0.0 {
+            return position;
+        }
+        let extrapolating = matches!(self.detail.video_state, VideoState::Playing)
+            && !self.detail.buffering
+            && !self.detail.video_scrubbing
+            && self.detail.video_sampled_at > 0.0;
+        if extrapolating {
+            let elapsed = (now - self.detail.video_sampled_at).max(0.0);
+            (position + elapsed * self.detail.video_speed.max(0.0)).clamp(0.0, duration)
+        } else {
+            position.clamp(0.0, duration)
+        }
+    }
+
+    /// Fold the extrapolated position back into the sampled anchor at
+    /// `now`, so a speed change or pause/resume continues from exactly
+    /// what was on screen instead of jumping by the stale-sample amount.
+    fn freeze_display_position(&mut self, now: f64) {
+        let shown = self.video_display_position(now);
+        self.detail.video_position = shown;
+        self.detail.video_shown_position = shown;
+        self.detail.video_sampled_at = now;
     }
 
     /// Poll while the detail page is up: attach frames, errors and the end of
@@ -736,6 +791,9 @@ impl Shell {
         if let Some((position, duration, buffered, buffering)) = sample {
             self.detail.video_sampled_at = now;
             self.detail.video_position = position;
+            if !self.detail.video_scrubbing {
+                self.detail.video_shown_position = position;
+            }
             self.detail.video_duration = duration;
             let buffered = if duration > 0.0 {
                 buffered.clamp(position, duration)
@@ -765,6 +823,7 @@ impl Shell {
             changed = true;
         } else if let Some((position, duration)) = ended {
             self.detail.video_position = position;
+            self.detail.video_shown_position = position;
             self.detail.video_duration = duration;
             self.detail.video_buffered = duration;
             self.detail.video_ui_text = format!("{position:5.1} / {duration:5.1}");
@@ -775,6 +834,36 @@ impl Shell {
             changed = true;
         }
 
+        // Extrapolated display tick: while playing with chrome on screen
+        // (the only time the seek bar/label exist), advance the shown
+        // position between samples so knob and label glide instead of
+        // stepping every 0.5 s. Hidden/buffering/scrubbing/paused skip it
+        // entirely — no wakes, no rebuilds — and samples keep `shown`
+        // current while hidden so a reveal lands at the right place.
+        let display_active = matches!(self.detail.video_state, VideoState::Playing)
+            && self.detail.chrome_visible
+            && !self.detail.buffering
+            && !self.detail.video_scrubbing
+            && self.detail.video_sampled_at > 0.0
+            && self.detail.video_duration > 0.0;
+        if display_active && now - self.detail.video_display_tick_at >= VIDEO_DISPLAY_TICK_SECS {
+            self.detail.video_display_tick_at = now;
+            let shown = self.video_display_position(now);
+            self.detail.video_shown_position = shown;
+            let text = format!(
+                "{shown:5.1} / {:5.1}",
+                self.detail.video_duration.max(0.0)
+            );
+            if text != self.detail.video_ui_text {
+                self.detail.video_ui_text = text;
+            }
+            changed = true;
+        }
+
+        let mut wake: Option<Duration> = None;
+        let mut arm_wake = |due: Duration| {
+            wake = Some(wake.map_or(due, |current: Duration| current.min(due)));
+        };
         if self.detail.chrome_visible && self.chrome_auto_hide_armed() {
             let deadline = *self
                 .detail
@@ -785,7 +874,7 @@ impl Shell {
                 self.detail.chrome_deadline = None;
                 changed = true;
             } else {
-                tx.wake_after(Duration::from_secs_f64(
+                arm_wake(Duration::from_secs_f64(
                     (deadline - now).min(VIDEO_SAMPLE_SECS),
                 ));
             }
@@ -796,8 +885,14 @@ impl Shell {
                 self.detail.chrome_deadline = None;
             }
             if matches!(self.detail.video_state, VideoState::Playing) {
-                tx.wake_after(Duration::from_secs_f64(VIDEO_SAMPLE_SECS));
+                arm_wake(Duration::from_secs_f64(VIDEO_SAMPLE_SECS));
             }
+        }
+        if display_active {
+            arm_wake(Duration::from_millis(VIDEO_DISPLAY_TICK_MS));
+        }
+        if let Some(due) = wake {
+            tx.wake_after(due);
         }
         // A poll commit is unprompted, so mounts/unmounts land at once and
         // the chrome/feedback fades would pop. When poll itself flipped
@@ -1088,6 +1183,102 @@ mod tests {
         shell.detail.sheet = false;
         shell.page = Page::Grid;
         assert!(!shell.video_cursor_should_hide(), "leaving detail shows it");
+    }
+
+    fn playing_shell(name: &str) -> Shell {
+        let env = TestEnv::new(name);
+        let mut shell = env.shell_with_posts(20);
+        let (index, id) = video_fixture(&mut shell);
+        shell.page = Page::Detail;
+        shell.detail.index = index;
+        shell.detail.video_request = Some((id, 1));
+        shell.detail.video_state = VideoState::Playing;
+        shell.detail.video_position = 10.0;
+        shell.detail.video_shown_position = 10.0;
+        shell.detail.video_duration = 60.0;
+        shell.detail.video_sampled_at = 100.0;
+        shell
+    }
+
+    #[test]
+    fn display_position_extrapolates_only_while_playing_cleanly() {
+        let mut shell = playing_shell("display-extrapolate");
+        assert!(
+            (shell.video_display_position(100.25) - 10.25).abs() < 1e-9,
+            "1x playback advances with the clock"
+        );
+        shell.detail.video_speed = 2.0;
+        assert!(
+            (shell.video_display_position(100.25) - 10.5).abs() < 1e-9,
+            "the extrapolation scales with playback speed"
+        );
+        shell.detail.video_speed = 1.0;
+        assert!(
+            (shell.video_display_position(200.0) - 60.0).abs() < 1e-9,
+            "extrapolation clamps at the duration"
+        );
+        assert!(
+            (shell.video_display_position(50.0) - 10.0).abs() < 1e-9,
+            "a clock before the sample anchor never rewinds"
+        );
+
+        shell.detail.buffering = true;
+        assert!(
+            (shell.video_display_position(100.25) - 10.0).abs() < 1e-9,
+            "buffering freezes the shown position at the sample"
+        );
+        shell.detail.buffering = false;
+        shell.detail.video_scrubbing = true;
+        assert!(
+            (shell.video_display_position(100.25) - 10.0).abs() < 1e-9,
+            "scrubbing shows the exact drag position"
+        );
+        shell.detail.video_scrubbing = false;
+        shell.detail.video_state = VideoState::Paused;
+        assert!(
+            (shell.video_display_position(100.25) - 10.0).abs() < 1e-9,
+            "paused shows the sampled position"
+        );
+        shell.detail.video_state = VideoState::Playing;
+        shell.detail.video_sampled_at = 0.0;
+        assert!(
+            (shell.video_display_position(100.25) - 10.0).abs() < 1e-9,
+            "before the first sample there is nothing to extrapolate from"
+        );
+    }
+
+    #[test]
+    fn poll_display_tick_advances_shown_between_samples_only_when_visible() {
+        let mut shell = playing_shell("display-tick");
+        let mut tx = Tx::default();
+        // Before the 0.5 s sample is due, the display tick still advances
+        // the shown position past the sampled one.
+        assert!(
+            shell.poll_video(100.3, &mut tx),
+            "the display tick reports a change between samples"
+        );
+        assert!(
+            (shell.detail.video_shown_position - 10.3).abs() < 1e-9,
+            "shown extrapolated 0.3 s past the sample, got {}",
+            shell.detail.video_shown_position
+        );
+        // Inside the same 50 ms tick window poll stays quiet (video-frame
+        // wakes must not rebuild the view every frame).
+        assert!(
+            !shell.poll_video(100.32, &mut tx),
+            "the 50 ms tick gate suppresses frame-rate rebuilds"
+        );
+        // Chrome hidden: no tick, shown frozen at the last tick/sample.
+        shell.detail.chrome_visible = false;
+        assert!(
+            !shell.poll_video(100.9, &mut tx),
+            "hidden chrome runs no display tick"
+        );
+        assert!(
+            (shell.detail.video_shown_position - 10.3).abs() < 1e-9,
+            "shown stays put while hidden, got {}",
+            shell.detail.video_shown_position
+        );
     }
 
     #[test]
