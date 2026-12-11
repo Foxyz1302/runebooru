@@ -6,10 +6,12 @@ mod grid_keys;
 pub(crate) mod hud;
 mod search_stack;
 mod settings;
+mod shortcuts;
 pub(crate) mod tasks;
 mod toast;
 
 pub(crate) use search_stack::SearchFrame;
+pub(crate) use shortcuts::is_copy_command;
 pub(crate) use toast::Toast;
 
 use std::cell::Cell;

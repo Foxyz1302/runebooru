@@ -31,6 +31,13 @@ impl Shell {
             return false;
         }
         self.grid.keyboard_focus.set(true);
+        // Ctrl/Cmd+C copies the selected post's link. Rune skips this
+        // handler entirely while a text field has focus, so a focused
+        // search field keeps its native text copy; the settings guard
+        // keeps the modal's keyboard ownership.
+        if super::is_copy_command(key) && !self.settings.open && !tx.text_focused() {
+            return self.copy_grid_link(tx);
+        }
         match &key.key {
             Key::Left => self.step_grid_active(-1, tx),
             Key::Right => self.step_grid_active(1, tx),

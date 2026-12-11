@@ -414,7 +414,7 @@ fn flush_settings(shell: &mut Shell, _tx: &mut Tx) {
     }
 }
 
-pub(crate) fn on_key(shell: &mut Shell, key: &rune::KeyEvent, _tx: &mut Tx) -> bool {
+pub(crate) fn on_key(shell: &mut Shell, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
     if shell.settings.open && matches!(key.key, rune::Key::Escape) {
         shell.settings.open = false;
         return true;
@@ -428,6 +428,17 @@ pub(crate) fn on_key(shell: &mut Shell, key: &rune::KeyEvent, _tx: &mut Tx) -> b
         && shell.pop_search_frame()
     {
         return true;
+    }
+    // Desktop shortcuts (see `state::shortcuts`): a focused text field
+    // keeps its native copy — Rune's editor consumes the edit command
+    // before this fallback, and `text_focused` guards the paths where
+    // this handler runs first. The settings panel's modal ownership
+    // above keeps every shortcut off while it is open.
+    if !shell.settings.open && !tx.text_focused() && crate::state::is_copy_command(key) {
+        return match shell.page {
+            Page::Detail => shell.copy_detail(tx),
+            Page::Grid => shell.copy_grid_link(tx),
+        };
     }
     if shell.page != Page::Detail {
         return false;
