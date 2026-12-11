@@ -12,7 +12,7 @@ mod toast;
 
 pub(crate) use search_stack::{ContentAnim, SearchFrame};
 pub(crate) use shortcuts::{DetailShortcut, GridShortcut, grid_shortcut};
-pub(crate) use toast::Toast;
+pub(crate) use leaf_ui::ToastState;
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -57,12 +57,11 @@ pub(crate) struct UiState {
     /// draws under the navigation bar.
     pub(crate) safe_bottom: Cell<f32>,
     pub(crate) status: String,
-    /// The one transient toast (see `toast.rs`): text toasts for copy
-    /// feedback, kind-coded toasts for video double-tap feedback.
-    pub(crate) toast: Option<Toast>,
-    /// Monotonic counter bumped per toast show so repeats remount the pill;
-    /// persists after a toast expires/clears.
-    pub(crate) toast_seq: u64,
+    /// The one transient toast (leaf-ui `ToastState`, adapted in
+    /// `toast.rs`): text toasts for copy feedback, kind-coded toasts for
+    /// video double-tap feedback. The sequence counter lives in the
+    /// state and persists across toasts.
+    pub(crate) toast: ToastState<DetailFeedback>,
     /// Last 4 Hz frame sample; drawn only while `settings.perf_hud` is on.
     pub(crate) frame_stats: FrameStats,
     pub(crate) now: f64,
@@ -83,8 +82,7 @@ impl Default for UiState {
             safe_top: Cell::new(0.0),
             safe_bottom: Cell::new(0.0),
             status: String::new(),
-            toast: None,
-            toast_seq: 0,
+            toast: ToastState::new(),
             frame_stats: FrameStats::default(),
             now: 0.0,
             last_now: 0.0,
@@ -109,6 +107,9 @@ pub struct Shell {
     pub(crate) detail: DetailState,
     pub(crate) settings: SettingsState,
     pub(crate) tasks: Tasks,
+    /// Clipboard copies with honest sizes (leaf-pasteboard); its worker
+    /// settles from `poll_pasteboard` in `shortcuts.rs`.
+    pub(crate) pasteboard: leaf_pasteboard::Pasteboard<Shell>,
     pub(crate) ui: UiState,
 }
 
@@ -165,6 +166,7 @@ impl Shell {
             detail: DetailState::default(),
             settings: SettingsState::default(),
             tasks: Tasks::default(),
+            pasteboard: leaf_pasteboard::Pasteboard::default(),
             ui: UiState::default(),
         }
     }

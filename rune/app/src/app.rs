@@ -26,6 +26,7 @@ pub fn setup(shell: &mut Shell, waker: Waker) {
     shell.tasks.video_open.set_waker(waker.clone());
     shell.tasks.auth.set_waker(waker.clone());
     shell.tasks.cache_scan.set_waker(waker.clone());
+    shell.pasteboard.set_waker(waker.clone());
     shell.grid.cache = Some(Rc::new(ImageCache::new(waker.clone())));
     *shell.grid.items.borrow_mut() = None;
     let thumbs = ThumbPool::new(Arc::clone(&model));
@@ -84,6 +85,9 @@ pub fn poll(shell: &mut Shell, now: f64, tx: &mut Tx) -> bool {
     let frame_dt = now - shell.ui.last_now;
     shell.ui.now = now;
     if shell.poll_toast(now, tx) {
+        changed = true;
+    }
+    if shell.poll_pasteboard(tx) {
         changed = true;
     }
     shell.sync_video_cursor(tx);

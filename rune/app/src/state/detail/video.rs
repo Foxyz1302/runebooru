@@ -589,7 +589,7 @@ impl Shell {
         let Some(kind) = self.detail_feedback_for_double_tap(x, width) else {
             return;
         };
-        self.show_toast("", None, Some(kind), DETAIL_FEEDBACK_SECS, now);
+        self.show_feedback_toast(kind, DETAIL_FEEDBACK_SECS, now);
     }
 
     fn detail_feedback_for_double_tap(
