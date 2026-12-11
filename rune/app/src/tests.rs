@@ -293,7 +293,7 @@ fn page_size_slider_index_and_model_setter_normalize() {
 
 #[test]
 fn the_shell_lays_out_a_grid_and_reports_the_fixture_source() {
-<    // Isolated fixture shell: `Shell::new()` would read the developer's
+    // Isolated fixture shell: `Shell::new()` would read the developer's
     // live config (whose page size need not be the default).
     let env = TestEnv::new("shell-layout");
     let mut rt = rune::Runtime::new(

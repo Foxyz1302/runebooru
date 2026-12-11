@@ -10,7 +10,7 @@ mod shortcuts;
 pub(crate) mod tasks;
 mod toast;
 
-<pub(crate) use search_stack::{ContentAnim, SearchFrame};
+pub(crate) use search_stack::{ContentAnim, SearchFrame};
 pub(crate) use shortcuts::{DetailShortcut, GridShortcut, grid_shortcut};
 pub(crate) use toast::Toast;
 
@@ -26,7 +26,7 @@ use crate::util::cli::PendingIntent;
 use hud::FrameStats;
 
 use detail::DetailState;
-<pub(crate) use detail::{
+pub(crate) use detail::{
     DetailFeedback, DigitRoll, TimeLabelFormat, VideoState, format_time_pair, time_label_format,
 };
 use grid::GridState;

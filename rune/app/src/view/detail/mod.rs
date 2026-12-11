@@ -121,7 +121,7 @@ pub(crate) fn detail_view(shell: &Shell, cx: &mut Cx<Shell>, theme: &tok::Theme)
     {
         root = root.child(sheet);
     }
-<    // Media affordances (gated/failed/loading-over-sheet) mount above the
+    // Media affordances (gated/failed/loading-over-sheet) mount above the
     // sheet and its scrim so they paint and take presses there.
     if let Some(overlay) = media::detail_media_overlay(shell, theme, [top, right, bottom, left]) {
         root = root.child(overlay);
