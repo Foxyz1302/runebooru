@@ -535,6 +535,15 @@ mod tests {
         assert_eq!(volume["range"][1], 0.0);
         assert_eq!(volume["range"][2], 100.0);
         assert_eq!(volume["range"][3], 1.0);
+
+        // The page-size slider steps option indices (Flutter's discrete
+        // sizes are not evenly spaced); the default 20 sits at index 3.
+        let page_size =
+            find_a11y(&tree, "page-size-slider").expect("page size slider in the a11y tree");
+        assert_eq!(page_size["role"], "slider");
+        assert_eq!(page_size["name"], "posts per page");
+        assert_eq!(page_size["range"], json!([3.0, 0.0, 8.0, 1.0]));
+        assert_eq!(page_size["value"], "20 posts");
     }
 
     #[test]

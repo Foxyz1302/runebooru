@@ -216,6 +216,82 @@ fn config_schema_is_unchanged() {
 }
 
 #[test]
+fn page_size_setting_drives_the_initial_and_next_page_requests() {
+    let env = TestEnv::new("page-size-requests");
+    let mut settings = StoredSettings::default();
+    settings.source = SOURCE_FIXTURE.to_owned();
+    settings.page_size = 40;
+    let model = Arc::new(
+        AppModel::with_paths(settings, env.config_path(), env.cache_root())
+            .expect("fixture model"),
+    );
+    assert_eq!(model.page_size(), 40);
+
+    let mut shell = Shell::with_model(Ok(model.clone()));
+    crate::app::setup(&mut shell, noop_waker());
+    let mut rt = rune::Runtime::new(shell, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+    rt.poll = Some(crate::app::poll);
+    rt.update(|shell, tx| shell.on_ready(tx));
+    assert!(rt.state.grid.searching, "on_ready starts the restored search");
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while (rt.state.grid.searching || model.post_count() == 0) && Instant::now() < deadline {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(model.post_count(), 40, "the first page uses the setting");
+    assert_eq!(rt.state.grid.tiles.borrow().len(), 40);
+
+    // The near-end latch may already have queued the next page while the
+    // first layout settled, so measure the page by its size, not by an
+    // absolute count: one more page adds exactly the setting's worth.
+    let before = model.post_count();
+    rt.update(|shell, _| shell.request_more());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while model.post_count() < before + 40 && Instant::now() < deadline {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(
+        model.post_count(),
+        before + 40,
+        "the next page uses the setting too"
+    );
+    assert_eq!(rt.state.grid.tiles.borrow().len(), model.post_count());
+}
+
+#[test]
+fn page_size_slider_index_and_model_setter_normalize() {
+    let env = TestEnv::new("page-size-setter");
+    let mut shell = env.shell();
+    let model = shell.model().expect("fixture model").clone();
+    assert_eq!(model.page_size(), PAGE_SIZE);
+
+    shell.set_page_size_index(5.0);
+    assert_eq!(model.page_size(), 40, "index 5 is the 40 option");
+    let stored = model
+        .settings
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .page_size;
+    assert_eq!(stored, 40);
+
+    shell.set_page_size_index(99.0);
+    assert_eq!(model.page_size(), 100, "the index clamps to the last option");
+    shell.set_page_size_index(-3.0);
+    assert_eq!(model.page_size(), 5, "the index clamps to the first option");
+
+    model.set_page_size(25);
+    assert_eq!(model.page_size(), 20, "a tie snaps to the smaller option");
+
+    // A stored setting applies on its own (the grid reads it fresh).
+    model
+        .settings
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .page_size = 75;
+    assert_eq!(model.page_size(), 75);
+}
+
+#[test]
 fn the_shell_lays_out_a_grid_and_reports_the_fixture_source() {
     let mut rt = rune::Runtime::new(
         Shell::new(),

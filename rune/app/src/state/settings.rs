@@ -6,7 +6,7 @@ use leafbooru_core::net_source::SourceCredentials;
 use rune::TextEdit;
 
 use crate::grid::tile::TileState;
-use crate::model::{AppModel, SourceChoice};
+use crate::model::{AppModel, PAGE_SIZE_OPTIONS, SourceChoice, page_size_at_index};
 
 use super::Shell;
 use super::tasks::{AuthAnswer, CacheAnswer};
@@ -257,6 +257,17 @@ impl Shell {
     pub(crate) fn set_large_image_mb(&mut self, value: f32) {
         let mb = value.round().clamp(0.0, 100.0) as u32;
         self.update_settings(|settings| settings.large_image_mb = mb);
+    }
+
+    /// Posts per page, set by slider index over `PAGE_SIZE_OPTIONS` (the
+    /// Flutter slider steps indices, not sizes, because the offered sizes
+    /// are not evenly spaced).
+    pub(crate) fn set_page_size_index(&mut self, index: f32) {
+        let last = (PAGE_SIZE_OPTIONS.len() - 1) as f32;
+        let option = page_size_at_index(index.round().clamp(0.0, last) as usize);
+        if let Some(model) = self.model().cloned() {
+            model.set_page_size(option);
+        }
     }
 
     pub(crate) fn paste_account(&mut self) {

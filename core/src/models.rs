@@ -17,10 +17,47 @@ pub enum CoreError {
 pub type Result<T> = std::result::Result<T, CoreError>;
 pub type PostId = u64;
 
-/// Requested page size; matches the Flutter reference and the Sankaku cap.
+/// Default requested page size; matches the Flutter reference and the
+/// Sankaku cap. Kept as the fallback for queries built without a setting.
 pub const PAGE_SIZE: u32 = 20;
+/// The page sizes the settings slider offers, mirroring the Flutter
+/// reference (`postsPerPage` in its settings sheet). Both sources take the
+/// same value; neither client clamps it per source.
+pub const PAGE_SIZE_OPTIONS: [u32; 9] = [5, 10, 15, 20, 30, 40, 50, 75, 100];
 /// Anonymous Sankaku browsing stops at 200 posts.
 pub const GUEST_POST_CAP: usize = 200;
+
+/// Snap an arbitrary page size to the nearest offered option (ties go to
+/// the smaller option, so a hand-edited value never requests more than the
+/// closest step below it). Values below/above the ends clamp to them.
+pub fn normalize_page_size(value: u32) -> u32 {
+    let mut best = PAGE_SIZE_OPTIONS[0];
+    let mut best_distance = value.abs_diff(best);
+    for option in PAGE_SIZE_OPTIONS.iter().skip(1) {
+        let distance = value.abs_diff(*option);
+        if distance < best_distance {
+            best = *option;
+            best_distance = distance;
+        }
+    }
+    best
+}
+
+/// Index of `value` (normalized first) in [`PAGE_SIZE_OPTIONS`], for
+/// sliders that step over indices rather than sizes.
+pub fn page_size_index(value: u32) -> usize {
+    let normalized = normalize_page_size(value);
+    PAGE_SIZE_OPTIONS
+        .iter()
+        .position(|option| *option == normalized)
+        .unwrap_or(0)
+}
+
+/// The option at `index`, clamped to the offered range like the Flutter
+/// slider's clamped index.
+pub fn page_size_at_index(index: usize) -> u32 {
+    PAGE_SIZE_OPTIONS[index.min(PAGE_SIZE_OPTIONS.len() - 1)]
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MediaKind {
@@ -254,6 +291,34 @@ mod tests {
         assert_eq!(PAGE_SIZE, 20);
         assert_eq!(SearchQuery::new("").limit, PAGE_SIZE);
         assert_eq!(GUEST_POST_CAP, 200);
+    }
+
+    #[test]
+    fn page_size_options_match_the_flutter_slider() {
+        assert_eq!(PAGE_SIZE_OPTIONS, [5, 10, 15, 20, 30, 40, 50, 75, 100]);
+        assert!(PAGE_SIZE_OPTIONS.contains(&PAGE_SIZE));
+        for (index, option) in PAGE_SIZE_OPTIONS.iter().enumerate() {
+            assert_eq!(page_size_at_index(index), *option);
+            assert_eq!(page_size_index(*option), index);
+        }
+        assert_eq!(page_size_at_index(usize::MAX), 100);
+    }
+
+    #[test]
+    fn normalize_page_size_snaps_to_the_nearest_option() {
+        assert_eq!(normalize_page_size(0), 5);
+        assert_eq!(normalize_page_size(4), 5);
+        assert_eq!(normalize_page_size(7), 5);
+        assert_eq!(normalize_page_size(8), 10);
+        assert_eq!(normalize_page_size(17), 15);
+        assert_eq!(normalize_page_size(20), 20);
+        assert_eq!(normalize_page_size(25), 20, "a tie takes the smaller option");
+        assert_eq!(normalize_page_size(26), 30);
+        assert_eq!(normalize_page_size(62), 50);
+        assert_eq!(normalize_page_size(63), 75);
+        assert_eq!(normalize_page_size(1000), 100);
+        assert_eq!(page_size_index(25), page_size_index(20));
+        assert_eq!(page_size_index(0), 0);
     }
 
     #[test]

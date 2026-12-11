@@ -24,8 +24,9 @@ pub use layout::{
     justified_layout, waterfall_layout,
 };
 pub use models::{
-    CoreError, GUEST_POST_CAP, MediaData, MediaKind, MediaLocation, MediaVariant, PAGE_SIZE, Page,
-    Post, PostId, Result, SearchQuery, Tag, TagBadge, TagKind, tile_tag_badges,
+    CoreError, GUEST_POST_CAP, MediaData, MediaKind, MediaLocation, MediaVariant, PAGE_SIZE,
+    PAGE_SIZE_OPTIONS, Page, Post, PostId, Result, SearchQuery, Tag, TagBadge, TagKind,
+    normalize_page_size, page_size_at_index, page_size_index, tile_tag_badges,
 };
 pub use net_source::{BooruKind, HttpBooru, SourceCredentials};
 pub use source::BooruSource;
@@ -162,6 +163,28 @@ mod tests {
         assert_eq!(s.selected_index(), None);
         s.search("").unwrap();
         assert_eq!(s.post_count(), 20);
+    }
+
+    #[test]
+    fn app_state_page_size_drives_search_and_more() {
+        let mut s = state();
+        assert_eq!(s.page_size(), PAGE_SIZE);
+        s.set_page_size(0);
+        assert_eq!(s.page_size(), 5, "an out-of-range size snaps to an option");
+        s.set_page_size(25);
+        assert_eq!(s.page_size(), 20, "a tie snaps to the smaller option");
+
+        s.set_page_size(40);
+        assert_eq!(s.page_size(), 40);
+        s.search("synthetic").unwrap();
+        assert_eq!(s.post_count(), 40);
+        assert!(s.has_more());
+        let next = s.next_page_query().expect("a second page is available");
+        assert_eq!(next.limit, 40);
+        assert_eq!(next.page, 1);
+        s.load_more().unwrap();
+        assert_eq!(s.post_count(), 60, "the fixture holds 60 posts in all");
+        assert!(!s.has_more());
     }
 
     #[test]
