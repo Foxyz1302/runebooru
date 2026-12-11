@@ -3,7 +3,9 @@
 use rune::tok::{self, type_};
 use rune::{Curve, Drag, Easing, El, Phase, Transition, Tx, col, el, row, text};
 
-use crate::state::{DigitRoll, Shell, VideoState};
+use crate::state::{
+    DigitRoll, Shell, TimeLabelFormat, VideoState, format_time_pair, time_label_format,
+};
 use crate::view::controls::{
     action_chip, caption_backdrop, icon_chip, icon_text, icon_text_chip, icons,
 };
@@ -82,39 +84,84 @@ fn digit_cell(roll: &DigitRoll, key: String, theme: &tok::Theme) -> El {
     }
 }
 
-/// One side (elapsed or total) of the rolling time label: integer digit
-/// cells most-significant first, the point, then the tenths cell. Place
-/// indices run from the right (1 = ones … 0 = tenths) so cells keep
-/// their identity when a new leading place appears at 10/100/… seconds.
-fn time_side(rolls: &[DigitRoll], prefix: &str, theme: &tok::Theme) -> El {
+/// One side (elapsed or total) of the rolling time label. In the
+/// tenths format the integer digit cells run most-significant first,
+/// then the point and the tenths cell; place indices run from the
+/// right (1 = ones … 0 = tenths) so cells keep their identity when a
+/// new leading place appears at 10/100/… seconds. In the whole-seconds
+/// format the places are seconds ones/tens (0/1) behind a colon and
+/// minutes ones and up (2, 3, …) ahead of it, blank-padded to the
+/// widest minute place either side carries.
+fn time_side(
+    rolls: &[DigitRoll],
+    prefix: &str,
+    theme: &tok::Theme,
+    format: TimeLabelFormat,
+    top: usize,
+) -> El {
     let font = type_::MONO_CAPTION.mono();
-    // At least three integer places, matching the old `{:5.1}` padding,
-    // so the label width is stable until a fourth place really appears.
-    let top = (1..rolls.len())
-        .rev()
-        .find(|&index| rolls[index].digit.is_some())
-        .unwrap_or(1)
-        .max(3)
-        .min(rolls.len() - 1);
     let mut side = row().key(prefix.to_owned()).gap(0.0).items_center();
-    for index in (1..=top).rev() {
-        side = side.child(digit_cell(
-            &rolls[index],
-            format!("{prefix}-{index}"),
-            theme,
-        ));
+    match format {
+        TimeLabelFormat::Tenths => {
+            for index in (1..=top).rev() {
+                side = side.child(digit_cell(
+                    &rolls[index],
+                    format!("{prefix}-{index}"),
+                    theme,
+                ));
+            }
+            side = side.child(
+                text(".")
+                    .key(format!("{prefix}-point"))
+                    .font(font)
+                    .color(theme.text_secondary),
+            );
+            side = side.child(digit_cell(&rolls[0], format!("{prefix}-0"), theme));
+        }
+        TimeLabelFormat::MinutesSeconds => {
+            for index in (2..=top).rev() {
+                side = side.child(digit_cell(
+                    &rolls[index],
+                    format!("{prefix}-{index}"),
+                    theme,
+                ));
+            }
+            side = side
+                .child(
+                    text(":")
+                        .key(format!("{prefix}-colon"))
+                        .font(font)
+                        .color(theme.text_secondary),
+                )
+                .child(digit_cell(&rolls[1], format!("{prefix}-1"), theme))
+                .child(digit_cell(&rolls[0], format!("{prefix}-0"), theme));
+        }
     }
-    side = side.child(
-        text(".")
-            .key(format!("{prefix}-point"))
-            .font(font)
-            .color(theme.text_secondary),
-    );
-    side = side.child(digit_cell(&rolls[0], format!("{prefix}-0"), theme));
     side
 }
 
 fn video_time_label(shell: &Shell, theme: &tok::Theme) -> El {
+    let format = time_label_format(shell.detail.video_duration.max(0.0));
+    // Both sides render to the same top place (the widest either side
+    // carries, with the format's floor: three integer places in the
+    // tenths format, matching the old `{:5.1}` padding), so the point
+    // / colon and the seconds columns stay aligned as the elapsed side
+    // grows into places the total already occupies.
+    let floor = match format {
+        TimeLabelFormat::Tenths => 3,
+        TimeLabelFormat::MinutesSeconds => 2,
+    };
+    let top = [shell.detail.elapsed_rolls, shell.detail.total_rolls]
+        .iter()
+        .map(|rolls| {
+            (floor..rolls.len())
+                .rev()
+                .find(|&index| rolls[index].digit.is_some())
+                .unwrap_or(floor)
+        })
+        .max()
+        .unwrap_or(floor)
+        .min(shell.detail.elapsed_rolls.len() - 1);
     row()
         .key("video-time")
         .gap(0.0)
@@ -123,13 +170,21 @@ fn video_time_label(shell: &Shell, theme: &tok::Theme) -> El {
             &shell.detail.elapsed_rolls,
             "video-time-elapsed",
             theme,
+            format,
+            top,
         ))
         .child(
             text(" / ")
                 .font(type_::MONO_CAPTION.mono())
                 .color(theme.text_secondary),
         )
-        .child(time_side(&shell.detail.total_rolls, "video-time-total", theme))
+        .child(time_side(
+            &shell.detail.total_rolls,
+            "video-time-total",
+            theme,
+            format,
+            top,
+        ))
 }
 
 fn speed_label(speed: f64) -> String {
@@ -352,7 +407,7 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
                         .label("Playback position")
                         .range_value(position, 0.0, duration.max(1e-6))
                         .range_step(5.0)
-                        .a11y_value(format!("{position:.1} / {duration:.1} s"))
+                        .a11y_value(format_time_pair(position, duration))
                         .focusable(true)
                         .keyboard_focus_only()
                         .absolute(bar_left, safe_top + (content_height - 72.0).max(EDGE))
@@ -712,9 +767,9 @@ mod tests {
             .presented("titlebar-backdrop")
             .expect("the caption backdrop stays mounted when chrome hides");
         assert!(
-            (backdrop[0] - 1136.0).abs() <= 0.5
+            (backdrop[0] - 1148.0).abs() <= 0.5
                 && (backdrop[1] - 5.0).abs() <= 0.5
-                && (backdrop[2] - 138.0).abs() <= 0.5
+                && (backdrop[2] - 126.0).abs() <= 0.5
                 && (backdrop[3] - 34.0).abs() <= 0.5,
             "the backdrop keeps its place behind the window controls: {backdrop:?}"
         );
@@ -789,7 +844,7 @@ mod tests {
         assert_eq!(scrub["role"], "slider");
         assert_eq!(scrub["name"], "Playback position");
         assert_eq!(scrub["range"], serde_json::json!([1.0, 0.0, 3.0, 5.0]));
-        assert_eq!(scrub["value"], "1.0 / 3.0 s");
+        assert_eq!(scrub["value"], "1.0 / 3.0");
         assert!(rt.find("video-controls").is_some());
         assert!(rt.find("video-retry").is_none());
     }
@@ -839,6 +894,45 @@ mod tests {
         assert!(
             rt.find("video-time-elapsed-4").is_none(),
             "no fourth integer place at 1.0 s"
+        );
+    }
+
+    #[test]
+    fn video_time_label_renders_mmss_cells_for_long_videos() {
+        // Ended renders the label without a session (playing/paused gate
+        // theirs on a live session).
+        let (mut rt, _tree) = video_shell("video-time-mmss", VideoState::Ended);
+        rt.update(|shell, _tx| {
+            // 1:05 of 12:34: the elapsed side blank-pads its minutes
+            // tens place so both colons and seconds columns align.
+            shell.detail.video_shown_position = 65.0;
+            shell.detail.video_duration = 754.0;
+            shell.refresh_time_digits(10.0);
+        });
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        for key in [
+            "video-time-elapsed-3",
+            "video-time-elapsed-2",
+            "video-time-elapsed-colon",
+            "video-time-elapsed-1",
+            "video-time-elapsed-0",
+            "video-time-total-3",
+            "video-time-total-2",
+            "video-time-total-colon",
+            "video-time-total-1",
+            "video-time-total-0",
+        ] {
+            assert!(rt.find(key).is_some(), "digit cell {key} is mounted");
+        }
+        assert!(
+            rt.find("video-time-elapsed-point").is_none()
+                && rt.find("video-time-total-point").is_none(),
+            "long videos carry no decimal point"
+        );
+        assert!(
+            rt.find("video-time-elapsed-4").is_none(),
+            "no hundreds-of-minutes place at 12:34"
         );
     }
 

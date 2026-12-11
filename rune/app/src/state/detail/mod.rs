@@ -39,8 +39,65 @@ pub(crate) struct DigitRoll {
     pub(crate) from: f32,
     pub(crate) target: f32,
     pub(crate) start: f64,
+    pub(crate) duration: f64,
     pub(crate) active: bool,
     pub(crate) digit: Option<u8>,
+}
+
+/// Totals below this keep a tenths digit; at or above it the label drops
+/// the decimal entirely (`m:ss`). 60 s is where the tenths digit stops
+/// carrying information (a tenth of a minute) and the minutes format
+/// becomes the natural reading, so the spin there is pure noise. The
+/// format is chosen from the total alone, so it is fixed for a video
+/// once the total is known; an unknown/zero total (opening, a live-ish
+/// stream with no duration) reads as whole seconds, where a tenths
+/// digit would be meaningless.
+pub(crate) const TIME_TENTHS_MAX_SECS: f64 = 60.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum TimeLabelFormat {
+    /// Raw seconds with a rolling tenths place (`45.3 / 52.1`).
+    Tenths,
+    /// Whole seconds, minutes past 59 kept as `mmm:ss` (`1:23`, `125:04`).
+    #[default]
+    MinutesSeconds,
+}
+
+pub(crate) fn time_label_format(total: f64) -> TimeLabelFormat {
+    if total.is_finite() && total > 0.0 && total < TIME_TENTHS_MAX_SECS {
+        TimeLabelFormat::Tenths
+    } else {
+        TimeLabelFormat::MinutesSeconds
+    }
+}
+
+fn clamped_seconds(value: f64) -> f64 {
+    if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        0.0
+    }
+}
+
+/// `m:ss` for a seconds value, rounded to the nearest second (the carry
+/// `59.6 → 1:00` falls out of the division); minutes grow past 59
+/// (`mmm:ss`) instead of adding an hours place.
+pub(crate) fn format_mmss(value: f64) -> String {
+    let total = clamped_seconds(value).round() as i64;
+    format!("{}:{:02}", total / 60, total % 60)
+}
+
+/// The time label as plain text, in the format its total selects. Used
+/// for the a11y value and as the poll change-detection string.
+pub(crate) fn format_time_pair(elapsed: f64, total: f64) -> String {
+    match time_label_format(total) {
+        TimeLabelFormat::Tenths => {
+            format!("{:.1} / {:.1}", clamped_seconds(elapsed), clamped_seconds(total))
+        }
+        TimeLabelFormat::MinutesSeconds => {
+            format!("{} / {}", format_mmss(elapsed), format_mmss(total))
+        }
+    }
 }
 
 /// Transient double-tap feedback shown over a video post.
@@ -110,6 +167,10 @@ pub(crate) struct DetailState {
     /// refreshed from the shown position/duration whenever either moves.
     pub(crate) elapsed_rolls: [DigitRoll; TIME_ROLL_PLACES],
     pub(crate) total_rolls: [DigitRoll; TIME_ROLL_PLACES],
+    /// The format `elapsed_rolls`/`total_rolls` are currently decomposed
+    /// in. A refresh that would switch it (the total landing at load)
+    /// snaps every place instead of rolling across place meanings.
+    pub(crate) time_format: TimeLabelFormat,
     pub(crate) video_duration: f64,
     /// Cached extent in seconds (0 when a local file has no cache).
     pub(crate) video_buffered: f64,
@@ -216,6 +277,7 @@ impl Default for DetailState {
             video_display_tick_at: 0.0,
             elapsed_rolls: [DigitRoll::default(); TIME_ROLL_PLACES],
             total_rolls: [DigitRoll::default(); TIME_ROLL_PLACES],
+            time_format: TimeLabelFormat::default(),
             video_duration: 0.0,
             video_buffered: 0.0,
             video_speed: 1.0,

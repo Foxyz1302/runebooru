@@ -22,7 +22,9 @@ use crate::util::cli::PendingIntent;
 use hud::FrameStats;
 
 use detail::DetailState;
-pub(crate) use detail::{DigitRoll, VideoState};
+pub(crate) use detail::{
+    DigitRoll, TimeLabelFormat, VideoState, format_time_pair, time_label_format,
+};
 use grid::GridState;
 pub(crate) use settings::AuthPhase;
 use settings::SettingsState;
