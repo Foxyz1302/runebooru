@@ -243,7 +243,9 @@ Source-only repo for now; no releases yet.
 - Fixtures are synthetic by design; never commit real-post media as fixtures.
   README screenshots are owner-provided device captures and may show real
   posts (added at the owner's explicit direction, 2026-12-10). Real Sankaku
-  only with `rating:s` when explicitly needed for a smoke test.
+  only with `rating:s` when explicitly needed for a smoke test. For manual
+  desktop testing prefer Gelbooru with `rating:g` (e.g. `scenery rating:g`)
+  — much milder, more filtered content than Sankaku.
 - Real-display testing is user-owned: don't launch GUI apps or send input to a
   phone the user is testing. Treat the phone as intermittently available
   (locked / charging / 10-minute screen timeout), not a rig on demand —
