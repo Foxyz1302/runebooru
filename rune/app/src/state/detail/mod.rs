@@ -218,6 +218,11 @@ pub(crate) struct DetailState {
     pub(crate) chrome_tap_suppressed: bool,
     /// Last pointer position seen by hover tracking (desktop chrome reveal).
     pub(crate) hover_last: [f32; 2],
+    /// `Tx::clock` stamp of the last real pointer move (position actually
+    /// changed; the synthetic zero-delta hover refresh does not count).
+    /// The video-cursor hide is gated on stillness since this stamp, and
+    /// any move while chrome is shown re-arms the auto-hide deadline.
+    pub(crate) hover_moved_at: Option<f64>,
     /// Last applied video-cursor visibility request (desktop): true while
     /// the OS cursor is hidden over playing video with chrome hidden. Polled
     /// against [`Shell::video_cursor_should_hide`] so transitions apply
@@ -289,6 +294,7 @@ impl Default for DetailState {
             last_tap_up: None,
             chrome_tap_suppressed: false,
             hover_last: [-1.0e9, -1.0e9],
+            hover_moved_at: None,
             cursor_hidden: false,
             video_stats: String::new(),
             video_fullscreen: false,

@@ -171,7 +171,10 @@ Source-only repo for now; no releases yet.
   While that chrome is hidden over playing (non-buffering) video with the
   pointer inside the detail area, poll hides the desktop OS cursor via
   `Tx::set_pointer_mode(PointerMode::hidden())` (grab `None`: hit-testing
-  and the hover reveal keep working; Android cfg'd out). The seek
+  and the hover reveal keep working; Android cfg'd out). The hide also
+  requires 750 ms of pointer stillness (`hover_moved_at`, stamped on any
+  real move): continuous sub-gate drift keeps the cursor shown and
+  re-arms the chrome deadline, and any move while hidden shows it at once. The seek
   fill/knob and time label render an extrapolated shown position
   (last sample + elapsed × speed, 50 ms poll ticks while playing with
   chrome visible; off while hidden/buffering/paused/scrubbing, samples
