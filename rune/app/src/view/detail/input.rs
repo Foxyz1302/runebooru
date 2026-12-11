@@ -1581,17 +1581,27 @@ mod tests {
         assert!(!rt.state.detail.dismiss.is_animating());
 
         let old_media_key = format!("detail-media-{old_id}");
+        // Layout must land at -1280 (one page left) instantly; the DRAWN rect
+        // additionally carries the detail-root enter scale (0.97->1.0 about
+        // the window centre), which presents a correct -1280 layout x anywhere
+        // in [-1280, -1222]. Assert the layout invariant exactly and the drawn
+        // rect beyond the worst-case scaled bound; the pre-fix bug presented
+        // the slot at x=0 sliding across.
         for _ in 0..6 {
-            if let Some((slot0, _)) = rt.presented("detail-slot-0") {
+            if let Some(slot_info) = rt
+                .elements()
+                .iter()
+                .find(|e| e.key.as_deref() == Some("detail-slot-0") && !e.exiting)
+            {
                 assert!(
-                    slot0[0] <= -1279.0,
-                    "the neighbour slot lands off-screen at once instead of \
-                     sliding in from the old post's place: {slot0:?}"
+                    slot_info.target[0] <= -1279.0,
+                    "the neighbour slot's layout lands off-screen at once: {:?}",
+                    slot_info.target
                 );
             }
             if let Some((old_media, _)) = rt.presented(&old_media_key) {
                 assert!(
-                    old_media[0] <= -1279.0,
+                    old_media[0] <= -1200.0,
                     "the old post must not slide alongside the new enter: {old_media:?}"
                 );
             }

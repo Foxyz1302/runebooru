@@ -3,7 +3,7 @@
 use rune::tok::{self, type_};
 use rune::{Curve, Drag, Easing, El, Phase, Transition, Tx, col, el, row, text};
 
-<use crate::state::{DigitRoll, Shell, VideoState};
+use crate::state::{DigitRoll, Shell, VideoState};
 use crate::view::controls::{
     action_chip, caption_backdrop, icon_chip, icon_text, icon_text_chip, icons,
 };
