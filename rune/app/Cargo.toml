@@ -18,6 +18,10 @@ default = []
 # Release builds parse Rune's headless flags (--snap, --tree, --script) only with this on.
 # Debug builds always include them.
 tooling = ["rune/tooling"]
+# Opt-in frame profiling for the ignored bisect harness (`profile_harness`):
+# Rune's `frame-profile` phase rows (`take_frame_phases`). Off by default and
+# never enabled by release/Android builds.
+profile = ["rune/frame-profile"]
 
 [dependencies]
 rune = { workspace = true }

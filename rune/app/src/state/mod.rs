@@ -167,6 +167,8 @@ impl Shell {
         };
         let drag_scroll = settings::settings_drag_scroll(&model);
         let thumb_fade = settings::settings_thumb_fade(&model);
+        let animate_thumbs = settings::settings_animate_thumbs(&model);
+        let prefetch_thumbs = settings::settings_prefetch_thumbs(&model);
         let query_edit = TextEdit::new(&query);
         Self {
             model,
@@ -174,7 +176,15 @@ impl Shell {
             page: Page::Grid,
             query: query_edit,
             search_stack: Vec::new(),
-            grid: GridState::new(spec, mode, query, drag_scroll, thumb_fade),
+            grid: GridState::new(
+                spec,
+                mode,
+                query,
+                drag_scroll,
+                thumb_fade,
+                animate_thumbs,
+                prefetch_thumbs,
+            ),
             detail: DetailState::default(),
             settings: SettingsState::default(),
             tasks: Tasks::default(),

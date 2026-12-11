@@ -886,4 +886,110 @@ mod tests {
             "the frame pump wakes for the band again"
         );
     }
+
+    #[test]
+    fn animate_thumbs_off_decodes_first_frame_only_and_stops_the_pump() {
+        // Bisect toggle (owner A/B on device): with `animate_thumbs` off
+        // an animated-classified band tile decodes through the still tier
+        // (first frame only, like the pre-animated-band grid) and the
+        // poll frame pump stays off; toggling back on re-decodes
+        // motion-capable. Exercised through a real gif file on disk so
+        // the builder's tier decision is what is under test, not a
+        // pre-inserted handle.
+        let env = TestEnv::new("animate-thumbs-off");
+        let mut shell = env.shell_with_posts(20);
+        shell.grid.viewport_width = 1280.0;
+        shell.relayout();
+        assert!(shell.animate_thumbs(), "animate defaults on");
+        assert!(shell.grid.animate_thumbs.get());
+
+        let gif_path = std::env::temp_dir().join(format!(
+            "leafbooru-band-anim-off-{}.gif",
+            std::process::id()
+        ));
+        std::fs::write(&gif_path, BAND_GIF).expect("write gif fixture");
+        let id = shell.grid.tiles.borrow()[0].id;
+        {
+            let mut tiles = shell.grid.tiles.borrow_mut();
+            tiles[0].animated = true;
+            tiles[0].thumb_path = Some(gif_path.clone());
+            tiles[0].state = crate::grid::tile::TileState::Ready;
+        }
+        shell.bump_grid();
+        let mut rt = rune::Runtime::new(
+            shell,
+            crate::view::view,
+            (1280.0, 800.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.poll = Some(crate::app::poll);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        let on_image = rt
+            .state
+            .grid
+            .images
+            .borrow()
+            .get(&id)
+            .cloned()
+            .expect("the band tile decoded its thumbnail");
+        assert!(on_image.is_animated(), "on: the gif decodes animated");
+        assert!(
+            crate::view::detail::media::animated_image_visible(&rt.state),
+            "on: the frame pump wakes for the band"
+        );
+
+        rt.update(|shell, _| shell.toggle_animate_thumbs());
+        assert!(
+            !rt.state.animate_thumbs(),
+            "the setting flipped off"
+        );
+        assert!(
+            !rt.state.grid.animate_thumbs.get(),
+            "the runtime cell flipped"
+        );
+        assert!(
+            rt.state
+                .model()
+                .expect("model")
+                .settings
+                .lock()
+                .unwrap()
+                .animate_thumbs
+                == false,
+            "the stored setting flipped off"
+        );
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        let off_image = rt
+            .state
+            .grid
+            .images
+            .borrow()
+            .get(&id)
+            .cloned()
+            .expect("the tile still decodes a thumbnail with animate off");
+        assert!(
+            !off_image.is_animated(),
+            "off: the same gif decodes first-frame only (still tier)"
+        );
+        assert!(
+            !crate::view::detail::media::animated_image_visible(&rt.state),
+            "off: no vsync pump for a still band"
+        );
+
+        rt.update(|shell, _| shell.toggle_animate_thumbs());
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        let back_on = rt
+            .state
+            .grid
+            .images
+            .borrow()
+            .get(&id)
+            .cloned()
+            .expect("the tile decodes again toggled back on");
+        assert!(back_on.is_animated(), "back on: motion-capable again");
+        let _ = std::fs::remove_file(&gif_path);
+    }
 }

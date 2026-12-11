@@ -22,6 +22,11 @@ pub mod util;
 #[cfg(test)]
 pub(crate) mod tests;
 
+/// Manual perf-bisect harness (ignored tests, `profile` feature only).
+/// See `profile_harness` for the run command and the not-Adreno caveat.
+#[cfg(all(test, feature = "profile"))]
+mod profile_harness;
+
 /// Version, git commit and build time baked by `build.rs`.
 pub const fn build_stamp() -> &'static str {
     env!("LEAFBOORU_BUILD_STAMP")

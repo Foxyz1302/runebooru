@@ -258,6 +258,63 @@ impl Shell {
         self.update_settings(|settings| settings.frosted_glass = enabled);
     }
 
+    /// Whether animated-classified band tiles decode motion-capable and
+    /// advance at rest (default on; off is the first-frame still decode).
+    pub(crate) fn animate_thumbs(&self) -> bool {
+        self.model()
+            .map(|model| {
+                model
+                    .settings
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .animate_thumbs
+            })
+            .unwrap_or(true)
+    }
+
+    pub(crate) fn toggle_animate_thumbs(&mut self) {
+        let enabled = !self.animate_thumbs();
+        self.grid.animate_thumbs.set(enabled);
+        self.update_settings(|settings| settings.animate_thumbs = enabled);
+        if enabled {
+            // Fresh motion-capable decodes attach to the shared transport
+            // playing at rest; a gate pause from before the toggle-off
+            // must not leave the band frozen.
+            self.grid.band_anim_paused.set(false);
+            self.grid.band_anim_control.play();
+        }
+        // Either direction drops decoded handles: off re-decodes through
+        // the still tier instead of repainting a cached animated image's
+        // advancing frames, on re-decodes motion-capable instead of
+        // keeping the first-frame stills the off period produced.
+        self.grid.images.borrow_mut().clear();
+        self.grid.lru.borrow_mut().clear();
+        self.bump_grid();
+    }
+
+    /// Whether thumbnail requests reach one viewport past the visible
+    /// area (default on; off requests the mounted band only).
+    pub(crate) fn prefetch_thumbs(&self) -> bool {
+        self.model()
+            .map(|model| {
+                model
+                    .settings
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .prefetch_thumbs
+            })
+            .unwrap_or(true)
+    }
+
+    pub(crate) fn toggle_prefetch_thumbs(&mut self) {
+        let enabled = !self.prefetch_thumbs();
+        self.grid.prefetch_thumbs.set(enabled);
+        self.update_settings(|settings| settings.prefetch_thumbs = enabled);
+        // Re-run the band at the new extent on the next poll; requests
+        // already in flight are not cancelled.
+        self.grid.band_dirty.set(true);
+    }
+
     pub(crate) fn toggle_thumb_fade(&mut self) {
         let enabled = !self.thumb_fade();
         self.grid.thumb_fade.set(enabled);
@@ -676,6 +733,34 @@ pub(crate) fn settings_thumb_fade(model: &Result<Arc<AppModel>, String>) -> bool
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .thumb_fade
+        })
+        .unwrap_or(true)
+}
+
+pub(crate) fn settings_animate_thumbs(model: &Result<Arc<AppModel>, String>) -> bool {
+    model
+        .as_ref()
+        .ok()
+        .map(|model| {
+            model
+                .settings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .animate_thumbs
+        })
+        .unwrap_or(true)
+}
+
+pub(crate) fn settings_prefetch_thumbs(model: &Result<Arc<AppModel>, String>) -> bool {
+    model
+        .as_ref()
+        .ok()
+        .map(|model| {
+            model
+                .settings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .prefetch_thumbs
         })
         .unwrap_or(true)
 }
