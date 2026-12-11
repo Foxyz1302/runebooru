@@ -370,7 +370,7 @@ pub(crate) fn drag(s: &mut Shell, drag: &mut Drag, tx: &mut Tx) {
                     .dismiss
                     .release(true, velocity[1], height, reduced_motion)
                 {
-                    s.close_detail();
+                    s.close_detail_at(tx.clock());
                 }
             } else {
                 if s.detail.dismiss.phase() == DismissPhase::Dragging {

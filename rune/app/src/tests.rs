@@ -2405,6 +2405,248 @@ fn search_stack_detail_round_trip_keeps_top_frame() {
     assert_eq!(model.post_count(), 60);
 }
 
+fn follow_runtime(name: &str, count: usize) -> (TestEnv, rune::Runtime<Shell>) {
+    let env = TestEnv::new(name);
+    let mut shell = env.shell_with_posts(count);
+    shell.grid.viewport_width = 1280.0;
+    shell.relayout();
+    let mut rt = rune::Runtime::new(
+        shell,
+        view,
+        (1280.0, 800.0),
+        rune::Env::new(true, 1.0),
+    );
+    rt.poll = Some(crate::app::poll);
+    rt.on_key = Some(crate::app::on_key);
+    frame(&mut rt, 3);
+    (env, rt)
+}
+
+/// The offset `close_detail` restores for `index`: tile top just below the
+/// floating chrome (`tile_top - top_inset`).
+fn expected_follow_offset(shell: &Shell, index: usize) -> f32 {
+    let tiles = shell.grid.tiles.borrow();
+    (tiles[index].rect.y - shell.grid.spec.top_inset).max(0.0)
+}
+
+fn assert_tile_visible_after_restore(shell: &Shell, index: usize) {
+    let offset = shell.grid.offset.get();
+    let tiles = shell.grid.tiles.borrow();
+    let screen_top = tiles[index].rect.y - offset;
+    assert!(
+        screen_top >= shell.grid.spec.top_inset - 0.5
+            && screen_top < shell.grid.viewport_height.get(),
+        "post {index} lands in view: screen top {screen_top} at offset {offset} \
+         (inset {}, viewport {})",
+        shell.grid.spec.top_inset,
+        shell.grid.viewport_height.get()
+    );
+}
+
+#[test]
+fn detail_chevron_paging_then_close_follows_grid_and_highlights() {
+    let (_env, mut rt) = follow_runtime("follow-chevron", 60);
+    rt.update(|shell, _| shell.open_detail(0));
+    frame(&mut rt, 2);
+
+    // Chevron path: step one post at a time, letting each settle land.
+    for _ in 0..5 {
+        rt.update(|shell, _| shell.step_detail(1));
+        frame(&mut rt, 40);
+    }
+    assert_eq!(rt.state.detail.index, 5, "paging stopped at post 5");
+    let expected = expected_follow_offset(&rt.state, 5);
+    assert!(
+        (rt.state.grid.saved_grid_offset - expected).abs() < 0.5,
+        "live follow moved the saved offset to post 5: {} vs {expected}",
+        rt.state.grid.saved_grid_offset
+    );
+    let post5 = rt
+        .state
+        .model()
+        .and_then(|model| model.post_at(5))
+        .expect("post 5")
+        .id;
+
+    // Back (Esc) closes: poll restores the followed offset and the tile
+    // the user left carries the brief ring.
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Escape,
+        mods: rune::Mods::default(),
+    });
+    frame(&mut rt, 6);
+    assert_eq!(rt.state.page, Page::Grid, "Esc closed detail");
+    assert!(
+        (rt.state.grid.offset.get() - expected).abs() < 0.5,
+        "restored offset follows post 5: {} vs {expected}",
+        rt.state.grid.offset.get()
+    );
+    assert_tile_visible_after_restore(&rt.state, 5);
+    assert_eq!(rt.state.grid.highlight_id.get(), Some(post5));
+    assert!(
+        rt.find("return-highlight-ring").is_some(),
+        "the left post's tile shows the return ring"
+    );
+
+    // The ring expires on the poll clock (0.55 s hold + 0.45 s fade).
+    frame(&mut rt, 90);
+    assert_eq!(rt.state.grid.highlight_id.get(), None, "highlight expired");
+    assert!(
+        rt.find("return-highlight-ring").is_none(),
+        "the ring unmounts after its fade"
+    );
+}
+
+#[test]
+fn detail_swipe_then_dismiss_fling_close_follows_grid() {
+    let (_env, mut rt) = follow_runtime("follow-dismiss", 60);
+    rt.update(|shell, _| shell.open_detail(0));
+    frame(&mut rt, 2);
+
+    // Swipe path: two horizontal swipes page forward.
+    for expected_index in [1usize, 2] {
+        rt.pointer_down(640.0, 400.0);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(500.0, 400.0);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(300.0, 400.0);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(300.0, 400.0);
+        frame(&mut rt, 60);
+        assert_eq!(
+            rt.state.detail.index, expected_index,
+            "the swipe paged to {expected_index}"
+        );
+    }
+    let expected = expected_follow_offset(&rt.state, 2);
+    let post2 = rt
+        .state
+        .model()
+        .and_then(|model| model.post_at(2))
+        .expect("post 2")
+        .id;
+
+    // A fast vertical flick dismisses: that close follows too.
+    rt.pointer_down(640.0, 400.0);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(640.0, 470.0);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(640.0, 470.0);
+    frame(&mut rt, 40);
+    assert_eq!(rt.state.page, Page::Grid, "the flick dismissed detail");
+    assert!(
+        (rt.state.grid.offset.get() - expected).abs() < 0.5,
+        "dismiss close follows post 2: {} vs {expected}",
+        rt.state.grid.offset.get()
+    );
+    assert_tile_visible_after_restore(&rt.state, 2);
+    assert_eq!(rt.state.grid.highlight_id.get(), Some(post2));
+}
+
+#[test]
+fn detail_close_without_paging_keeps_offset_and_expires_highlight() {
+    let env = TestEnv::new("follow-no-paging");
+    let mut shell = shell_with_cats(&env);
+    assert_eq!(shell.grid.offset.get(), 480.0);
+
+    shell.open_detail(0);
+    shell.close_detail_at(5.0);
+    assert_eq!(shell.page, Page::Grid);
+    assert_eq!(
+        shell.grid.saved_grid_offset, 480.0,
+        "an unmoved close leaves the grid where it was"
+    );
+    let post0 = shell
+        .model()
+        .and_then(|model| model.post_at(0))
+        .expect("post 0")
+        .id;
+    assert_eq!(shell.grid.highlight_id.get(), Some(post0));
+
+    let mut tx = rune::Tx::default();
+    assert!(
+        !shell.poll_return_highlight(5.3, &mut tx),
+        "still inside the hold at +0.3 s"
+    );
+    assert!(shell.poll_return_highlight(5.6, &mut tx), "expired at +0.6 s");
+    assert_eq!(shell.grid.highlight_id.get(), None);
+}
+
+#[test]
+fn tag_push_from_paged_detail_keeps_pre_open_frame_scroll() {
+    let env = TestEnv::new("follow-tag-push");
+    let mut shell = shell_with_cats(&env);
+
+    // Page in detail: live follow moves the saved offset...
+    shell.open_detail(0);
+    shell.jump_detail(5);
+    assert_eq!(shell.detail.index, 5);
+    let followed = expected_follow_offset(&shell, 5);
+    assert!(
+        (shell.grid.saved_grid_offset - followed).abs() < 0.5 && followed != 480.0,
+        "live follow moved the saved offset off the open position"
+    );
+
+    // ...but a tag push snapshots the pre-open grid (480), captures the
+    // current post as the origin, and sets no highlight.
+    shell.push_search("synthetic".to_owned());
+    assert_eq!(shell.page, Page::Grid, "the push closes detail");
+    assert_eq!(
+        shell.search_stack[0].scroll_offset, 480.0,
+        "the frame keeps the pre-open scroll, not the followed one"
+    );
+    let origin = shell.search_stack[0]
+        .return_to
+        .map(|origin| (origin.index, origin.id, origin.sheet));
+    assert_eq!(origin, Some((5, 6, false)), "the origin is the paged-to post");
+    assert_eq!(
+        shell.grid.highlight_id.get(),
+        None,
+        "the tag-push close sets no return ring"
+    );
+
+    // Back reopens the origin detail over the frame's restored scroll;
+    // closing it without further paging leaves that scroll alone.
+    land_top_page(&mut shell, "synthetic", 101..=120, 0, false, None);
+    assert!(shell.pop_search_frame(), "back pops to A and its origin");
+    assert_eq!(shell.page, Page::Detail);
+    assert_eq!(shell.detail.index, 5);
+    assert_eq!(shell.grid.saved_grid_offset, 480.0);
+    shell.close_detail_at(9.0);
+    assert_eq!(
+        shell.grid.saved_grid_offset, 480.0,
+        "closing the reopened origin unmoved does not fight the frame restore"
+    );
+    assert_eq!(shell.grid.highlight_id.get(), Some(6));
+}
+
+#[test]
+fn detail_close_under_reduced_motion_rings_statically_and_expires() {
+    let (_env, mut rt) = follow_runtime("follow-reduced", 60);
+    rt.set_system_reduced_motion(true);
+    frame(&mut rt, 2);
+    rt.update(|shell, _| shell.open_detail(0));
+    frame(&mut rt, 2);
+    for _ in 0..2 {
+        rt.update(|shell, _| shell.step_detail(1));
+        frame(&mut rt, 40);
+    }
+    assert_eq!(rt.state.detail.index, 2);
+    rt.update(|shell, tx| {
+        let now = tx.clock();
+        shell.close_detail_at(now);
+    });
+    frame(&mut rt, 6);
+    assert_eq!(rt.state.page, Page::Grid);
+    assert!(
+        rt.find("return-highlight-ring").is_some(),
+        "reduced motion still identifies the left tile (static ring)"
+    );
+    frame(&mut rt, 60);
+    assert_eq!(rt.state.grid.highlight_id.get(), None, "the ring expires");
+    assert!(rt.find("return-highlight-ring").is_none());
+}
+
 #[test]
 fn search_stack_esc_pops_one_frame_and_back_chip_restores() {
     let env = TestEnv::new("stack-esc");

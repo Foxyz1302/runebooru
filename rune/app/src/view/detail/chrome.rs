@@ -253,7 +253,7 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
         .radius(8.0)
         .fill(theme.card)
         .cursor(rune::Cursor::Pointer)
-        .on_press(|s: &mut Shell| s.close_detail())
+        .on_press(|s: &mut Shell, tx: &mut Tx| s.close_detail_at(tx.clock()))
         .child(
             row()
                 .gap(4.0)

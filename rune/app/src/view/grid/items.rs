@@ -26,6 +26,8 @@ pub(crate) struct GridItems {
     version: Rc<Cell<u64>>,
     active: Rc<Cell<Option<usize>>>,
     keyboard_focus: Rc<Cell<bool>>,
+    highlight_id: Rc<Cell<Option<PostId>>>,
+    highlight_reduced: Rc<Cell<bool>>,
     drag: Rc<DragScroll>,
     thumb_fade_pending: Rc<RefCell<std::collections::HashSet<PostId>>>,
     thumb_fade: Rc<Cell<bool>>,
@@ -49,6 +51,8 @@ impl GridItems {
         version: Rc<Cell<u64>>,
         active: Rc<Cell<Option<usize>>>,
         keyboard_focus: Rc<Cell<bool>>,
+        highlight_id: Rc<Cell<Option<PostId>>>,
+        highlight_reduced: Rc<Cell<bool>>,
         drag: Rc<DragScroll>,
         thumb_fade_pending: Rc<RefCell<std::collections::HashSet<PostId>>>,
         thumb_fade: Rc<Cell<bool>>,
@@ -67,6 +71,8 @@ impl GridItems {
             version,
             active,
             keyboard_focus,
+            highlight_id,
+            highlight_reduced,
             drag,
             thumb_fade_pending,
             thumb_fade,
@@ -186,6 +192,7 @@ impl VirtualItems for GridItems {
             (position, tiles.len(), tile, image)
         };
         let selected = self.keyboard_focus.get() && self.active.get() == Some(position);
+        let highlighted = self.highlight_id.get() == Some(tile.id);
         // Consume a claimed first-appearance fade when its image mounts.
         // A tile that landed ready before it mounted (prefetch) spends
         // the fade on this mount, which lands whole like every virtual
@@ -197,6 +204,8 @@ impl VirtualItems for GridItems {
             position,
             total,
             selected,
+            highlighted,
+            self.highlight_reduced.get(),
             image.as_ref(),
             image_fade,
             &self.theme,

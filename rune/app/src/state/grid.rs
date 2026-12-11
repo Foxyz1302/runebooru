@@ -3,9 +3,10 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
+use std::time::Duration;
 
 use leafbooru_core::models::{PostId, SearchQuery};
-use rune::{Image, ImageCache};
+use rune::{Image, ImageCache, Tx};
 
 use crate::grid::drag::DragScroll;
 use crate::grid::layout::{self, Band, GridMode, GridSpec, NearEndLatch};
@@ -20,6 +21,10 @@ use super::ContentAnim;
 use super::Page;
 use super::Shell;
 use super::tasks::{MoreAnswer, SearchAnswer};
+
+/// How long the return ring stays at full strength after leaving detail
+/// (its fade-out plays on expiry). Poll-ticked like the toast deadline.
+pub(crate) const RETURN_HIGHLIGHT_SECS: f64 = 0.55;
 
 pub(crate) struct GridState {
     pub(crate) tiles: Rc<RefCell<Vec<Tile>>>,
@@ -82,11 +87,24 @@ pub(crate) struct GridState {
     pub(crate) error: Option<String>,
     pub(crate) guest_capped: bool,
     pub(crate) last_query: String,
+    /// Grid offset to restore on return from detail. While detail pages,
+    /// this follows the settled detail post (see `follow_offset_for`), so
+    /// closing lands where paging stopped.
     pub(crate) saved_grid_offset: f32,
     /// Post anchor for the saved offset; takes precedence over the
     /// pixel value whenever its post is still in the list, so a
     /// restore after a width change lands on the same post.
     pub(crate) saved_grid_anchor: Option<layout::ScrollAnchor>,
+    /// Offset captured when detail opened, before any follow. A tag push
+    /// from detail snapshots this pre-open grid state, never the followed
+    /// position.
+    pub(crate) open_grid_offset: f32,
+    /// Post whose tile carries the brief return ring after a detail close,
+    /// and its poll-clock expiry. Cleared on open, on a new search, and at
+    /// expiry in poll.
+    pub(crate) highlight_id: Rc<Cell<Option<PostId>>>,
+    pub(crate) highlight_reduced: Rc<Cell<bool>>,
+    pub(crate) highlight_expires_at: Option<f64>,
     pub(crate) restore_scroll_frames: u8,
     /// Search-content animation epoch/direction: the grid content
     /// element keys on these, so a bump remounts it under its presence
@@ -153,6 +171,10 @@ impl GridState {
             last_query,
             saved_grid_offset: 0.0,
             saved_grid_anchor: None,
+            open_grid_offset: 0.0,
+            highlight_id: Rc::new(Cell::new(None)),
+            highlight_reduced: Rc::new(Cell::new(false)),
+            highlight_expires_at: None,
             restore_scroll_frames: 0,
             content_epoch: 0,
             content_dir: ContentAnim::Forward,
@@ -197,6 +219,7 @@ impl Shell {
         self.grid.latch.set(NearEndLatch::new());
         self.grid.near_end_due.set(false);
         self.grid.active.set(None);
+        self.clear_return_highlight();
         self.grid.tiles.borrow_mut().clear();
         self.grid.tile_index.clear();
         self.grid.content_height.set(0.0);
@@ -227,9 +250,11 @@ impl Shell {
             return;
         };
         // A replace-from-under-detail refresh (tag search or a late auth answer)
-        // must not leave the detail page pointing at a cleared post list.
+        // must not leave the detail page pointing at a cleared post list. The
+        // posts are replaced wholesale, so no follow/highlight: the reset
+        // below clears the ring.
         if self.page != Page::Grid {
-            self.close_detail();
+            self.close_detail_no_follow();
         }
         // A fresh search supersedes any armed content animation; the
         // push/typed-submit paths re-arm it after this call.
@@ -458,6 +483,53 @@ impl Shell {
             .saved_grid_anchor
             .and_then(|anchor| self.anchor_offset(&anchor))
             .unwrap_or(self.grid.saved_grid_offset)
+    }
+
+    /// Grid offset that lands tile `index` just below the floating chrome:
+    /// `tile_top - top_inset` (the predecessor's `scroll_to_index`), so the
+    /// tile's screen top sits at the top inset with its row visible below.
+    /// `None` until tiles have real rects; the poll restore clamps the
+    /// result to the scroll range, so the last posts still land in view.
+    pub(crate) fn follow_offset_for(&self, index: usize) -> Option<f32> {
+        let tiles = self.grid.tiles.borrow();
+        let tile = tiles.get(index)?;
+        if tile.rect.width <= 0.0 || tile.rect.height <= 0.0 {
+            return None;
+        }
+        Some((tile.rect.y - self.grid.spec.top_inset.max(0.0)).max(0.0))
+    }
+
+    /// Mark `id` for the brief return ring (see `poll_return_highlight`).
+    pub(crate) fn set_return_highlight(&mut self, id: PostId, now: f64) {
+        self.grid.highlight_id.set(Some(id));
+        self.grid.highlight_expires_at = Some(now + RETURN_HIGHLIGHT_SECS);
+        self.bump_grid();
+    }
+
+    pub(crate) fn clear_return_highlight(&mut self) {
+        self.grid.highlight_id.set(None);
+        self.grid.highlight_expires_at = None;
+    }
+
+    /// Expire the return ring on the poll clock. Returns true when it
+    /// expired (poll must then report a change; the commit is marked
+    /// animated so the ring's exit fade plays). While a ring is up it
+    /// schedules the expiry wake, like the toast deadline.
+    pub(crate) fn poll_return_highlight(&mut self, now: f64, tx: &mut Tx) -> bool {
+        let Some(expiry) = self.grid.highlight_expires_at else {
+            return false;
+        };
+        if now >= expiry {
+            self.clear_return_highlight();
+            self.bump_grid();
+            tx.animated();
+            true
+        } else {
+            tx.wake_after(Duration::from_secs_f64(
+                (expiry - now).clamp(0.01, RETURN_HIGHLIGHT_SECS),
+            ));
+            false
+        }
     }
 
     /// Re-run placement after a width change or a page append.
@@ -696,6 +768,8 @@ impl Shell {
             Rc::clone(&self.grid.grid_version),
             Rc::clone(&self.grid.active),
             Rc::clone(&self.grid.keyboard_focus),
+            Rc::clone(&self.grid.highlight_id),
+            Rc::clone(&self.grid.highlight_reduced),
             Rc::clone(&self.grid.drag),
             Rc::clone(&self.grid.thumb_fade_pending),
             Rc::clone(&self.grid.thumb_fade),

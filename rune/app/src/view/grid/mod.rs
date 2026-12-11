@@ -16,6 +16,12 @@ use footer::footer;
 use items::key_for;
 
 pub(crate) fn grid_view(shell: &Shell, theme: &tok::Theme) -> El {
+    // The virtual builder reads the reduced-motion mirror (its `Rc` cells
+    // are shared, `ui.reduced_motion` is not).
+    shell
+        .grid
+        .highlight_reduced
+        .set(shell.ui.reduced_motion.get());
     let (height, gutter, tile_width) = (
         shell.grid.content_height.get(),
         shell.grid.spec.gutter,
