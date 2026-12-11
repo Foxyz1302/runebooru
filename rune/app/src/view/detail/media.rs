@@ -142,9 +142,11 @@ pub(crate) fn animated_image_visible(shell: &Shell) -> bool {
     let last = band.last.min(tiles.len());
     let first = band.first.min(last);
     let images = shell.grid.images.borrow();
+    // The decoded image is the truth: an animated-classified tile decodes
+    // motion-capable in the band, and a still preview under it does not
+    // pump. (Classification alone would wake the pump for still previews.)
     tiles[first..last].iter().any(|tile| {
-        tile.animated
-            && images
+        images
                 .get(&tile.id)
                 .is_some_and(|image| image.is_ready() && image.is_animated())
     })
@@ -392,9 +394,7 @@ pub(crate) fn loading_slot(
                 .font(type_::LABEL)
                 .color(theme.text_secondary),
         );
-        view = view.child(
-            chip.absolute(bounds.x + 12.0, bounds.y + bounds.height - 44.0),
-        );
+        view = view.child(chip.absolute(bounds.x + 12.0, bounds.y + bounds.height - 44.0));
     }
     if let Some(fraction) = fraction {
         view = view.child(
@@ -1365,15 +1365,75 @@ mod tests {
             .expect("post");
         let tile = shell.tile_index_of(post.id).expect("tile");
         shell.grid.tiles.borrow_mut()[tile].animated = true;
-        shell.grid.band.set(crate::grid::layout::Band { first: 0, last: 1 });
-        let gif = animated_gif(&shell);
         shell
             .grid
-            .images
-            .borrow_mut()
-            .insert(post.id, gif);
-        assert!(animated_image_visible(&shell), "an animated thumb in the band pumps");
-        shell.grid.band.set(crate::grid::layout::Band { first: 1, last: 2 });
+            .band
+            .set(crate::grid::layout::Band { first: 0, last: 1 });
+        let gif = animated_gif(&shell);
+        shell.grid.images.borrow_mut().insert(post.id, gif);
+        assert!(
+            animated_image_visible(&shell),
+            "an animated thumb in the band pumps"
+        );
+        shell
+            .grid
+            .band
+            .set(crate::grid::layout::Band { first: 1, last: 2 });
         assert!(!animated_image_visible(&shell), "scrolled out of the band");
+    }
+
+    /// 16x12, 3-frame animated WebP generated with PIL (100 ms frames).
+    const ANIMATED_WEBP_HEX: &str = "524946461801000057454250565038580a000000020000000f00000b0000414e494d06000000000000000000414e4d464a0000000000000000000f00000b00006400000256503820320000003001009d012a10000c0001402625a000037000fef2eb7ffff9b03ff6f3ff047a01ffffd2e0fffe9707fff4b83ff4a4000000414e4d464c0000000000000000000f00000b00006400000056503820340000003401009d012a10000c0000002625a000037000fee9221ffff79f3fffb9f3fffb9f3fe8cfffff29fbfff238ffff238ffe50200000414e4d46460000000000000000000f00000b000064000000565038202e0000003401009d012a10000c0000002625a000037000fefb55e3ffff4b83fffa5c1fffd2e0ffd2e0fffad5e557acaba000";
+
+    #[test]
+    fn animated_webp_thumb_decodes_animated_in_the_grid_band() {
+        let env = TestEnv::new("grid-animated-webp-band");
+        let shell = env.shell_with_posts(2);
+        let post = shell
+            .model()
+            .and_then(|model| model.post_at(0))
+            .expect("post")
+            .clone();
+        let bytes: Vec<u8> = (0..ANIMATED_WEBP_HEX.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&ANIMATED_WEBP_HEX[i..i + 2], 16).expect("hex"))
+            .collect();
+        let path = std::env::temp_dir().join(format!(
+            "leafbooru-grid-animated-webp-{}",
+            std::process::id()
+        ));
+        std::fs::write(&path, &bytes).expect("webp thumb fixture writes");
+        let cleanup = path.clone();
+        {
+            let tile = shell.tile_index_of(post.id).expect("tile");
+            let mut tiles = shell.grid.tiles.borrow_mut();
+            tiles[tile].animated = true;
+            tiles[tile].thumb_path = Some(path);
+            tiles[tile].state = crate::grid::tile::TileState::Ready;
+}
+        shell.bump_grid();
+        let mut rt = rune::Runtime::new(shell, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+        rt.poll = Some(crate::app::poll);
+        for _ in 0..6 {
+            rt.frame(1.0 / 60.0);
+        }
+        let image = rt
+            .state
+            .grid
+            .images
+            .borrow()
+            .get(&post.id)
+            .cloned()
+            .expect("the band tile decoded its thumbnail");
+        image.wait().expect("webp thumb decodes");
+        assert!(
+            image.is_animated(),
+            "an animated WebP thumb keeps its motion in the grid band"
+        );
+        assert!(
+            animated_image_visible(&rt.state),
+            "and the poll frame pump wakes for it"
+        );
+        let _ = std::fs::remove_file(&cleanup);
     }
 }

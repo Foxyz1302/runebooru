@@ -21,6 +21,15 @@ pub const DETAIL_IMAGE_LIMIT: usize = 3;
 pub const DETAIL_IMAGE_BYTES: usize = 256 * 1024 * 1024;
 /// Known paths retained for revisits; the current ±2 are never evicted.
 pub const DETAIL_PATH_LIMIT: usize = 32;
+/// Decoded-animation budget for the detail Native tier, in bytes: animations
+/// whose eager frames fit stay fully decoded (zero playback CPU); larger
+/// ones stream through Rune's `rune-anim` worker instead of freezing on
+/// frame 0 past Rune's eager cap.
+pub const DETAIL_ANIMATED_STREAM_BYTES: u64 = 64 * 1024 * 1024;
+/// Same budget for grid-band thumbnails, at thumbnail scale: a handful of
+/// animated tiles may animate in the mounted band without each pinning a
+/// full eager frame set in the atlas.
+pub const GRID_ANIMATED_STREAM_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DetailTier {
@@ -59,6 +68,15 @@ pub fn detail_image(
             DETAIL_IMAGE_PX,
             scale,
             ImageLimits::new().with_max_source_side(DETAIL_SOURCE_SIDE_PX),
+        ),
+        // Stills keep the plain native load. An animated post asks Rune to
+        // stream past the eager budget so a large GIF/WebP/APNG keeps
+        // moving instead of settling as a frame-0 still.
+        DetailTier::Native if animated => cache.file_with_limits(
+            path,
+            DETAIL_IMAGE_PX,
+            scale,
+            ImageLimits::new().with_stream_animations_over(DETAIL_ANIMATED_STREAM_BYTES),
         ),
         DetailTier::Native => cache.file(path, DETAIL_IMAGE_PX, scale),
     }
@@ -312,6 +330,83 @@ mod tests {
         // A still never opens a video, even with a stray downloaded path.
         video_paths.insert(still.id, PathBuf::from("/cache/stray.jpg"));
         assert!(video_source_for(still, &video_paths, Some(location)).is_none());
+    }
+
+    /// 16x12 fixtures generated with PIL: 3 frames (red/green/blue, 100 ms
+    /// each). WebP/APNG support is Rune-side (`rune-image`'s animated
+    /// decode over the `image` crate's `webp`/APNG frame iterators); these
+    /// tests pin which app tiers actually reach it.
+    const ANIMATED_WEBP_HEX: &str = "524946461801000057454250565038580a000000020000000f00000b0000414e494d06000000000000000000414e4d464a0000000000000000000f00000b00006400000256503820320000003001009d012a10000c0001402625a000037000fef2eb7ffff9b03ff6f3ff047a01ffffd2e0fffe9707fff4b83ff4a4000000414e4d464c0000000000000000000f00000b00006400000056503820340000003401009d012a10000c0000002625a000037000fee9221ffff79f3fffb9f3fffb9f3fe8cfffff29fbfff238ffff238ffe50200000414e4d46460000000000000000000f00000b000064000000565038202e0000003401009d012a10000c0000002625a000037000fefb55e3ffff4b83fffa5c1fffd2e0ffd2e0fffad5e557acaba000";
+    const ANIMATED_APNG_HEX: &str = "89504e470d0a1a0a0000000d49484452000000100000000c08060000006be73d81000000086163544c0000000300000000ceedbac00000001a6663544c00000000000000100000000c00000000000000000001000a000062d1f98e0000002249444154789c63fccfc0f09f8102c04489e651032080898142c0346a0003c561000034e3021654ade42b0000001a6663544c00000001000000100000000c00000000000000000001000a0000f9a2135a000000266664415400000002789c6364f8cff09f8102c04489e651032080898142c0346a0003c561000033e40216ed146b5a0000001a6663544c00000003000000100000000c00000000000000000001000a00001434c0b3000000266664415400000004789c636460f8ff9f8102c04489e651032080898142c0346a0003c561000032e502164a4c51a20000000049454e44ae426082";
+    const STILL_WEBP_HEX: &str = "524946463c000000574542505650382030000000d001009d012a10000c0001402625a00274ba01f80003b000fef2eb7ffcd815cd73eff7ffd2e0fd2e0fd2e0ffd2900000";
+
+    fn hex_bytes(hex: &str) -> Vec<u8> {
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("hex fixture"))
+            .collect()
+    }
+
+    fn temp_anim_file(name: &str, bytes: &[u8]) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "leafbooru-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::write(&path, bytes).expect("animated fixture writes");
+        path
+    }
+
+    #[test]
+    fn animated_webp_and_apng_decode_animated_only_on_motion_capable_tiers() {
+        let cache = ImageCache::new(Arc::new(|| {}));
+        for (name, hex) in [
+            ("animated-webp", ANIMATED_WEBP_HEX),
+            ("animated-apng", ANIMATED_APNG_HEX),
+        ] {
+            let path = temp_anim_file(&format!("leafbooru-{name}"), &hex_bytes(hex));
+
+            // The detail Native tier (the animated branch of `detail_tier`)
+            // keeps the motion for both formats at the pin.
+            let native = detail_image(&cache, &path, 1.0, true, DetailTier::Native);
+            native.wait().expect("native decode");
+            assert!(image_decoded_ok(&native), "{name} native decodes");
+            assert!(native.is_animated(), "{name} native tier animates");
+
+            // Plain scaled loads are frame-0 by Rune's design — this is the
+            // tier the grid must not use for animated tiles.
+            let scaled = cache.file_scaled(&path, DETAIL_IMAGE_PX, 1.0);
+            scaled.wait().expect("scaled decode");
+            assert!(!scaled.is_animated(), "{name} plain scaled is frame 0");
+
+            // The grid band's streamed scaled load animates instead.
+            let streamed = cache.file_scaled_with_limits(
+                &path,
+                160.0,
+                1.0,
+                ImageLimits::new().with_stream_animations_over(GRID_ANIMATED_STREAM_BYTES),
+            );
+            streamed.wait().expect("streamed scaled decode");
+            assert!(streamed.is_animated(), "{name} grid streamed tier animates");
+
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    #[test]
+    fn still_webp_is_never_animated_on_any_tier() {
+        let cache = ImageCache::new(Arc::new(|| {}));
+        let path = temp_anim_file("leafbooru-still-webp", &hex_bytes(STILL_WEBP_HEX));
+        for animated in [true, false] {
+            let image = detail_image(&cache, &path, 1.0, animated, DetailTier::Native);
+            image.wait().expect("still webp decodes");
+            assert!(image_decoded_ok(&image));
+            assert!(!image.is_animated(), "a still WebP has no motion to keep");
+        }
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

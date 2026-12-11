@@ -13,7 +13,10 @@
 //! leaf-pasteboard outcomes: the crate re-encodes decoded images to PNG
 //! itself, so the toast carries the exact delivered byte size when the
 //! encode path ran, and omits it (never estimates) on Rune's fallback
-//! path where the size is unknowable here.
+//! path where the size is unknowable here. The one exception is an
+//! animated image (GIF / animated WebP / APNG): direct Ctrl+C copies the
+//! downloaded file's original bytes instead of a PNG frame, and the toast
+//! names the delivered format (see `animated_copy_label`).
 //!
 //! The detail copy menu: plain Ctrl/Cmd+C on a video and Ctrl/Cmd+Shift+C
 //! on either kind open it instead of copying directly (plain Ctrl+C on an
@@ -24,7 +27,7 @@
 //! a focused text field. While the menu is open it owns the keyboard and
 //! Escape closes it before the zoom/sheet/detail stack.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use leafbooru_core::models::Post;
 use rune::{Image, Key, KeyEvent, Tx};
@@ -236,10 +239,9 @@ pub(crate) fn copy_menu_items(
         // The pasteboard plan is `Unsupported` for video on Android (no
         // video clipboard form there), so the row hides there; enablement
         // off Android is the local download, not the plan.
-        let video_file_supported = leaf_pasteboard::plan_file_delivery(
-            is_android,
-            Some("video/mp4"),
-        ) != leaf_pasteboard::FilePlan::Unsupported;
+        let video_file_supported =
+            leaf_pasteboard::plan_file_delivery(is_android, Some("video/mp4"))
+                != leaf_pasteboard::FilePlan::Unsupported;
         if video_file_supported {
             let enabled = availability.video_path.is_some();
             items.push(CopyMenuItem {
@@ -282,7 +284,14 @@ pub(crate) fn copy_menu_items(
             label: "Copy image",
             icon: icons::IMAGE,
             hint: Some(if availability.image_ready {
+                // An animated post's PNG row delivers frame 0 only; say so
+                // where the original-file row right below it does not have
+                // to. (The settled toast names the delivered format too.)
+                if post.is_animated_image() {
+                    "PNG · frame 0".to_owned()
+                } else {
                 "PNG".to_owned()
+                }
             } else {
                 "loading".to_owned()
             }),
@@ -333,14 +342,98 @@ pub(crate) fn copy_menu_items(
     items
 }
 
-/// The toast line for a copied original file, from a settled outcome only:
-/// `File copied`, plus the exact byte size when the crate held the bytes.
-fn file_copied_message(outcome: &leaf_pasteboard::CopyOutcome) -> String {
-    let mut text = "File copied".to_owned();
+/// The delivered-format label when this post's image is animated:
+/// byte-sniff of the downloaded file first (GIF looping extension, WebP
+/// animation flag/`ANMF`, APNG `acTL`, `avis`), then a decoded animated
+/// image's format (an animated decode under a `png`/extensionless post is
+/// an APNG). An extension alone never earns the label — a still WebP must
+/// keep the measured-PNG Ctrl+C path, so `webp` by extension is not proof
+/// of animation. `None` = not (provably) animated.
+fn animated_copy_label(
+    post: &Post,
+    ready_image: Option<&Image>,
+    local_path: Option<&Path>,
+) -> Option<&'static str> {
+    if post.is_video() {
+        return None;
+    }
+    if let Some(path) = local_path
+        && let Some(format) = leafbooru_core::models::sniff_animated_image_file(path)
+    {
+        return Some(format.label());
+    }
+    if ready_image.is_some_and(|image| image.is_animated()) {
+        return Some(match post.animated_image_format() {
+            Some(format) => format.label(),
+            // An animated decode whose post names no animated-capable
+            // extension is an APNG (the only animated `png`).
+            None => leafbooru_core::models::AnimatedImageFormat::Apng.label(),
+        });
+    }
+    None
+}
+
+/// How a direct Ctrl+C on an image routes: an animated post with its
+/// original file downloaded copies the original bytes (the menu's
+/// "Copy original file" semantics), except on Android without a decoded
+/// fallback image — there the pasteboard plan can only deliver a decoded
+/// PNG, and with no decode ready the honest answer is the still-loading
+/// toast on the PNG path, not a failed file copy. Everything else keeps
+/// the PNG re-encode path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DetailCopyRoute {
+    AnimatedOriginal(&'static str),
+    ImagePng,
+}
+
+fn detail_copy_route(
+    animated_label: Option<&'static str>,
+    has_local_file: bool,
+    has_ready_image: bool,
+    is_android: bool,
+) -> DetailCopyRoute {
+    match animated_label {
+        Some(label) if has_local_file && !(is_android && !has_ready_image) => {
+            DetailCopyRoute::AnimatedOriginal(label)
+        }
+        _ => DetailCopyRoute::ImagePng,
+    }
+}
+
+/// The toast line for a copied original file, from a settled outcome only.
+/// Animated copies name the *delivered* format — the outcome's MIME when
+/// the original bytes landed (`GIF copied · 2.4 MB`), the anticipated
+/// animated label for an APNG delivered under `image/png`, and an honest
+/// `PNG` when Android's plan delivered a decoded still instead of the
+/// original animated bytes. Without an animated label this stays the
+/// plain `File copied` line.
+fn original_copied_message(
+    animated_label: Option<&'static str>,
+    outcome: &leaf_pasteboard::CopyOutcome,
+) -> String {
+    let name = if animated_label.is_some()
+        && outcome.delivery != leaf_pasteboard::Delivery::OriginalBytes
+    {
+        "PNG"
+    } else {
+        match outcome.mime {
+            Some("image/gif") => "GIF",
+            Some("image/webp") => "WebP",
+            Some("image/avif") => "AVIF",
+            _ => animated_label.unwrap_or("File"),
+        }
+    };
+    let mut text = format!("{name} copied");
     if let Some(bytes) = outcome.bytes {
         text.push_str(&format!(" · {}", leaf_pasteboard::format_bytes(bytes)));
     }
     text
+}
+
+/// The toast line for a copied original file, from a settled outcome only:
+/// `File copied`, plus the exact byte size when the crate held the bytes.
+fn file_copied_message(outcome: &leaf_pasteboard::CopyOutcome) -> String {
+    original_copied_message(None, outcome)
 }
 
 impl Shell {
@@ -359,7 +452,26 @@ impl Shell {
         if post.is_video() {
             return self.copy_link(&post, "Video link copied", tx);
         }
-        self.copy_ready_image(&post, tx)
+        // Animated images copy their original bytes, not a PNG frame of
+        // them: a GIF pasted from Ctrl+C must arrive as a GIF. Stills keep
+        // the measured-PNG path below.
+        let local_path = match self.detail.paths.get(&post.id) {
+            Some(Ok(path)) => Some(path.clone()),
+            _ => None,
+        };
+        let ready = self.ready_detail_image(&post);
+        let label = animated_copy_label(&post, ready.as_ref(), local_path.as_deref());
+        match detail_copy_route(
+            label,
+            local_path.is_some(),
+            ready.is_some(),
+            cfg!(target_os = "android"),
+        ) {
+            DetailCopyRoute::AnimatedOriginal(label) => {
+                self.copy_original_file_with_label(local_path, ready, Some(label), tx)
+            }
+            DetailCopyRoute::ImagePng => self.copy_ready_image(&post, tx),
+        }
     }
 
     /// The current post's decoded image when it is ready at full tier (the
@@ -492,7 +604,8 @@ impl Shell {
             CopyAction::OriginalFile => {
                 let path = self.copy_availability(&post).image_path;
                 let fallback = self.ready_detail_image(&post);
-                self.copy_original_file(path, fallback, tx)
+                let label = animated_copy_label(&post, fallback.as_ref(), path.as_deref());
+                self.copy_original_file_with_label(path, fallback, label, tx)
             }
             CopyAction::VideoFile => {
                 let path = self.copy_availability(&post).video_path;
@@ -507,9 +620,7 @@ impl Shell {
                 };
                 self.copy_url(post.file_url.as_deref(), success, tx)
             }
-            CopyAction::PostLink => {
-                self.copy_url(post.post_url.as_deref(), "Post link copied", tx)
-            }
+            CopyAction::PostLink => self.copy_url(post.post_url.as_deref(), "Post link copied", tx),
             CopyAction::SourceUrl => {
                 self.copy_url(post.source_url.as_deref(), "Source link copied", tx)
             }
@@ -524,6 +635,19 @@ impl Shell {
         fallback_image: Option<Image>,
         tx: &mut Tx,
     ) -> bool {
+        self.copy_original_file_with_label(path, fallback_image, None, tx)
+    }
+
+    /// [`Self::copy_original_file`] with the anticipated animated-format
+    /// label, when the post is animated: the toast then names the delivered
+    /// format from the settled outcome (see `original_copied_message`).
+    fn copy_original_file_with_label(
+        &mut self,
+        path: Option<PathBuf>,
+        fallback_image: Option<Image>,
+        animated_label: Option<&'static str>,
+        tx: &mut Tx,
+    ) -> bool {
         let Some(path) = path else {
             self.show_text_toast("Not downloaded yet", tx.clock());
             return true;
@@ -533,7 +657,10 @@ impl Shell {
             fallback_image,
             Box::new(move |s: &mut Shell, res, tx| {
                 let text = match res {
-                    Ok(outcome) => file_copied_message(&outcome),
+                    Ok(outcome) => match animated_label {
+                        Some(label) => original_copied_message(Some(label), &outcome),
+                        None => file_copied_message(&outcome),
+                    },
                     Err(_) => "Copy failed".to_owned(),
                 };
                 s.show_text_toast(text, tx.clock());
@@ -682,9 +809,11 @@ impl Shell {
     }
 
     fn copy_link(&mut self, post: &Post, success: &'static str, tx: &mut Tx) -> bool {
-        let url = post.file_url.as_deref().filter(|url| !url.is_empty()).or_else(|| {
-            post.post_url.as_deref().filter(|url| !url.is_empty())
-        });
+        let url = post
+            .file_url
+            .as_deref()
+            .filter(|url| !url.is_empty())
+            .or_else(|| post.post_url.as_deref().filter(|url| !url.is_empty()));
         self.copy_url(url, success, tx)
     }
 
@@ -761,7 +890,11 @@ impl Shell {
     }
 
     /// The decided detail shortcut for `key` in the current state.
-    pub(crate) fn detail_shortcut_for(&self, key: &KeyEvent, text_focused: bool) -> Option<DetailShortcut> {
+    pub(crate) fn detail_shortcut_for(
+        &self,
+        key: &KeyEvent,
+        text_focused: bool,
+    ) -> Option<DetailShortcut> {
         detail_shortcut(
             key,
             text_focused,
@@ -858,21 +991,182 @@ mod tests {
         // the queued payload is measurable here and must match the size
         // the toast reports after the write settles.
         let pixels = [255, 0, 0, 255, 0, 255, 0, 255];
-        let expected_png = leaf_pasteboard::encode_png_rgba(2, 1, &pixels).expect("reference encode");
+        let expected_png =
+            leaf_pasteboard::encode_png_rgba(2, 1, &pixels).expect("reference encode");
         let payload = write
             .clipboard_offer()
             .and_then(|offer| offer.resolve("image/png"))
             .expect("the queued offer carries image/png");
         assert_eq!(payload, expected_png, "queued payload is our measured PNG");
         let copy_id = write.id().expect("completion id");
-        assert!(toast_text(&rt).is_none(), "no toast before the write settles");
+        assert!(
+            toast_text(&rt).is_none(),
+            "no toast before the write settles"
+        );
 
         assert!(rt.complete_copy(copy_id, Ok(())));
         frame(&mut rt, 2);
         assert_eq!(
             toast_text(&rt).as_deref(),
-            Some(format!("Image copied · 2×1 · {}", leaf_pasteboard::format_bytes(expected_png.len())).as_str())
+            Some(
+                format!(
+                    "Image copied · 2×1 · {}",
+                    leaf_pasteboard::format_bytes(expected_png.len())
+                )
+                .as_str()
+            )
         );
+    }
+
+    #[test]
+    fn animated_copy_route_prefers_original_bytes_with_android_fallback() {
+        // Desktop, animated, downloaded: original bytes win.
+        assert_eq!(
+            detail_copy_route(Some("GIF"), true, true, false),
+            DetailCopyRoute::AnimatedOriginal("GIF")
+        );
+        assert_eq!(
+            detail_copy_route(Some("WebP"), true, false, false),
+            DetailCopyRoute::AnimatedOriginal("WebP"),
+            "desktop needs no decoded fallback to copy the file"
+        );
+        // Android with a decoded fallback: still routes to the file copy,
+        // whose plan delivers a decoded PNG (toast says PNG).
+        assert_eq!(
+            detail_copy_route(Some("GIF"), true, true, true),
+            DetailCopyRoute::AnimatedOriginal("GIF")
+        );
+        // Android without one: the PNG path's still-loading toast is the
+        // honest answer, not a doomed file copy.
+        assert_eq!(
+            detail_copy_route(Some("GIF"), true, false, true),
+            DetailCopyRoute::ImagePng
+        );
+        // Not downloaded, or not animated: PNG path unchanged.
+        assert_eq!(
+            detail_copy_route(Some("GIF"), false, true, false),
+            DetailCopyRoute::ImagePng
+        );
+        assert_eq!(
+            detail_copy_route(None, true, true, false),
+            DetailCopyRoute::ImagePng
+        );
+        assert_eq!(
+            detail_copy_route(None, false, false, true),
+            DetailCopyRoute::ImagePng
+        );
+    }
+
+    #[test]
+    fn original_copied_message_names_the_delivered_format() {
+        let outcome = |mime, bytes, delivery| leaf_pasteboard::CopyOutcome {
+            mime,
+            bytes,
+            width: None,
+            height: None,
+            delivery,
+        };
+        use leaf_pasteboard::Delivery;
+        // Original animated bytes: format + measured size.
+        assert_eq!(
+            original_copied_message(
+                Some("GIF"),
+                &outcome(Some("image/gif"), Some(2048), Delivery::OriginalBytes)
+            ),
+            "GIF copied · 2.0 KB"
+        );
+        assert_eq!(
+            original_copied_message(
+                Some("WebP"),
+                &outcome(Some("image/webp"), Some(512), Delivery::OriginalBytes)
+            ),
+            "WebP copied · 512 B"
+        );
+        // APNG original bytes travel under image/png; the anticipated
+        // label names them.
+        assert_eq!(
+            original_copied_message(
+                Some("APNG"),
+                &outcome(Some("image/png"), Some(1024), Delivery::OriginalBytes)
+            ),
+            "APNG copied · 1.0 KB"
+        );
+        // Android decode fallback: PNG is what landed, size unknown.
+        assert_eq!(
+            original_copied_message(Some("GIF"), &outcome(None, None, Delivery::RuneImage)),
+            "PNG copied"
+        );
+        // No animated label: the plain File line (still/video menu rows).
+        assert_eq!(
+            file_copied_message(&outcome(
+                Some("image/jpeg"),
+                Some(504),
+                Delivery::OriginalBytes
+            )),
+            "File copied · 504 B"
+        );
+        assert_eq!(
+            file_copied_message(&outcome(Some("video/mp4"), None, Delivery::OriginalBytes)),
+            "File copied"
+        );
+    }
+
+    #[test]
+    fn ctrl_c_on_downloaded_gif_copies_original_bytes_and_toasts_gif() {
+        let env = TestEnv::new("copy-animated-gif");
+        let mut shell = env.shell_with_posts(20);
+        shell.open_detail(0);
+        let id = shell.current_detail_id().expect("current post");
+        ready_image(&mut shell, id);
+        // A GIF file: magic + NETSCAPE2.0 looping extension (the sniff
+        // marker) + filler. The pasteboard delivers these bytes untouched.
+        let mut bytes = b"GIF89a".to_vec();
+        bytes.extend([1, 0, 1, 0, 0, 0, 0]);
+        bytes.extend(b"NETSCAPE2.0");
+        bytes.extend(std::iter::repeat_n(7u8, 500));
+        let path = std::env::temp_dir().join(format!(
+            "leafbooru-copy-gif-test-{}.gif",
+            std::process::id()
+        ));
+        std::fs::write(&path, &bytes).expect("write gif fixture");
+        let cleanup = path.clone();
+        shell.store_detail_path(id, Ok(path));
+        let mut rt = runtime(shell);
+
+        rt.key(copy_key());
+        // The original-bytes read settles on the pasteboard worker via poll.
+        let mut payload = None;
+        let mut copy_id = None;
+        // Generous bound: the worker thread settling the file read races
+        // the (virtual-time) frames under parallel test load.
+        for _ in 0..2000 {
+            frame(&mut rt, 1);
+            if let Some(write) = rt.take_copy_request() {
+                payload = write
+                    .clipboard_offer()
+                    .and_then(|offer| offer.resolve("image/gif"));
+                copy_id = write.id();
+                break;
+            }
+        }
+        assert_eq!(
+            payload.as_deref(),
+            Some(bytes.as_slice()),
+            "Ctrl+C on a GIF delivers the original GIF bytes, not a PNG frame"
+        );
+        assert!(rt.complete_copy(copy_id.expect("completion id"), Ok(())));
+        frame(&mut rt, 2);
+        assert_eq!(
+            toast_text(&rt).as_deref(),
+            Some(
+                format!(
+                    "GIF copied · {}",
+                    leaf_pasteboard::format_bytes(bytes.len())
+                )
+                .as_str()
+            )
+        );
+        let _ = std::fs::remove_file(&cleanup);
     }
 
     #[test]
@@ -1127,18 +1421,49 @@ mod tests {
             ("m", DetailShortcut::Mute),
             ("l", DetailShortcut::Loop),
         ] {
-            assert_eq!(decide(&text_key(key), false, false, false, true), Some(want), "{key}");
-            assert_eq!(decide(&text_key(key), false, false, false, false), None, "{key} on an image");
-            assert_eq!(decide(&text_key(key), false, false, true, true), None, "{key} behind the sheet");
-            assert_eq!(decide(&shifted(&key.to_ascii_uppercase()), false, false, false, true), Some(want), "{key} shifted");
+            assert_eq!(
+                decide(&text_key(key), false, false, false, true),
+                Some(want),
+                "{key}"
+            );
+            assert_eq!(
+                decide(&text_key(key), false, false, false, false),
+                None,
+                "{key} on an image"
+            );
+            assert_eq!(
+                decide(&text_key(key), false, false, true, true),
+                None,
+                "{key} behind the sheet"
+            );
+            assert_eq!(
+                decide(
+                    &shifted(&key.to_ascii_uppercase()),
+                    false,
+                    false,
+                    false,
+                    true
+                ),
+                Some(want),
+                "{key} shifted"
+            );
         }
         // Existing bindings are not this layer's business.
         for key in [
             text_key(" "),
             text_key("x"),
-            KeyEvent { key: Key::Escape, mods: Mods::default() },
-            KeyEvent { key: Key::Left, mods: Mods::default() },
-            KeyEvent { key: Key::Right, mods: Mods::default() },
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+            KeyEvent {
+                key: Key::Left,
+                mods: Mods::default(),
+            },
+            KeyEvent {
+                key: Key::Right,
+                mods: Mods::default(),
+            },
         ] {
             assert_eq!(decide(&key, false, false, false, true), None, "{key:?}");
         }
@@ -1411,6 +1736,29 @@ mod tests {
             Some(crate::util::format::format_bytes(12_345).as_str()),
             "the original row hints the metadata file size, no bytes produced"
         );
+    }
+
+    #[test]
+    fn menu_png_row_hints_frame_zero_for_animated_posts() {
+        let env = TestEnv::new("menu-items-animated-hint");
+        let mut post = fixture_post(&env);
+        post.extension = Some("webp".to_owned());
+        post.file_url = Some("https://example.invalid/anim.webp".to_owned());
+        let ready = CopyAvailability {
+            image_ready: true,
+            image_path: Some("/cache/full.webp".into()),
+            video_path: None,
+            frame_size: None,
+        };
+        let items = copy_menu_items(&post, &ready, false);
+        assert_eq!(items[0].action, CopyAction::ImagePng);
+        assert_eq!(
+            items[0].hint.as_deref(),
+            Some("PNG · frame 0"),
+            "the PNG row must not promise the animation"
+        );
+        assert_eq!(items[1].action, CopyAction::OriginalFile);
+        assert!(items[1].enabled);
     }
 
     #[test]
@@ -1787,8 +2135,14 @@ mod tests {
         assert!(rt.state.detail.copy_menu.is_some());
         // Paging/zoom/tab keys must not act behind the menu.
         for key in [
-            KeyEvent { key: Key::Right, mods: Mods::default() },
-            KeyEvent { key: Key::Tab, mods: Mods::default() },
+            KeyEvent {
+                key: Key::Right,
+                mods: Mods::default(),
+            },
+            KeyEvent {
+                key: Key::Tab,
+                mods: Mods::default(),
+            },
             text_key("+"),
             text_key("s"),
         ] {

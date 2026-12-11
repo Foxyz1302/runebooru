@@ -24,9 +24,11 @@ pub use layout::{
     justified_layout, waterfall_layout,
 };
 pub use models::{
-    CoreError, GUEST_POST_CAP, MediaData, MediaKind, MediaLocation, MediaVariant, PAGE_SIZE,
-    PAGE_SIZE_OPTIONS, Page, Post, PostId, Result, SearchQuery, Tag, TagBadge, TagKind,
-    normalize_page_size, page_size_at_index, page_size_index, tile_tag_badges,
+    AnimatedImageFormat, CoreError, GUEST_POST_CAP, MediaData, MediaKind, MediaLocation,
+    MediaVariant, PAGE_SIZE, PAGE_SIZE_OPTIONS, Page, Post, PostId, Result, SearchQuery, Tag,
+    TagBadge, TagKind, extension_from_url_path, is_animated_image_extension, normalize_page_size,
+    page_size_at_index, page_size_index, sniff_animated_image, sniff_animated_image_file,
+    sniff_animated_image_format, tile_tag_badges,
 };
 pub use net_source::{BooruKind, HttpBooru, SourceCredentials};
 pub use source::BooruSource;

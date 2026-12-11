@@ -141,8 +141,11 @@ fn is_video_post(post: &Post) -> bool {
 }
 
 fn is_animated_post(post: &Post) -> bool {
-    post.extension.as_deref().is_some_and(is_animated_extension)
-        || any_url_extension(post, is_animated_extension)
+    // Core classification: the reported extension or any media URL naming
+    // gif/webp/apng/avif. It says "may animate" (a still WebP matches, an
+    // APNG-as-`png` does not) — the detail tier additionally sniffs the
+    // downloaded bytes, and the grid decode is motion-capable either way.
+    post.is_animated_image()
 }
 
 fn any_url_extension(post: &Post, test: fn(&str) -> bool) -> bool {
@@ -161,13 +164,6 @@ fn is_video_extension(extension: &str) -> bool {
     matches!(
         extension.trim().to_ascii_lowercase().as_str(),
         "mp4" | "webm" | "m4v" | "mov"
-    )
-}
-
-fn is_animated_extension(extension: &str) -> bool {
-    matches!(
-        extension.trim().to_ascii_lowercase().as_str(),
-        "gif" | "webp" | "avif"
     )
 }
 
@@ -269,6 +265,25 @@ mod tests {
         let tile = Tile::from_post(animated);
         assert!(tile.animated);
         assert!(!tile.video);
+
+        // Animated WebP classifies from the file URL too (query included),
+        // and an explicit `apng` extension counts. A still PNG does not:
+        // APNG-as-`png` is only decidable from the downloaded bytes, which
+        // the detail tier sniffs.
+        let mut webp = post(8);
+        webp.extension = None;
+        webp.file_url = Some("https://cdn.example/anim.webp?token=abc".to_owned());
+        assert!(Tile::from_post(webp).animated);
+
+        let mut apng = post(9);
+        apng.extension = Some("apng".to_owned());
+        apng.file_url = Some("https://cdn.example/still.png".to_owned());
+        assert!(Tile::from_post(apng).animated);
+
+        let mut png = post(10);
+        png.extension = Some("png".to_owned());
+        png.file_url = Some("https://cdn.example/still.png".to_owned());
+        assert!(!Tile::from_post(png).animated);
 
         // The reported kind wins even when the URLs look static.
         let mut kind = post(6);
