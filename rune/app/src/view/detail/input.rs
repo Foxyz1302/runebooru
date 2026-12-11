@@ -84,10 +84,26 @@ pub(crate) fn on_layout(s: &mut Shell, rect: [f32; 4]) {
 pub(crate) fn pointer_move(s: &mut Shell, p: PointerEvent, tx: &mut Tx) {
     let last = s.detail.hover_last;
     s.detail.hover_last = [p.x, p.y];
+    let delta = (p.x - last[0]).hypot(p.y - last[1]);
+    if delta > 0.0 {
+        let now = tx.clock();
+        s.detail.hover_moved_at = Some(now);
+        // Any real movement — including sub-threshold drift — is
+        // activity: while chrome is shown over a playing video it
+        // re-arms the auto-hide deadline (the reveal below never runs
+        // in that state, so this is the only re-arm a moving pointer
+        // gets). The synthetic zero-delta hover refresh never reaches
+        // here. A hidden cursor comes back at once: the fresh stamp
+        // fails the stillness gate poll would apply.
+        s.arm_chrome_deadline_at_if_visible(now);
+        if s.detail.cursor_hidden {
+            s.sync_video_cursor(tx);
+        }
+    }
     if p.pressing || s.detail.chrome_visible {
         return;
     }
-    if (p.x - last[0]).hypot(p.y - last[1]) < 3.0 {
+    if delta < 3.0 {
         return;
     }
     if s.current_video_id().is_some()
@@ -1121,6 +1137,81 @@ mod tests {
         assert!(
             !rt.state.detail.chrome_visible,
             "hover does not reveal chrome on images"
+        );
+    }
+
+    #[test]
+    fn continuous_small_pointer_moves_keep_playing_chrome_visible() {
+        let env = TestEnv::new("cursor-small-moves-visible");
+        let mut rt = video_detail_runtime(&env, crate::state::VideoState::Playing);
+        assert!(rt.state.detail.chrome_visible);
+        rt.pointer_move(400.0, 400.0);
+        rt.frame(0.0);
+        // 2 px per event every 0.5 s for 5 s: past the original 3 s
+        // auto-hide deadline, but the pointer never stops, so chrome
+        // must stay up the whole time.
+        let mut x = 400.0;
+        for _ in 0..10 {
+            x += 2.0;
+            rt.pointer_move(x, 400.0);
+            rt.frame(0.0);
+            frame(&mut rt, 30);
+            assert!(
+                rt.state.detail.chrome_visible,
+                "continuous pointer movement re-arms the auto-hide deadline"
+            );
+        }
+    }
+
+    #[test]
+    fn continuous_small_pointer_moves_never_hide_cursor_over_playing_video() {
+        let env = TestEnv::new("cursor-small-moves-hidden");
+        let mut rt = video_detail_runtime(&env, crate::state::VideoState::Playing);
+        rt.pointer_move(400.0, 400.0);
+        rt.frame(0.0);
+        hide_chrome_with_a_tap(&mut rt);
+        let base = rt.state.detail.hover_last;
+        // 2 px per event (below the 3 px chrome-reveal gate), 50 ms
+        // apart, for ~2 s: cumulative drift is far past the gate, but
+        // each event is sub-threshold. The cursor must never hide
+        // while the pointer keeps moving, and chrome stays hidden.
+        for i in 1..=40 {
+            rt.pointer_move(base[0] + 2.0 * i as f32, base[1]);
+            rt.frame(0.0);
+            assert!(
+                !rt.state.detail.cursor_hidden,
+                "moving pointer (step {i}) keeps the cursor shown"
+            );
+            assert!(
+                !rt.state.detail.chrome_visible,
+                "sub-threshold drift does not pop chrome (step {i})"
+            );
+            frame(&mut rt, 3);
+        }
+        // Stopped: still inside the stillness window, cursor stays;
+        // past it (chrome already hidden), the cursor hides.
+        frame(&mut rt, 30);
+        assert!(
+            !rt.state.detail.cursor_hidden,
+            "cursor stays shown inside the stillness window"
+        );
+        frame(&mut rt, 30);
+        assert!(
+            rt.state.detail.cursor_hidden,
+            "still pointer over hidden-chrome playing video hides the cursor"
+        );
+        // Any movement after the hide shows it again at once, without
+        // popping chrome for a sub-threshold step.
+        let last = rt.state.detail.hover_last;
+        rt.pointer_move(last[0] + 1.0, last[1]);
+        rt.frame(0.0);
+        assert!(
+            !rt.state.detail.cursor_hidden,
+            "a move after the hide shows the cursor immediately"
+        );
+        assert!(
+            !rt.state.detail.chrome_visible,
+            "a 1 px move does not pop chrome"
         );
     }
 

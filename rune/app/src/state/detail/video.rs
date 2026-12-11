@@ -30,6 +30,14 @@ const VIDEO_DISPLAY_TICK_MS: u64 = 50;
 const VIDEO_DISPLAY_TICK_SECS: f64 = 0.05;
 /// The scrub/control bar hides after this long without input while playing.
 const CHROME_HIDE_SECS: f64 = 3.0;
+/// The pointer must have been still this long before poll may hide the
+/// desktop cursor over hidden-chrome playing video. 750 ms covers the
+/// gaps between real move events (slow drift crosses a poll tick with
+/// the stamp at most a frame old) without noticeably delaying the hide
+/// once the user actually stops: chrome auto-hide already waited 3 s of
+/// quiet, and a tap-hidden chrome over a still pointer keeps its
+/// long-stale stamp, so the cursor still goes promptly.
+const CURSOR_STILLNESS_SECS: f64 = 0.75;
 /// How long a video double-tap feedback pill stays up before poll clears it
 /// (its exit fade plays as part of the clearing commit).
 pub(crate) const DETAIL_FEEDBACK_SECS: f64 = 0.7;
@@ -539,12 +547,16 @@ impl Shell {
             && matches!(self.detail.video_state, VideoState::Playing)
     }
 
-    fn arm_chrome_deadline(&mut self) {
+    fn arm_chrome_deadline_at(&mut self, now: f64) {
         self.detail.chrome_deadline = if self.chrome_auto_hide_armed() {
-            Some(self.ui.now + CHROME_HIDE_SECS)
+            Some(now + CHROME_HIDE_SECS)
         } else {
             None
         };
+    }
+
+    fn arm_chrome_deadline(&mut self) {
+        self.arm_chrome_deadline_at(self.ui.now);
     }
 
     /// Restart the auto-hide timer without changing visibility. Video
@@ -553,6 +565,15 @@ impl Shell {
     pub(crate) fn arm_chrome_deadline_if_visible(&mut self) {
         if self.detail.chrome_visible {
             self.arm_chrome_deadline();
+        }
+    }
+
+    /// [`Self::arm_chrome_deadline_if_visible`] stamped from a handler's
+    /// `Tx::clock` instead of the last poll's `ui.now`: pointer-move
+    /// activity re-arms the deadline at the move, not at the next poll.
+    pub(crate) fn arm_chrome_deadline_at_if_visible(&mut self, now: f64) {
+        if self.detail.chrome_visible {
+            self.arm_chrome_deadline_at(now);
         }
     }
 
@@ -617,11 +638,13 @@ impl Shell {
 
     /// Whether the desktop OS cursor should be hidden right now: detail is
     /// open on a playing (not buffering) video, the unified chrome is
-    /// hidden, the facts sheet is closed, and the last tracked pointer
-    /// position is inside the detail area. Any reveal (hover move, tap,
-    /// pause, page change, close) flips one of these facts and the cursor
-    /// comes back on the next poll.
-    pub(crate) fn video_cursor_should_hide(&self) -> bool {
+    /// hidden, the facts sheet is closed, the last tracked pointer
+    /// position is inside the detail area, and the pointer has been
+    /// still for at least [`CURSOR_STILLNESS_SECS`] (a recent move — any
+    /// move, however small — keeps it shown). Any reveal (hover move,
+    /// tap, pause, page change, close) flips one of these facts and the
+    /// cursor comes back on the next poll.
+    pub(crate) fn video_cursor_should_hide(&self, now: f64) -> bool {
         if self.page != crate::state::Page::Detail
             || self.detail.sheet
             || self.detail.chrome_visible
@@ -629,6 +652,12 @@ impl Shell {
             || !matches!(self.detail.video_state, VideoState::Playing)
             || self.current_video_id().is_none()
         {
+            return false;
+        }
+        let Some(moved_at) = self.detail.hover_moved_at else {
+            return false;
+        };
+        if now - moved_at < CURSOR_STILLNESS_SECS {
             return false;
         }
         let (width, height) = (self.detail.width, self.detail.height);
@@ -649,7 +678,7 @@ impl Shell {
     /// transitions either way. Android stays free (the API is a no-op
     /// there and hover tracking never arms).
     pub(crate) fn sync_video_cursor(&mut self, tx: &mut Tx) {
-        let want = self.video_cursor_should_hide();
+        let want = self.video_cursor_should_hide(tx.clock());
         if want {
             // Hidden-only mode buffers raw motion/buttons nobody reads;
             // drain so a long hidden stretch cannot accumulate them.
@@ -1411,9 +1440,11 @@ mod tests {
         shell.detail.video_state = VideoState::Playing;
         shell.detail.chrome_visible = false;
         shell.detail.hover_last = [640.0, 400.0];
+        // Long-stale move stamp: still at the test clock (0.0).
+        shell.detail.hover_moved_at = Some(-10.0);
 
         assert!(
-            shell.video_cursor_should_hide(),
+            shell.video_cursor_should_hide(0.0),
             "playing, chrome hidden, pointer over the detail area hides"
         );
         let mut tx = Tx::default();
@@ -1427,7 +1458,7 @@ mod tests {
 
         shell.set_detail_chrome_visible(true);
         assert!(
-            !shell.video_cursor_should_hide(),
+            !shell.video_cursor_should_hide(0.0),
             "revealed chrome shows the cursor again"
         );
         shell.sync_video_cursor(&mut tx);
@@ -1436,29 +1467,44 @@ mod tests {
         shell.detail.chrome_visible = false;
         shell.detail.buffering = true;
         assert!(
-            !shell.video_cursor_should_hide(),
+            !shell.video_cursor_should_hide(0.0),
             "buffering keeps the cursor visible"
         );
         shell.detail.buffering = false;
         shell.detail.video_state = VideoState::Paused;
-        assert!(!shell.video_cursor_should_hide(), "paused shows it");
+        assert!(!shell.video_cursor_should_hide(0.0), "paused shows it");
         shell.detail.video_state = VideoState::Playing;
         shell.detail.hover_last = [-1.0e9, -1.0e9];
         assert!(
-            !shell.video_cursor_should_hide(),
+            !shell.video_cursor_should_hide(0.0),
             "no tracked pointer (never moved) shows it"
         );
         shell.detail.hover_last = [2000.0, 400.0];
         assert!(
-            !shell.video_cursor_should_hide(),
+            !shell.video_cursor_should_hide(0.0),
             "a pointer outside the detail area shows it"
         );
         shell.detail.hover_last = [10.0, 10.0];
         shell.detail.sheet = true;
-        assert!(!shell.video_cursor_should_hide(), "the sheet shows it");
+        assert!(!shell.video_cursor_should_hide(0.0), "the sheet shows it");
         shell.detail.sheet = false;
+        shell.detail.hover_moved_at = Some(-0.1);
+        assert!(
+            !shell.video_cursor_should_hide(0.0),
+            "a move inside the stillness window shows it"
+        );
+        shell.detail.hover_moved_at = None;
+        assert!(
+            !shell.video_cursor_should_hide(0.0),
+            "no tracked move shows it"
+        );
+        shell.detail.hover_moved_at = Some(-CURSOR_STILLNESS_SECS);
+        assert!(
+            shell.video_cursor_should_hide(0.0),
+            "still for exactly the stillness window hides it"
+        );
         shell.page = Page::Grid;
-        assert!(!shell.video_cursor_should_hide(), "leaving detail shows it");
+        assert!(!shell.video_cursor_should_hide(0.0), "leaving detail shows it");
     }
 
     fn playing_shell(name: &str) -> Shell {
