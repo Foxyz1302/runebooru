@@ -1470,4 +1470,234 @@ mod tests {
             "a tap on the scrim outside the panel closes the sheet"
         );
     }
+
+    /// Manual profile harness (not part of the suite): sheet-scroll stage
+    /// attribution at `profile` feature timing, real vs no tags. Run with
+    /// `cargo test --release --features profile profile_sheet -- --ignored
+    /// --nocapture`. CPU stages only (`Runtime` has no GPU encode); the
+    /// headless script `profile-sheet.json` covers the GPU path.
+    #[cfg(feature = "profile")]
+    #[test]
+    #[ignore = "manual profile harness"]
+    fn profile_sheet_scroll_stages() {
+        use leafbooru_core::BooruSource as _;
+        use leafbooru_core::fixtures::FixtureSource;
+        use leafbooru_core::models::{SearchQuery, Tag, TagKind};
+
+        fn pct(mut vals: Vec<f64>, p: f64) -> f64 {
+            vals.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            vals[((vals.len() - 1) as f64 * p) as usize]
+        }
+        for (label, tag_count) in [("no-tags", 0usize), ("many-tags-200", 200usize)] {
+            let env = TestEnv::new(&format!("profile-sheet-{label}"));
+            let model = env.model();
+            let mut page = FixtureSource::new(20)
+                .search(&SearchQuery::new("").with_limit(20))
+                .expect("fixture page");
+            page.posts[0].tags = (0..tag_count)
+                .map(|i| Tag {
+                    name: format!("tag_{i}"),
+                    kind: match i % 5 {
+                        0 => TagKind::Artist,
+                        1 => TagKind::Copyright,
+                        2 => TagKind::Character,
+                        3 => TagKind::General,
+                        _ => TagKind::Meta,
+                    },
+                    count: (200 - i) as u32,
+                })
+                .collect();
+            let generation = model.begin_search("");
+            model.apply_page(generation, String::new(), page);
+            let mut shell = Shell::with_model(Ok(model));
+            shell.adopt_posts();
+            shell.open_detail(0);
+            shell.detail.sheet = true;
+            shell.detail.width = 1280.0;
+            shell.detail.height = 400.0;
+            let mut rt = Runtime::new(shell, view, (1280.0, 400.0), rune::Env::new(true, 1.0));
+            rt.poll = Some(crate::app::poll);
+            for _ in 0..12 {
+                rt.frame(1.0 / 60.0);
+                let _ = rune::take_frame_phases();
+            }
+            let sheet = presented(&rt, "detail-sheet");
+            let (cx, cy) = (sheet[0] + sheet[2] * 0.5, sheet[1] + sheet[3] * 0.5);
+            let mut totals = Vec::new();
+            let mut phases: Vec<[f64; 6]> = Vec::new();
+            for _ in 0..16 {
+                rt.wheel(cx, cy, -20.0);
+                let started = std::time::Instant::now();
+                rt.frame(1.0 / 60.0);
+                totals.push(started.elapsed().as_secs_f64() * 1000.0);
+                let taken = rune::take_frame_phases();
+                phases.push([taken[0], taken[1], taken[2], taken[3], taken[4], taken[5]]);
+            }
+            let names = ["view", "commit", "layout", "text", "paint", "apply"];
+            eprintln!(
+                "profile-sheet {label} ({} tags on post, 60-chip cap): total p50 {:.3} p95 {:.3} mean {:.3} ms",
+                tag_count,
+                pct(totals.clone(), 0.5),
+                pct(totals.clone(), 0.95),
+                totals.iter().sum::<f64>() / totals.len() as f64,
+            );
+            for (i, name) in names.iter().enumerate() {
+                let vals: Vec<f64> = phases.iter().map(|p| p[i]).collect();
+                eprintln!(
+                    "profile-sheet {label} {name}: p50 {:.3} p95 {:.3} mean {:.3} ms",
+                    pct(vals.clone(), 0.5),
+                    pct(vals.clone(), 0.95),
+                    vals.iter().sum::<f64>() / vals.len() as f64,
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "profile")]
+    thread_local! {
+        static PROFILE_SHEET_SHELL: std::cell::RefCell<Option<Shell>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    #[cfg(feature = "profile")]
+    fn profile_sheet_init() -> Shell {
+        PROFILE_SHEET_SHELL
+            .with(|slot| slot.borrow_mut().take())
+            .expect("profile sheet shell staged")
+    }
+
+    /// Manual profile harness (not part of the suite): sheet-scroll GPU
+    /// pass timestamps via Rune's `HeadlessStepper` (the `--script` CLI path
+    /// never emits `PassTimings`). Run with `cargo test --release
+    /// --features profile profile_sheet_gpu -- --ignored --nocapture`.
+    /// Desktop GPU numbers only — not Adreno evidence.
+    #[cfg(feature = "profile")]
+    #[test]
+    #[ignore = "manual profile harness"]
+    fn profile_sheet_gpu_passes() {
+        use leafbooru_core::BooruSource as _;
+        use leafbooru_core::fixtures::FixtureSource;
+        use leafbooru_core::models::{SearchQuery, Tag, TagKind};
+        use rune::tooling::{HeadlessStepperConfig, PassTimings};
+
+        fn pct(mut vals: Vec<f64>, p: f64) -> f64 {
+            vals.retain(|v| v.is_finite());
+            if vals.is_empty() {
+                return f64::NAN;
+            }
+            vals.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            vals[((vals.len() - 1) as f64 * p) as usize]
+        }
+        fn report(label: &str, frames: &[PassTimings]) {
+            let gpu: Vec<f64> = frames.iter().filter_map(|t| t.gpu_ms).collect();
+            eprintln!(
+                "profile-sheet-gpu {label}: gpu_ms p50 {:.3} p95 {:.3} (n_gpu={}/{}) total_cpu p50 {:.3} extra_passes p50 {:.1} layer_alloc_sum {}",
+                pct(gpu.clone(), 0.5),
+                pct(gpu, 0.95),
+                frames.iter().filter(|t| t.gpu_ms.is_some()).count(),
+                frames.len(),
+                pct(frames.iter().map(|t| t.total_cpu_ms()).collect(), 0.5),
+                pct(
+                    frames.iter().map(|t| t.extra_passes as f64).collect(),
+                    0.5
+                ),
+                frames.iter().map(|t| t.layer_allocations).sum::<u64>(),
+            );
+            for pass in ["upload", "frame", "compositor", "alpha", "submit"] {
+                let cpu: Vec<f64> = frames
+                    .iter()
+                    .flat_map(|t| t.passes.iter().filter(|p| p.name == pass).map(|p| p.cpu_ms))
+                    .collect();
+                if cpu.is_empty() {
+                    continue;
+                }
+                let pgpu: Vec<f64> = frames
+                    .iter()
+                    .flat_map(|t| {
+                        t.passes
+                            .iter()
+                            .filter(|p| p.name == pass)
+                            .filter_map(|p| p.gpu_ms)
+                    })
+                    .collect();
+                eprintln!(
+                    "profile-sheet-gpu {label} pass {pass}: cpu p50 {:.3} gpu p50 {:.3} (n_gpu_pass={})",
+                    pct(cpu, 0.5),
+                    pct(pgpu.clone(), 0.5),
+                    pgpu.len(),
+                );
+            }
+        }
+
+        let env = TestEnv::new("profile-sheet-gpu");
+        let model = env.model();
+        let mut page = FixtureSource::new(20)
+            .search(&SearchQuery::new("").with_limit(20))
+            .expect("fixture page");
+        page.posts[0].tags = (0..200)
+            .map(|i| Tag {
+                name: format!("tag_{i}"),
+                kind: match i % 5 {
+                    0 => TagKind::Artist,
+                    1 => TagKind::Copyright,
+                    2 => TagKind::Character,
+                    3 => TagKind::General,
+                    _ => TagKind::Meta,
+                },
+                count: (200 - i) as u32,
+            })
+            .collect();
+        let generation = model.begin_search("");
+        model.apply_page(generation, String::new(), page);
+        let mut shell = Shell::with_model(Ok(model));
+        shell.adopt_posts();
+        shell.open_detail(0);
+        shell.detail.sheet = true;
+        shell.detail.width = 1280.0;
+        shell.detail.height = 400.0;
+        // AppSpec::new takes a plain fn pointer factory; stage the shell in
+        // a thread-local slot the init fn drains (this harness is
+        // ignored/manual, so no other test stages into it).
+        PROFILE_SHEET_SHELL.with(|slot| *slot.borrow_mut() = Some(shell));
+        let spec = rune::AppSpec {
+            fonts: &[include_bytes!("../../../assets/lucide.ttf")],
+            setup: Some(crate::app::setup),
+            poll: Some(crate::app::poll),
+            ..rune::AppSpec::new(
+                "runebooru",
+                (1280.0, 400.0),
+                profile_sheet_init,
+                view,
+            )
+        };
+        let mut stepper = rune::App::new(spec)
+            .headless_stepper(
+                HeadlessStepperConfig::default()
+                    .size(1280.0, 400.0)
+                    .scale(1.0)
+                    .fps(60.0)
+                    .gpu_timestamps(true)
+                    .run_on_ready(false),
+            )
+            .expect("headless stepper");
+
+        // Warm up (first frames carry pipeline/text compiles), then rest
+        // frames with the frosted sheet open, then wheel-scroll frames.
+        stepper.step_frames(16).expect("warmup frames");
+        let rest = stepper.step_frames(8).expect("rest frames");
+        report("rest-frosted", &rest);
+
+        let sheet = stepper
+            .runtime()
+            .presented("detail-sheet")
+            .expect("sheet mounted")
+            .0;
+        let (cx, cy) = (sheet[0] + sheet[2] * 0.5, sheet[1] + sheet[3] * 0.5);
+        let mut frames = Vec::new();
+        for _ in 0..16 {
+            stepper.runtime_mut().wheel(cx, cy, -20.0);
+            frames.push(stepper.step_frame().expect("scroll frame"));
+        }
+        report("wheel-scroll", &frames);
+    }
 }

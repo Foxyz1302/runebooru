@@ -886,4 +886,127 @@ mod tests {
             "the frame pump wakes for the band again"
         );
     }
+
+    /// Manual profile harness (not part of the suite): animated-band scroll
+    /// CPU stages with the velocity gate playing (slow scroll) vs paused
+    /// (fast scroll). Run with `cargo test --release --features profile
+    /// profile_band -- --ignored --nocapture`. CPU stages only (`Runtime`
+    /// has no GPU upload — the cost the gate actually removes is the
+    /// per-frame upload on the GPU path, which headless fixtures cannot
+    /// stage because fixture posts are stills).
+    #[cfg(feature = "profile")]
+    #[test]
+    #[ignore = "manual profile harness"]
+    fn profile_band_scroll_stages() {
+        fn pct(mut vals: Vec<f64>, p: f64) -> f64 {
+            vals.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            vals[((vals.len() - 1) as f64 * p) as usize]
+        }
+        fn report(label: &str, totals: &[f64], phases: &[[f64; 6]]) {
+            let names = ["view", "commit", "layout", "text", "paint", "apply"];
+            eprintln!(
+                "profile-band {label}: total p50 {:.3} p95 {:.3} mean {:.3} ms (n={})",
+                pct(totals.to_vec(), 0.5),
+                pct(totals.to_vec(), 0.95),
+                totals.iter().sum::<f64>() / totals.len() as f64,
+                totals.len(),
+            );
+            for (i, name) in names.iter().enumerate() {
+                let vals: Vec<f64> = phases.iter().map(|p| p[i]).collect();
+                eprintln!(
+                    "profile-band {label} {name}: p50 {:.3} p95 {:.3} mean {:.3} ms",
+                    pct(vals.clone(), 0.5),
+                    pct(vals.clone(), 0.95),
+                    vals.iter().sum::<f64>() / vals.len() as f64,
+                );
+            }
+        }
+
+        let env = TestEnv::new("profile-band");
+        let mut shell = env.shell_with_posts(20);
+        shell.grid.viewport_width = 1280.0;
+        shell.relayout();
+        let gif = {
+            let cache = shell.grid.cache.clone().expect("image cache");
+            let image = cache.load(BAND_GIF.to_vec());
+            image.wait().expect("gif decodes");
+            image
+        };
+        let ids: Vec<_> = {
+            let tiles = shell.grid.tiles.borrow();
+            tiles.iter().take(12).map(|t| t.id).collect()
+        };
+        for id in &ids {
+            let post = shell
+                .model()
+                .and_then(|m| m.posts_snapshot().into_iter().find(|p| p.id == *id))
+                .expect("tile post");
+            let thumb_path = shell
+                .model()
+                .expect("model")
+                .media_path(
+                    post.id,
+                    leafbooru_core::models::MediaVariant::Thumbnail,
+                    post.is_video(),
+                )
+                .expect("fixture thumbnail");
+            let tile = shell.tile_index_of(post.id).expect("tile");
+            let mut tiles = shell.grid.tiles.borrow_mut();
+            tiles[tile].animated = true;
+            tiles[tile].thumb_path = Some(thumb_path);
+            tiles[tile].state = crate::grid::tile::TileState::Ready;
+        }
+        shell
+            .grid
+            .images
+            .borrow_mut()
+            .extend(ids.iter().map(|id| (*id, gif.clone())));
+        shell.bump_grid();
+        let mut rt = rune::Runtime::new(
+            shell,
+            crate::view::view,
+            (1280.0, 800.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.poll = Some(crate::app::poll);
+        for _ in 0..12 {
+            rt.frame(1.0 / 60.0);
+            let _ = rune::take_frame_phases();
+        }
+        let items = rt.state.grid_items().expect("grid items");
+
+        // Playing: slow deliberate scroll steps (below the gate threshold).
+        let mut totals = Vec::new();
+        let mut phases = Vec::new();
+        for i in 0..16 {
+            items.scrolled(i as f32 * 1.0, 800.0);
+            let started = std::time::Instant::now();
+            rt.frame(1.0 / 60.0);
+            totals.push(started.elapsed().as_secs_f64() * 1000.0);
+            let t = rune::take_frame_phases();
+            phases.push([t[0], t[1], t[2], t[3], t[4], t[5]]);
+        }
+        assert!(
+            !rt.state.grid.band_anim_paused.get(),
+            "slow scroll keeps the band playing"
+        );
+        report("playing-slow-scroll", &totals, &phases);
+
+        // Paused: fling-sized steps trip the velocity gate.
+        let mut totals = Vec::new();
+        let mut phases = Vec::new();
+        for i in 0..16 {
+            items.scrolled(16.0 + i as f32 * 160.0, 800.0);
+            let started = std::time::Instant::now();
+            rt.frame(1.0 / 60.0);
+            totals.push(started.elapsed().as_secs_f64() * 1000.0);
+            let t = rune::take_frame_phases();
+            phases.push([t[0], t[1], t[2], t[3], t[4], t[5]]);
+        }
+        assert!(
+            rt.state.grid.band_anim_paused.get(),
+            "fast scroll paused the band"
+        );
+        report("paused-fast-scroll", &totals, &phases);
+    }
 }

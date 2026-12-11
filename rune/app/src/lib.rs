@@ -11,6 +11,8 @@
 #![forbid(unsafe_code)]
 
 mod app;
+#[cfg(feature = "profile")]
+mod profile;
 mod state;
 pub mod view;
 
