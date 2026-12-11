@@ -1171,7 +1171,7 @@ mod tests {
 
         frame(&mut rt, 80);
         assert!(
-            rt.state.ui.toast.is_none(),
+            rt.state.ui.toast.current().is_none(),
             "the feedback pill expires"
         );
         assert!(rt.find(&key).is_none(), "the feedback pill unmounts");

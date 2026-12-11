@@ -3807,6 +3807,8 @@ name = "rune-leafbooru"
 version = "0.1.0"
 dependencies = [
  "image",
+ "leaf-pasteboard",
+ "leaf-ui",
  "leafbooru-core",
  "leafbooru-video-android",
  "mpv-engine",

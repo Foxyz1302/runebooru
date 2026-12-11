@@ -71,12 +71,14 @@ Source-only repo for now; no releases yet.
   reused with `default-features = false`.
 - `rune/` — separate workspace: `app/` (state/view/grid/detail/video),
   `video-android/` (JNI ImageReader/AHB bridge), `android/` (Kotlin host,
-  Gradle-free `build.sh`).
+  Gradle-free `build.sh`), plus the reusable `leaf-pasteboard/` (clipboard
+  copies with honest byte sizes) and `leaf-ui/` (toast state + pill) crates
+  — the Rust `fox_utils` equivalents, app-agnostic on purpose.
 - `vendor/mpv-engine` — mpv wrapper (desktop `render_sw`, Android `wid`).
 
 ## Commands
 
-<- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (308).
+<- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (307; +9 `leaf-pasteboard`, +4 `leaf-ui`).
 - Compiler cache: `kache` via `rustc-wrapper` in `~/.cargo/config.toml`
   (machine-global, wrapper line only — do not run `kache init`: no fish
   shims, daemon, or auto-delete wanted). Content-addressed store with
@@ -131,6 +133,19 @@ Source-only repo for now; no releases yet.
   closes in Rune's `on_release`;
   generation numbers guard stale readers. Stream cache is tuned for starting
   sooner: `cache-secs=30`, `demuxer-max-bytes=300MiB`, `cache-pause-wait=0.5`.
+- Clipboard copies go through `leaf-pasteboard` (Ctrl+C in
+  `state/shortcuts.rs`): decoded images are re-encoded to PNG by the crate
+  (`Image::to_rgba` + `image` crate) and offered via `copy_formats_then`, so
+  the toast size is the exact delivered PNG byte count — not the source
+  file's size. Over the 32 MiB format cap or on encode failure it falls back
+  to Rune `copy_image_then` and the toast omits size (`bytes: None`, never
+  estimated). Large re-encodes (>1 MP) and file reads run on the crate's
+  `Latest` worker, settled by `poll_pasteboard`. Toasts are leaf-ui
+  `ToastState` + pill (`state/toast.rs` is the thin adapter). Android image
+  copy needs the `RuneClipboardProvider` manifest declaration (literal
+  authority `<package>.rune.clipboard` — Gradle-free aapt2 packaging does
+  not substitute `${applicationId}`); without it image copies fail while
+  text copies still work.
 - Detail chrome is unified for images and videos: tap toggles it (bottom band
   excluded so seek/tags taps don't). It fades via explicit
   `Transition::opacity()` + `transition_opacity_motion`; poll-driven flips must

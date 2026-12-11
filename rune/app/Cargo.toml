@@ -22,6 +22,8 @@ tooling = ["rune/tooling"]
 [dependencies]
 rune = { workspace = true }
 leafbooru-core = { workspace = true }
+leaf-pasteboard = { path = "../leaf-pasteboard" }
+leaf-ui = { path = "../leaf-ui" }
 # libmpv video core. Desktop links the system libmpv; Android links a packaged
 # arm64 libmpv.so (see rune/android/build.sh and its MPV_LIBRARY_DIR).
 mpv-engine = { path = "../../vendor/mpv-engine" }

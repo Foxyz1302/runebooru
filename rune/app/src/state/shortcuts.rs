@@ -9,10 +9,11 @@
 //! existing bindings keep their order around these (`Escape` stack in
 //! detail: zoom reset, sheet close, detail close; grid `Escape` pops the
 //! search stack; arrows/Home/End/Page and Space keep their handlers).
-//! Copy results report through the toast (`state::toast`): the
-//! `copy_*_then` callbacks carry only `Ok(())` / an error — no byte count
-//! — so the image toast shows the copied image's own dimensions
-//! (`Image::size`) and never a fabricated size.
+//! Copy results report through the toast (`state::toast`) from
+//! leaf-pasteboard outcomes: the crate re-encodes decoded images to PNG
+//! itself, so the toast carries the exact delivered byte size when the
+//! encode path ran, and omits it (never estimates) on Rune's fallback
+//! path where the size is unknowable here.
 
 use leafbooru_core::models::Post;
 use rune::{Key, KeyEvent, Tx};
@@ -148,16 +149,28 @@ impl Shell {
             self.show_text_toast("Still loading…", tx.clock());
             return true;
         };
-        let dims = image.size().map(|[w, h]| format!("{w}×{h}"));
-        tx.copy_image_then(&image, move |s: &mut Shell, res, tx| {
-            let text = match (&dims, res) {
-                (_, Err(_)) => "Copy failed".to_owned(),
-                (Some(dims), Ok(())) => format!("Image copied · {dims}"),
-                (None, Ok(())) => "Image copied".to_owned(),
-            };
-            s.show_text_toast(text, tx.clock());
-        });
+        self.pasteboard.copy_image(
+            tx,
+            &image,
+            Box::new(move |s: &mut Shell, res, tx| {
+                let text = match res {
+                    Ok(outcome) => leaf_pasteboard::image_copied_message(&outcome),
+                    Err(_) => "Copy failed".to_owned(),
+                };
+                s.show_text_toast(text, tx.clock());
+            }),
+        );
         true
+    }
+
+    /// Settle pasteboard worker jobs (large image encodes, file reads)
+    /// from the poll tick. Returns true when a copy settled.
+    pub(crate) fn poll_pasteboard(&mut self, tx: &mut Tx) -> bool {
+        let mut pasteboard =
+            std::mem::replace(&mut self.pasteboard, leaf_pasteboard::Pasteboard::default());
+        let changed = pasteboard.poll(self, tx);
+        self.pasteboard = pasteboard;
+        changed
     }
 
     /// Ctrl/Cmd+C on the grid: copy the keyboard-selected post's link
@@ -187,12 +200,16 @@ impl Shell {
             self.show_text_toast("No link to copy", tx.clock());
             return true;
         };
-        tx.copy_then(url, move |s: &mut Shell, res, tx| {
-            s.show_text_toast(
-                if res.is_ok() { success } else { "Copy failed" },
-                tx.clock(),
-            );
-        });
+        self.pasteboard.copy_text(
+            tx,
+            url,
+            Box::new(move |s: &mut Shell, res, tx| {
+                s.show_text_toast(
+                    if res.is_ok() { success } else { "Copy failed" },
+                    tx.clock(),
+                );
+            }),
+        );
         true
     }
 
@@ -295,7 +312,7 @@ mod tests {
     }
 
     fn toast_text(rt: &Runtime<Shell>) -> Option<String> {
-        rt.state.ui.toast.as_ref().map(|toast| toast.text.clone())
+        rt.state.ui.toast.current().map(|toast| toast.text.clone())
     }
 
     /// A ready 2×1 image stored as the current post's detail image.
@@ -307,7 +324,7 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_c_copies_ready_image_and_toasts_dimensions() {
+    fn ctrl_c_copies_ready_image_and_toasts_dimensions_and_size() {
         let env = TestEnv::new("copy-image-ready");
         let mut shell = env.shell_with_posts(20);
         shell.open_detail(0);
@@ -321,12 +338,25 @@ mod tests {
         let write = rt
             .take_copy_request()
             .expect("Ctrl+C queues an image clipboard write");
-        let copy_id = write.id().expect("copy_image_then exposes a completion id");
+        // The pasteboard re-encodes the decoded pixels to PNG itself, so
+        // the queued payload is measurable here and must match the size
+        // the toast reports after the write settles.
+        let pixels = [255, 0, 0, 255, 0, 255, 0, 255];
+        let expected_png = leaf_pasteboard::encode_png_rgba(2, 1, &pixels).expect("reference encode");
+        let payload = write
+            .clipboard_offer()
+            .and_then(|offer| offer.resolve("image/png"))
+            .expect("the queued offer carries image/png");
+        assert_eq!(payload, expected_png, "queued payload is our measured PNG");
+        let copy_id = write.id().expect("completion id");
         assert!(toast_text(&rt).is_none(), "no toast before the write settles");
 
         assert!(rt.complete_copy(copy_id, Ok(())));
         frame(&mut rt, 2);
-        assert_eq!(toast_text(&rt).as_deref(), Some("Image copied · 2×1"));
+        assert_eq!(
+            toast_text(&rt).as_deref(),
+            Some(format!("Image copied · 2×1 · {}", leaf_pasteboard::format_bytes(expected_png.len())).as_str())
+        );
     }
 
     #[test]

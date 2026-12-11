@@ -17,6 +17,20 @@
         <uses-library
             android:name="androidx.window.extensions"
             android:required="false" />
+        <!-- RuneClipboardProvider serves the PNG behind image clipboard writes
+             (Tx::copy_image / copy_formats image/png) as
+             content://<package>.rune.clipboard/image/<token>.png. The
+             authority is the literal package name + ".rune.clipboard":
+             this APK is packaged Gradle-free (aapt2 link in build.sh),
+             which does not substitute ${applicationId}, and the provider
+             computes its authority as packageName + ".rune.clipboard"
+             at runtime. Without this declaration image copies fail with
+             CopyImageError::Failed; text copies still work. -->
+        <provider
+            android:name="dev.rune.RuneClipboardProvider"
+            android:authorities="dev.foxyz.leafbooru.rune.rune.clipboard"
+            android:exported="false"
+            android:grantUriPermissions="true" />
         <activity
             android:name="dev.foxyz.leafbooru.rune.LeafbooruActivity"
             android:exported="true"
