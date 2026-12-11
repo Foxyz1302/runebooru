@@ -1,0 +1,11 @@
+[package]
+name = "leaf-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Reusable Rune UI pieces: transient toast state and pill"
+
+[dependencies]
+rune = { workspace = true }
