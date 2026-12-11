@@ -78,7 +78,7 @@ Source-only repo for now; no releases yet.
 
 ## Commands
 
-- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (357; +9 `leaf-pasteboard`, +4 `leaf-ui`).
+- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (361; +9 `leaf-pasteboard`, +4 `leaf-ui`).
 - Compiler cache: `kache` via `rustc-wrapper` in `~/.cargo/config.toml`
   (machine-global, wrapper line only — do not run `kache init`: no fish
   shims, daemon, or auto-delete wanted). Content-addressed store with
@@ -271,6 +271,19 @@ Source-only repo for now; no releases yet.
   survives Loading→Ready); the seen set is claimed in `drain_thumbs`,
   consumed by the builder, and cleared on every visible-grid reset —
   toggling fade off keeps the plain card image and claims no state.
+  A tile ready before its first build (stack-pop restore: cached thumbs
+  drain before the card mounts) now fades too: Rune mounts a fresh
+  virtual subtree `Mount::Initial` (propagated from the virtual root, so
+  a key/revision change cannot escape it), so the builder withholds the
+  image on that first build (`thumb_built`/`thumb_withheld`), wakes
+  poll, and `poll_thumb_release` rebuilds it animated next tick — the
+  wrapper then mounts under the present card like the first-ready path.
+  Consumed claims never replay: scroll-back in the same search lands
+  whole, a pop to a previous frame is a new appearance context and
+  fades. The return ring (`RETURN_HIGHLIGHT_SECS` 0.9 s hold, poll
+  expiry): 3 pt accent ring inside a 1.5 pt dark halo edge plus a 22%
+  accent fill flash, enter 0.08 s / exit 0.6 s (fill decays with the
+  exit); reduced motion = static ring+halo, no flash, same duration.
 - Grid scroll position is post-anchored, not pixel-based
   (`layout::ScrollAnchor`: first tile crossing the viewport top +
   in-tile fraction). `relayout()` captures the anchor from the
@@ -512,7 +525,9 @@ Pending on-device checks, accumulated 2026-12-11:
   (baseline p50 17.6/p95 34.0) and capped vertical (16.7/25.3) re-measure;
   animated WebP playback; huge-panorama (>8192px) decode after fix.
 - Grid: real rotation anchor; tile fade-in cost at 120 Hz (toggle off
-  comparison); dynamic zoom pinch feel on hi-res vs small images.
+  comparison), stack-pop restore fade and return-ring visibility (~1 s,
+  ring+halo+flash) on busy thumbnails; dynamic zoom pinch feel on
+  hi-res vs small images.
 - Shell: immersive system bars in detail, IME/search focus, bottom_ui.
 
 ## Autonomous verification gaps (harness cannot prove; desktop eyeball)

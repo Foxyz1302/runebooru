@@ -22,6 +22,9 @@ pub(crate) fn grid_view(shell: &Shell, theme: &tok::Theme) -> El {
         .grid
         .highlight_reduced
         .set(shell.ui.reduced_motion.get());
+    // The virtual builder wakes poll when it withholds a ready image for
+    // its two-phase fade; keep its waker mirror fresh like the ring's.
+    *shell.grid.thumb_wake.borrow_mut() = shell.ui.waker.clone();
     let (height, gutter, tile_width) = (
         shell.grid.content_height.get(),
         shell.grid.spec.gutter,
@@ -547,6 +550,171 @@ mod tests {
         assert!(
             rt.state.grid.thumb_fade_pending.borrow().is_empty(),
             "fade off claims no pending fade"
+        );
+    }
+
+    fn ready_before_mount_runtime(
+        name: &str,
+        fade: bool,
+        failed: bool,
+    ) -> (
+        TestEnv,
+        rune::Runtime<Shell>,
+        leafbooru_core::models::PostId,
+    ) {
+        let env = TestEnv::new(name);
+        let mut shell = env.shell_with_posts(20);
+        if fade != shell.thumb_fade() {
+            shell.toggle_thumb_fade();
+        }
+        shell.grid.viewport_width = 1280.0;
+        shell.relayout();
+        let post = shell.model().and_then(|m| m.post_at(0)).expect("post");
+        let path = shell
+            .model()
+            .expect("model")
+            .media_path(
+                post.id,
+                leafbooru_core::models::MediaVariant::Thumbnail,
+                post.is_video(),
+            )
+            .expect("fixture thumbnail");
+        let id = post.id;
+        let mut tiles = shell.grid.tiles.borrow_mut();
+        tiles[0].thumb_path = Some(path);
+        tiles[0].state = if failed {
+            crate::grid::tile::TileState::Failed
+        } else {
+            crate::grid::tile::TileState::Ready
+        };
+        drop(tiles);
+        // Drain only claims on success; a failed tile never claims.
+        if !failed {
+            shell.claim_thumb_fade(id);
+        }
+        let mut rt = rune::Runtime::new(
+            shell,
+            crate::view::view,
+            (1280.0, 800.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.poll = Some(crate::app::poll);
+        (env, rt, id)
+    }
+
+    fn wrapper_opacity(
+        rt: &rune::Runtime<Shell>,
+        id: leafbooru_core::models::PostId,
+    ) -> Option<f32> {
+        let wrap_key = format!("thumb-fade-{id}");
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(wrap_key.as_str()))
+            .map(|e| e.opacity)
+    }
+
+    #[test]
+    fn ready_before_mount_fades_in_once_on_release() {
+        // The stack-pop interleaving: the thumbnail is ready and its fade
+        // claimed before the tile's first build (cached thumb drained
+        // ahead of the mount). Probe at this pin: the wrapper landed at
+        // opacity 1.0 (virtual `Mount::Initial` propagates through the
+        // fresh subtree). The builder now withholds that first build —
+        // the card mounts Loading — and poll releases it next tick, so
+        // the wrapper mounts under a present card and fades.
+        let (_env, mut rt, id) = ready_before_mount_runtime("tile-restore-fade", true, false);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        match wrapper_opacity(&rt, id) {
+            None => {}
+            Some(opacity) => assert!(
+                opacity < 0.99,
+                "first presented wrapper is entering, not landed whole: {opacity}"
+            ),
+        }
+        // The first presented wrapper must be mid-fade, never whole.
+        let mut first_presented = None;
+        for _ in 0..12 {
+            rt.frame(1.0 / 60.0);
+            if let Some(opacity) = wrapper_opacity(&rt, id) {
+                first_presented = Some(opacity);
+                break;
+            }
+        }
+        let first_presented = first_presented.expect("the released wrapper mounts");
+        assert!(
+            first_presented < 0.99,
+            "restore mount fades in, opacity {first_presented}"
+        );
+        for _ in 0..40 {
+            rt.frame(1.0 / 60.0);
+        }
+        let settled = wrapper_opacity(&rt, id).expect("the wrapper stays mounted");
+        assert!(settled > 0.99, "the restore fade completes");
+        assert!(
+            rt.state.grid.thumb_fade_pending.borrow().is_empty(),
+            "the claim is spent"
+        );
+        assert!(
+            rt.state.grid.thumb_withheld.borrow().is_empty(),
+            "no withheld release remains"
+        );
+
+        // Scroll-back / remount within the same search never re-fades:
+        // the seen set is spent, so a remount lands whole.
+        rt.update(|shell, tx| {
+            shell.grid.tiles.borrow_mut()[0].revision += 1;
+            shell.bump_grid();
+            tx.animated();
+        });
+        rt.frame(0.0);
+        let remounted = wrapper_opacity(&rt, id).expect("the wrapper remounts");
+        assert!(
+            remounted > 0.99,
+            "a same-search remount does not re-fade, opacity {remounted}"
+        );
+        assert!(!rt.state.claim_thumb_fade(id), "no second claim either");
+    }
+
+    #[test]
+    fn ready_before_mount_with_fade_off_never_withholds() {
+        let (_env, mut rt, id) = ready_before_mount_runtime("tile-restore-off", false, false);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            wrapper_opacity(&rt, id).is_none(),
+            "fade off keeps the plain card image from the first build"
+        );
+        assert!(
+            rt.find(&format!("tile-{id}-3")).is_some(),
+            "the card itself mounts"
+        );
+        assert!(
+            rt.state.grid.thumb_withheld.borrow().is_empty(),
+            "fade off withholds nothing"
+        );
+        assert!(
+            !rt.state.grid.seen_thumbs.borrow().contains(&id),
+            "fade off records no seen state"
+        );
+    }
+
+    #[test]
+    fn failed_tile_before_mount_never_fades_or_withholds() {
+        let (_env, mut rt, id) = ready_before_mount_runtime("tile-restore-failed", true, true);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            wrapper_opacity(&rt, id).is_none(),
+            "a failed tile has no image wrapper"
+        );
+        assert!(
+            rt.state.grid.thumb_withheld.borrow().is_empty(),
+            "a failed tile is never withheld"
+        );
+        assert!(
+            !rt.state.grid.thumb_fade_pending.borrow().contains(&id),
+            "a failed tile claims no fade"
         );
     }
 

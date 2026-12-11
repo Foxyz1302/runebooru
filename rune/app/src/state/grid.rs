@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use leafbooru_core::models::{PostId, SearchQuery};
-use rune::{Image, ImageCache, Tx};
+use rune::{Image, ImageCache, Tx, Waker};
 
 use crate::grid::drag::DragScroll;
 use crate::grid::layout::{self, Band, GridMode, GridSpec, NearEndLatch};
@@ -22,8 +22,13 @@ use super::Shell;
 use super::tasks::{MoreAnswer, SearchAnswer};
 
 /// How long the return ring stays at full strength after leaving detail
-/// (its fade-out plays on expiry). Poll-ticked like the toast deadline.
-pub(crate) const RETURN_HIGHLIGHT_SECS: f64 = 0.55;
+/// (its fade-out plays on expiry). Poll-ticked like the toast deadline:
+/// ~0.9 s clearly visible, ~1.5 s total presence with the exit fade.
+pub(crate) const RETURN_HIGHLIGHT_SECS: f64 = 0.9;
+/// Return-ring entrance curve (see `view::grid::tile`).
+pub(crate) const RETURN_HIGHLIGHT_ENTER_SECS: f64 = 0.08;
+/// Return-ring exit curve; the accent fill flash decays across it.
+pub(crate) const RETURN_HIGHLIGHT_EXIT_SECS: f64 = 0.6;
 
 pub(crate) struct GridState {
     pub(crate) tiles: Rc<RefCell<Vec<Tile>>>,
@@ -56,6 +61,20 @@ pub(crate) struct GridState {
     /// A claimed fade is waiting on this poll's commit; poll marks the
     /// commit animated so poll-driven mounts play their entrance.
     pub(crate) thumb_fade_due: Cell<bool>,
+    /// Posts built at least once in this appearance context (cleared with
+    /// `seen_thumbs` on every visible-grid reset). A claimed fade whose
+    /// tile was never built lands whole when it mounts: Rune mounts a
+    /// fresh virtual subtree `Initial`, wrapper included, so no entrance
+    /// plays. The builder therefore withholds the image on that first
+    /// build (the card mounts Loading) and poll releases it next tick.
+    pub(crate) thumb_built: Rc<RefCell<HashSet<PostId>>>,
+    /// Claimed fades withheld by a first build, awaiting poll's release
+    /// rebuild. Drained by `poll_thumb_release`.
+    pub(crate) thumb_withheld: Rc<RefCell<HashSet<PostId>>>,
+    /// Host waker mirror for the virtual builder: withholding an image
+    /// wakes poll so the release rebuild is prompt. Synced from
+    /// `ui.waker` by `grid_view`, like `highlight_reduced`.
+    pub(crate) thumb_wake: Rc<RefCell<Option<Waker>>>,
     pub(crate) grid_version: Rc<Cell<u64>>,
     /// Bumped when the disk cache is cleared; thumbnail results from an older
     /// epoch are dropped because their files no longer exist.
@@ -148,6 +167,9 @@ impl GridState {
             seen_thumbs: RefCell::new(HashSet::new()),
             thumb_fade_pending: Rc::new(RefCell::new(HashSet::new())),
             thumb_fade_due: Cell::new(false),
+            thumb_built: Rc::new(RefCell::new(HashSet::new())),
+            thumb_withheld: Rc::new(RefCell::new(HashSet::new())),
+            thumb_wake: Rc::new(RefCell::new(None)),
             grid_version: Rc::new(Cell::new(1)),
             cache_epoch: Rc::new(Cell::new(1)),
             band: Cell::new(Band::default()),
@@ -197,6 +219,8 @@ impl Shell {
         self.grid.seen_thumbs.borrow_mut().clear();
         self.grid.thumb_fade_pending.borrow_mut().clear();
         self.grid.thumb_fade_due.set(false);
+        self.grid.thumb_built.borrow_mut().clear();
+        self.grid.thumb_withheld.borrow_mut().clear();
         self.grid.latch.set(NearEndLatch::new());
         self.grid.near_end_due.set(false);
         self.grid.active.set(None);
@@ -409,6 +433,14 @@ impl Shell {
                 .retain(|id| live.contains(id));
             self.grid
                 .thumb_fade_pending
+                .borrow_mut()
+                .retain(|id| live.contains(id));
+            self.grid
+                .thumb_built
+                .borrow_mut()
+                .retain(|id| live.contains(id));
+            self.grid
+                .thumb_withheld
                 .borrow_mut()
                 .retain(|id| live.contains(id));
             self.grid.saved_grid_offset = 0.0;
@@ -657,6 +689,22 @@ impl Shell {
         self.grid.thumb_fade_due.take()
     }
 
+    /// Release first-build-withheld thumbnails (see `thumb_built`): the
+    /// card mounted Loading in an earlier commit, so this rebuild mounts
+    /// the fading wrapper under a present card and its entrance plays.
+    /// Returns true when a release rebuild is due this poll; the commit
+    /// is marked animated like the claim path. The builder wakes poll
+    /// when it withholds, so the release lands one poll later.
+    pub(crate) fn poll_thumb_release(&self, tx: &mut Tx) -> bool {
+        if self.grid.thumb_withheld.borrow().is_empty() {
+            return false;
+        }
+        self.grid.thumb_withheld.borrow_mut().clear();
+        self.bump_grid();
+        tx.animated();
+        true
+    }
+
     pub(crate) fn drain_thumbs(&mut self) -> bool {
         let Some(thumbs) = &self.grid.thumbs else {
             return false;
@@ -752,6 +800,9 @@ impl Shell {
             Rc::clone(&self.grid.drag),
             Rc::clone(&self.grid.thumb_fade_pending),
             Rc::clone(&self.grid.thumb_fade),
+            Rc::clone(&self.grid.thumb_built),
+            Rc::clone(&self.grid.thumb_withheld),
+            Rc::clone(&self.grid.thumb_wake),
             self.grid.no_overlays,
             gutter,
             tile_width,
@@ -934,10 +985,16 @@ mod tests {
         let next_id = shell.grid.tiles.borrow()[2].id;
         assert!(shell.claim_thumb_fade(next_id));
 
-        // A new search clears the session set.
+        shell.grid.thumb_built.borrow_mut().insert(id);
+        shell.grid.thumb_withheld.borrow_mut().insert(id);
+
+        // A new search clears the session set (built/withheld included,
+        // so a restore rebuild starts a fresh appearance context).
         shell.start_search("fresh".to_owned());
         assert!(shell.grid.seen_thumbs.borrow().is_empty());
         assert!(shell.grid.thumb_fade_pending.borrow().is_empty());
+        assert!(shell.grid.thumb_built.borrow().is_empty());
+        assert!(shell.grid.thumb_withheld.borrow().is_empty());
         assert!(shell.thumb_fade(), "the setting survives a search reset");
     }
 

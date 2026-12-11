@@ -581,6 +581,7 @@ impl Shell {
         // fade claimed before the clear must not fire on the re-download.
         self.grid.thumb_fade_pending.borrow_mut().clear();
         self.grid.thumb_fade_due.set(false);
+        self.grid.thumb_withheld.borrow_mut().clear();
         self.grid.band_dirty.set(true);
         self.request_band();
         self.bump_grid();

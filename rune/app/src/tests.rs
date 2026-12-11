@@ -2845,9 +2845,13 @@ fn detail_chevron_paging_then_close_follows_grid_and_highlights() {
         rt.find("return-highlight-ring").is_some(),
         "the left post's tile shows the return ring"
     );
+    assert!(
+        rt.find("return-highlight-halo").is_some(),
+        "the dark outer edge mounts with the ring"
+    );
 
-    // The ring expires on the poll clock (0.55 s hold + 0.45 s fade).
-    frame(&mut rt, 90);
+    // The ring expires on the poll clock (0.9 s hold + 0.6 s fade).
+    frame(&mut rt, 150);
     assert_eq!(rt.state.grid.highlight_id.get(), None, "highlight expired");
     assert!(
         rt.find("return-highlight-ring").is_none(),
@@ -2926,7 +2930,14 @@ fn detail_close_without_paging_keeps_offset_and_expires_highlight() {
         !shell.poll_return_highlight(5.3, &mut tx),
         "still inside the hold at +0.3 s"
     );
-    assert!(shell.poll_return_highlight(5.6, &mut tx), "expired at +0.6 s");
+    assert!(
+        !shell.poll_return_highlight(5.85, &mut tx),
+        "still held at +0.85 s (0.9 s hold)"
+    );
+    assert!(
+        shell.poll_return_highlight(5.95, &mut tx),
+        "expired at +0.95 s"
+    );
     assert_eq!(shell.grid.highlight_id.get(), None);
 }
 
@@ -3000,9 +3011,65 @@ fn detail_close_under_reduced_motion_rings_statically_and_expires() {
         rt.find("return-highlight-ring").is_some(),
         "reduced motion still identifies the left tile (static ring)"
     );
-    frame(&mut rt, 60);
+    // Past the page crossfade (ancestors included in the sampled
+    // opacity) the static ring sits at full strength inside the hold.
+    frame(&mut rt, 24);
+    let ring = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("return-highlight-ring"))
+        .expect("the static ring");
+    assert!(
+        ring.opacity > 0.99,
+        "reduced-motion ring is settled and static, opacity {}",
+        ring.opacity
+    );
+    frame(&mut rt, 120);
     assert_eq!(rt.state.grid.highlight_id.get(), None, "the ring expires");
     assert!(rt.find("return-highlight-ring").is_none());
+}
+
+#[test]
+fn return_highlight_ring_fades_in_holds_and_decays() {
+    let (_env, mut rt) = follow_runtime("highlight-curve", 60);
+    rt.update(|shell, _| shell.open_detail(0));
+    frame(&mut rt, 2);
+    rt.update(|shell, tx| {
+        let now = tx.clock();
+        shell.close_detail_at(now);
+    });
+    let ring_opacity = |rt: &rune::Runtime<Shell>| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("return-highlight-ring"))
+            .map(|e| e.opacity)
+    };
+
+    // Full strength inside the 0.9 s hold, halo alongside.
+    frame(&mut rt, 18);
+    let held = ring_opacity(&rt).expect("the ring is up during the hold");
+    assert!(held > 0.99, "ring at full strength mid-hold: {held}");
+    assert!(
+        rt.find("return-highlight-halo").is_some(),
+        "the dark outer edge is up with the ring"
+    );
+
+    // Past expiry (0.9 s) the exit fade is decaying: presented but fading.
+    frame(&mut rt, 45);
+    let decaying = ring_opacity(&rt).expect("the ring still presents while fading out");
+    assert!(
+        (0.05..0.95).contains(&decaying),
+        "ring decaying after expiry: {decaying}"
+    );
+
+    // Gone once the 0.6 s exit completes; poll state cleared.
+    frame(&mut rt, 60);
+    assert!(
+        ring_opacity(&rt).is_none(),
+        "the ring unmounts after its fade"
+    );
+    assert!(rt.find("return-highlight-halo").is_none());
+    assert_eq!(rt.state.grid.highlight_id.get(), None, "highlight expired");
 }
 
 #[test]
