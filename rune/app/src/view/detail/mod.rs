@@ -1,6 +1,7 @@
 //! Detail page: pager slots, chrome, sheet and the input wiring.
 
 pub(crate) mod chrome;
+pub(crate) mod copy_menu;
 pub(crate) mod input;
 pub(crate) mod media;
 pub(crate) mod sheet;
@@ -125,6 +126,11 @@ pub(crate) fn detail_view(shell: &Shell, cx: &mut Cx<Shell>, theme: &tok::Theme)
     // sheet and its scrim so they paint and take presses there.
     if let Some(overlay) = media::detail_media_overlay(shell, theme, [top, right, bottom, left]) {
         root = root.child(overlay);
+    }
+    // The copy menu is topmost interactive chrome: above the sheet and
+    // the media affordances, below only the toast that reports its copy.
+    if let Some(menu) = copy_menu::copy_menu_layer(shell, theme, [top, right, bottom, left]) {
+        root = root.child(menu);
     }
     // Text toasts paint last, above the sheet, so copy feedback stays
     // visible while the tags sheet is open.

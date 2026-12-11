@@ -14,7 +14,7 @@ use super::controls::{action_chip, modal_layer, slider_row, toggle};
 /// Implemented desktop bindings, keys then what they do. Keep in lockstep
 /// with `state::shortcuts` decisions and the `app::on_key` / grid-key
 /// arms; the settings test pins the section's presence.
-const SHORTCUT_ROWS: [(&str, &str); 9] = [
+const SHORTCUT_ROWS: [(&str, &str); 10] = [
     (
         "Arrows PgUp/PgDn",
         "move on the grid · prev/next in detail (Home/End: first/last)",
@@ -33,7 +33,11 @@ const SHORTCUT_ROWS: [(&str, &str); 9] = [
     ),
     (
         "Ctrl+C / Cmd+C",
-        "copy image or video link (detail) · copy selected post link (grid); in a text field copies text",
+        "copy image (detail) · video opens the copy menu (detail) · copy selected post link (grid); in a text field copies text",
+    ),
+    (
+        "Ctrl+Shift+C / Cmd+Shift+C",
+        "open the copy menu (detail, image or video)",
     ),
     ("Ctrl+F / Cmd+F or /", "focus search (grid)"),
     ("+ / −, 0", "zoom in/out step · reset to fit (detail)"),
@@ -854,14 +858,20 @@ mod tests {
             rt.find("shortcuts-section").is_some(),
             "desktop settings list the keyboard shortcuts"
         );
-        for row in ["Ctrl+C / Cmd+C", "Tab or S", "Ctrl+F / Cmd+F or /", "+ / −, 0"] {
+        for row in [
+            "Ctrl+C / Cmd+C",
+            "Ctrl+Shift+C / Cmd+Shift+C",
+            "Tab or S",
+            "Ctrl+F / Cmd+F or /",
+            "+ / −, 0",
+        ] {
             assert!(
                 rt.find(&format!("shortcut-row-{row}")).is_some(),
                 "binding row {row} is listed"
             );
         }
         let tree = rt.accessibility_json().to_string();
-        for needle in ["copy image or video link", "toggle tags sheet", "focus search (grid)"] {
+        for needle in ["video opens the copy menu", "toggle tags sheet", "focus search (grid)"] {
             assert!(tree.contains(needle), "the list describes {needle:?}");
         }
     }

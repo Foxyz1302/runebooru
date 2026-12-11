@@ -472,6 +472,13 @@ pub(crate) fn on_key(shell: &mut Shell, key: &rune::KeyEvent, tx: &mut Tx) -> bo
     if shell.page != Page::Detail {
         return false;
     }
+    // The copy menu owns the keyboard while open: its Escape closes it
+    // before the zoom/sheet/detail stack below (Android back arrives as
+    // Escape here too), arrows/Enter/digits drive it, everything else is
+    // inert. Settings' Escape above still wins while settings is open.
+    if shell.detail.copy_menu.is_some() {
+        return shell.handle_copy_menu_key(key, tx);
+    }
     shell.note_video_activity();
     if let Some(action) = shell.detail_shortcut_for(key, tx.text_focused()) {
         return shell.apply_detail_shortcut(action, tx);

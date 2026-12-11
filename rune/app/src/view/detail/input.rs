@@ -20,6 +20,12 @@ use crate::util::env::detail_log;
 /// Shift+Tab navigation. Nothing else is previewed — the Escape stack
 /// and paging keys keep their existing handlers untouched.
 pub(crate) fn key_preview(s: &mut Shell, key: &KeyEvent, tx: &mut Tx) -> bool {
+    // The copy menu owns the keyboard while open: claim Tab here so
+    // Rune's focus navigation cannot cycle behind it (every other menu
+    // key flows through `app::on_key`).
+    if s.detail.copy_menu.is_some() && matches!(key.key, Key::Tab) {
+        return true;
+    }
     if !matches!(key.key, Key::Tab) {
         return false;
     }

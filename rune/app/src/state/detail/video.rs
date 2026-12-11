@@ -647,6 +647,7 @@ impl Shell {
     pub(crate) fn video_cursor_should_hide(&self, now: f64) -> bool {
         if self.page != crate::state::Page::Detail
             || self.detail.sheet
+            || self.detail.copy_menu.is_some()
             || self.detail.chrome_visible
             || self.detail.buffering
             || !matches!(self.detail.video_state, VideoState::Playing)

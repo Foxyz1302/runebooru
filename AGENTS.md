@@ -146,6 +146,21 @@ Source-only repo for now; no releases yet.
   authority `<package>.rune.clipboard` — Gradle-free aapt2 packaging does
   not substitute `${applicationId}`); without it image copies fail while
   text copies still work.
+- Detail copy menu (`state/shortcuts.rs` `copy_menu_items`, view
+  `view/detail/copy_menu.rs`): plain Ctrl/Cmd+C on a video and
+  Ctrl/Cmd+Shift+C on either kind open it — Rune distinguishes the
+  shifted chord by `mods.shift` alone (`is_command('c')` matches both,
+  and the shifted chord is no edit command, so it reaches `on_key`);
+  plain Ctrl+C on an image/grid stays the direct copy. Rows hide what
+  the platform/post cannot do (Android: no original-file row — its
+  pasteboard plan delivers stills only as decoded PNG and video not at
+  all — and no frame row; missing URLs/source hide) and disable what is
+  merely not ready (`loading` / `not downloaded` / `no frame yet`), URL
+  rows always live. Desktop frame copy reads the session's `Pixels`
+  (`VideoSession::pixels` + `Pixels::to_rgba`) and PNG-encodes on the UI
+  thread; Android frames have no CPU pixels. While open the menu owns
+  the keyboard (arrows/Enter/Space/digits, Esc first — also the Android
+  back route); the card anchors bottom-centre above the video controls.
 - Detail chrome is unified for images and videos: tap toggles it (bottom band
   excluded so seek/tags taps don't). It fades via explicit
   `Transition::opacity()` + `transition_opacity_motion`; poll-driven flips must
@@ -377,22 +392,24 @@ Source-only repo for now; no releases yet.
   preview claims Tab before Rune's focus navigation, covering a focused
   chrome button; `on_key` covers nothing-focused; Shift+Tab and Tab on
   grid/settings/text fields stay native). Ctrl/Cmd+C (`KeyEvent::is_command`)
-  copies the ready detail image via `Tx::copy_image_then` — Rune re-encodes
-  PNG off-thread, NOT Flutter's byte-faithful original bytes (v1 accepted;
-  the callback reports no byte count, so the toast shows the image's own
-  dimensions only) — a video post's file URL in detail, the selected
-  post's link (file URL, then post URL) on the grid. Preview-only/still-
-  loading images toast "Still loading…" and never copy a lesser tier.
+  copies the ready detail image through leaf-pasteboard (PNG re-encode with
+  the exact delivered size in the toast — see the clipboard bullet above;
+  preview-only/still-loading images toast "Still loading…" and never copy
+  a lesser tier) and the selected post's link (file URL, then post URL) on
+  the grid. Plain Ctrl+C on a video and Ctrl/Cmd+Shift+C on either kind
+  open the copy menu instead (see the clipboard bullet); on the grid the
+  shifted chord keeps the plain direct link copy.
   `+`/`−` (=/_ too) step zoom ×1.25, `0` fits, F/M/L take the
   fullscreen/mute/loop chip paths (video, sheet-closed), Ctrl+F or `/`
   focuses the search capsule. Precedence: settings modal first (Esc
-  close), then a focused text field keeps native edit/copy (Rune's editor
-  consumes edit commands before the focused `on_key`; `Tx::text_focused`
-  guards the rest); detail Esc stack (zoom > sheet > close) and grid Esc
-  stack-pop are unchanged. Toasts (`state/toast.rs` on `UiState`, poll-
-  expired): one at a time, 1.8 s text / 0.7 s video-feedback, the detail
-  toast paints above the sheet. The settings panel lists the bindings
-  (desktop only).
+  close), then the copy menu when open (Esc closes it before the detail
+  stack; Android back lands here), then a focused text field keeps native
+  edit/copy (Rune's editor consumes edit commands before the focused
+  `on_key`; `Tx::text_focused` guards the rest); detail Esc stack
+  (zoom > sheet > close) and grid Esc stack-pop are unchanged. Toasts
+  (`state/toast.rs` on `UiState`, poll-expired): one at a time, 1.8 s text
+  / 0.7 s video-feedback, the detail toast paints above the sheet. The
+  settings panel lists the bindings (desktop only).
 
 ## Parked parity queue (Flutter audit 2026-12-11, parked by owner)
 

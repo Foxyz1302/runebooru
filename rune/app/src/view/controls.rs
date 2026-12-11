@@ -264,6 +264,14 @@ pub(crate) mod icons {
     pub const ARROW_LEFT: &str = "\u{e04c}";
     pub const SKIP_BACK: &str = "\u{e162}";
     pub const SKIP_FORWARD: &str = "\u{e163}";
+    pub const COPY: &str = "\u{e0a2}";
+    pub const IMAGE: &str = "\u{e0f9}";
+    pub const FILE_IMAGE: &str = "\u{e31c}";
+    pub const FILE_VIDEO: &str = "\u{e32b}";
+    pub const FRAME: &str = "\u{e290}";
+    pub const LINK: &str = "\u{e107}";
+    pub const LINK_2: &str = "\u{e108}";
+    pub const EXTERNAL_LINK: &str = "\u{e0bd}";
 }
 
 /// One Lucide glyph as a text element in the bundled icon font.
