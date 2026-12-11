@@ -45,6 +45,10 @@ impl Shell {
             Key::PageDown => self.page_grid_active(true, tx),
             Key::Enter => self.request_open_active(),
             Key::Text(text) if text.as_str() == " " => self.request_open_active(),
+            // Grid-focused Escape pops the search stack (app `on_key` is
+            // the fallback when the grid is not focused); settings keeps
+            // its close-first precedence.
+            Key::Escape if !self.settings.open => self.pop_search_frame(),
             _ => false,
         }
     }

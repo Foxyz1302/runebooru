@@ -2076,3 +2076,137 @@ fn search_stack_detail_round_trip_keeps_top_frame() {
     assert_eq!(model.query(), "cats");
     assert_eq!(model.post_count(), 60);
 }
+
+#[test]
+fn search_stack_esc_pops_one_frame_and_back_chip_restores() {
+    let env = TestEnv::new("stack-esc");
+    let mut shell = env.shell_with_posts(60);
+    let model = shell.model().expect("fixture model").clone();
+    crate::app::setup(&mut shell, noop_waker());
+    let mut rt = rune::Runtime::new(shell, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+    rt.poll = Some(crate::app::poll);
+    rt.on_key = Some(crate::app::on_key);
+    rt.frame(0.0);
+    frame(&mut rt, 3);
+    assert!(rt.find("search-back").is_none(), "no chip at the bottom frame");
+
+    // Scroll A part-way, then tag-push B and C from detail, letting each
+    // real search land through poll.
+    rt.update(|_shell, tx| tx.scroll_to_instant("grid-scroll", 0.0, 480.0));
+    frame(&mut rt, 3);
+    let land = |rt: &mut rune::Runtime<Shell>| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (rt.state.grid.searching || rt.state.post_count() == 0)
+            && Instant::now() < deadline
+        {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(!rt.state.grid.searching, "the pushed search landed");
+    };
+    rt.update(|shell, _| {
+        shell.open_detail(0);
+        shell.push_search("synthetic".to_owned());
+    });
+    land(&mut rt);
+    assert_eq!(rt.state.search_stack.len(), 1);
+    assert_eq!(rt.state.post_count(), 20, "the page-size first page of B");
+    assert!(rt.find("search-back").is_some(), "the chip shows above the bottom");
+
+    rt.update(|shell, _| {
+        shell.open_detail(0);
+        shell.push_search("fixture".to_owned());
+    });
+    land(&mut rt);
+    assert_eq!(rt.state.search_stack.len(), 2);
+
+    let escape = || rune::KeyEvent {
+        key: rune::Key::Escape,
+        mods: rune::Mods::default(),
+    };
+    // Grid-focused Escape pops exactly one frame (to B, not through to A).
+    rt.update(|_shell, tx| tx.focus("grid-scroll", false));
+    frame(&mut rt, 2);
+    rt.key(escape());
+    frame(&mut rt, 3);
+    assert_eq!(
+        rt.state.search_stack.len(),
+        1,
+        "one Escape pops one frame"
+    );
+    assert_eq!(rt.state.grid.last_query, "synthetic", "back on B");
+    assert_eq!(rt.state.post_count(), 20);
+
+    // Unfocused Escape reaches app on_key (the Android system-back path)
+    // and pops to A with its scroll restored.
+    rt.update(|_shell, tx| tx.blur());
+    frame(&mut rt, 2);
+    rt.key(escape());
+    frame(&mut rt, 10);
+    assert_eq!(rt.state.search_stack.len(), 0);
+    assert_eq!(rt.state.grid.last_query, "", "back on A");
+    assert_eq!(rt.state.post_count(), 60, "A's posts are back, no refetch");
+    assert!(rt.find("search-back").is_none());
+    let offset = rt.state.grid.offset.get();
+    assert!(
+        (offset - 480.0).abs() < 1.0,
+        "A's scroll offset is restored: {offset}"
+    );
+    let generation = model.search_gen();
+    frame(&mut rt, 10);
+    assert_eq!(
+        model.search_gen(),
+        generation,
+        "the restore issued no search of its own"
+    );
+
+    // The visible chip pops too.
+    rt.update(|shell, _| shell.push_search("fixture".to_owned()));
+    land(&mut rt);
+    assert_eq!(rt.state.search_stack.len(), 1);
+    let (rect, _) = rt.presented("search-back").expect("the back chip shows");
+    rt.pointer_down(rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+    rt.pointer_up(rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+    frame(&mut rt, 5);
+    assert_eq!(rt.state.search_stack.len(), 0, "the chip pops the frame");
+    assert_eq!(rt.state.post_count(), 60, "the chip restored A");
+    assert_eq!(rt.state.grid.last_query, "");
+}
+
+#[test]
+fn search_stack_back_chip_fits_compact_width() {
+    let env = TestEnv::new("stack-compact");
+    let mut shell = env.shell_with_posts(60);
+    crate::app::setup(&mut shell, noop_waker());
+    let mut rt = rune::Runtime::new(shell, view, (390.0, 844.0), rune::Env::new(true, 3.0));
+    rt.poll = Some(crate::app::poll);
+    rt.on_key = Some(crate::app::on_key);
+    rt.frame(0.0);
+    frame(&mut rt, 3);
+    assert!(rt.find("search-back").is_none());
+
+    rt.update(|shell, _| {
+        shell.open_detail(0);
+        shell.push_search("synthetic".to_owned());
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while (rt.state.grid.searching || rt.state.post_count() == 0) && Instant::now() < deadline {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.search_stack.len(), 1);
+    let (back, _) = rt.presented("search-back").expect("the chip shows when compact");
+    assert!(
+        back[0] >= 0.0 && back[0] + back[2] <= 390.0 && back[1] + back[3] <= 844.0,
+        "the chip fits a phone-width window: {back:?}"
+    );
+    let (query, _) = rt.presented("query").expect("the search field still shows");
+    assert!(
+        query[0] >= back[0] + back[2] && query[0] + query[2] <= 390.0 + 0.5,
+        "the search field fits beside the chip: {query:?} after {back:?}"
+    );
+
+    rt.pointer_down(back[0] + back[2] / 2.0, back[1] + back[3] / 2.0);
+    rt.pointer_up(back[0] + back[2] / 2.0, back[1] + back[3] / 2.0);
+    frame(&mut rt, 5);
+    assert_eq!(rt.state.search_stack.len(), 0, "the compact chip pops");
+    assert_eq!(rt.state.post_count(), 60, "the compact chip restored A");
+}

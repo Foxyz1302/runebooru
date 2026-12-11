@@ -5,7 +5,23 @@ use rune::{El, Tx, col, el, row, text, text_input};
 
 use crate::state::Shell;
 
-use super::controls::{icon_chip, icons};
+use super::controls::{icon_chip, icon_text_chip, icons};
+
+/// Back to the search below the live one; only shown while the stack is
+/// non-empty. Inside the capsule it docks with the bar (bottom included).
+fn search_back_chip(theme: &tok::Theme) -> El {
+    icon_text_chip(
+        "search-back",
+        icons::CHEVRON_LEFT,
+        "back",
+        false,
+        theme,
+        |s: &mut Shell| {
+            s.pop_search_frame();
+        },
+    )
+    .focus_on_press()
+}
 
 /// Two-line HUD block: frame timings first, thumbnail stats second.
 fn hud_column(frame: &str, thumbs: &str, width: f32, theme: &tok::Theme) -> El {
@@ -77,7 +93,11 @@ pub(crate) fn top_bar(
         .fill(theme.card)
         .shadow(2.0, 14.0, rune::Color::BLACK.alpha(0.35))
         .window_drag();
+    let has_back = !shell.search_stack.is_empty();
     if compact {
+        if has_back {
+            capsule = capsule.child(search_back_chip(theme));
+        }
         capsule = capsule
             .child(
                 text_input(&shell.query, type_::BODY)
@@ -109,6 +129,9 @@ pub(crate) fn top_bar(
                 .focus_on_press(),
             );
     } else if medium {
+        if has_back {
+            capsule = capsule.child(search_back_chip(theme));
+        }
         capsule = capsule.child(text("leafbooru").font(type_::TITLE).color(theme.text));
         if let Some((frame, thumbs)) = hud {
             let primary = if busy.is_empty() { frame } else { busy };
@@ -169,6 +192,9 @@ pub(crate) fn top_bar(
                 tx.blur();
             });
         let status_text = if busy.is_empty() { status } else { busy };
+        if has_back {
+            capsule = capsule.child(search_back_chip(theme));
+        }
         capsule = capsule
             .child(text("leafbooru").font(type_::TITLE).color(theme.text))
             .child(el().w(1.0).h(14.0).fill(theme.separator));

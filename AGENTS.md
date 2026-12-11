@@ -76,7 +76,7 @@ Source-only repo for now; no releases yet.
 
 ## Commands
 
-<- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (238).
+<- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (245).
 - Compiler cache: `kache` via `rustc-wrapper` in `~/.cargo/config.toml`
   (machine-global, wrapper line only — do not run `kache init`: no fish
   shims, daemon, or auto-delete wanted). Content-addressed store with
@@ -314,12 +314,24 @@ flight (wait for framework), (12) video hold-for-2x. Deliberately NOT
 porting: per-chip frosted glass, playback-lab knobs as user settings,
 raw-JSON sheet as user UI, Flutter's page-size `hasMore` bug.
 
-**Top want (active, next): search navigation stack.** Clicking a tag (or
-quick search) PUSHES a new search instead of overwriting the current one;
-back returns to the previous search with its posts/scroll/cursor intact.
-Flutter pushes a nested SearchView (good UX, heavy implementation); Rune
-equivalent: bounded stack (cap ~16) of grid snapshots on `Shell`
-(query/source/posts/cursor/scroll offset), cleared on source switch;
-back via top-bar back affordance + Esc + Android system back (verify Rune
-back-event API at implementation time). Tag click = push exact-tag search;
-long-press add/exclude mutates current query in place (see audit #3).
+**Search navigation stack (implemented).** A tag tap in the detail sheet
+pushes the live grid as a frame (`Shell.search_stack`, cap 16, oldest
+evicted) and searches the exact tag as the new top frame; a typed submit
+in the capsule replaces the top frame's query in place, so back still
+pops to the frame below. A frame is a core `SearchSnapshot`
+(query/posts/page/has_more/next_cursor/selection) with its source choice
+checked at pop, plus scroll offset, active tile and the guest-cap flag;
+tiles rebuild from the posts on restore and thumbnails come from the
+shared caches. Back pops with posts/scroll/paging cursor intact and no
+new search (one generation bump stales in-flight search/more/thumb work,
+and the search/more tasks are cancelled): the capsule's `search-back`
+chip at every width (it docks with the capsule under `bottom_ui`), Esc
+on the desktop grid (grid key handler, then app `on_key`), and Android
+system back — the #6145 host routes it as `Key::Escape` (`RuneActivity`
+`onBackPressed` -> `dispatch_back_escape`), so settings close, detail
+zoom-reset/sheet-close/detail-close and IME blur keep their existing
+one-press-at-a-time precedence before a press pops the stack. A source
+switch clears the whole stack; frames keep their loaded posts regardless
+of later page-size changes. Long-press add/exclude is still open (audit
+#3): when wired it mutates the current query in place, no push. Tests:
+`tests::search_stack_*`.
