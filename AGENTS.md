@@ -934,6 +934,57 @@ Pending on-device checks, accumulated 2026-12-11:
   in line with the above, not a regression vs it), detail swipe 93 Hz,
   dismiss 75 Hz, details sheet 35 Hz, settings sheet 45 Hz. Sheets at
   ~22–28 ms are the outlier class (also see profile-pass findings).
+- **Grid "regression" verdict (2026-12-11, branch `grid-regression`;
+  golden = 46fdc45)**: there is **no post-golden code regression in the
+  grid scroll path**. The contemporaneous device record above puts
+  golden real-content grid scroll at 15–19 ms; the later-cited
+  "118 Hz at 46fdc45" matches the Android HUD's poll-cadence reading
+  (`note_poll_frame` samples poll intervals, and poll wakes vsync-paced
+  under the animation pump), not a presented-frame rate — current
+  owner HUD readings (58 Hz @3col / 71 Hz @2col, ~14–17 ms poll class)
+  are in line with golden, consistent with the bullet above. Ancestry
+  corrections to earlier suspect lists (all verified ancestors of
+  46fdc45, i.e. already in the golden build): animated band
+  (ee56643), frosted capsule (00a20df), tilefade + ±1-viewport prefetch
+  (8769d84), stack content animation (f1dd298), zoom-decode limits
+  decode (6e5a26a/10c0b5f). Post-golden production changes on the grid
+  path are only: the band velocity gate (pauses animated uploads
+  mid-fling; headless-neutral), the `animate_thumbs`/`prefetch_thumbs`
+  toggles (default on = golden behavior), and the frost toggle's σ0
+  (Rune's paint guard emits no backdrop record at σ≤0 — verified in
+  the pin's `runtime/paint/build/layers.rs` and by identical harness
+  paint phases on/off). Everything else post-golden is detail/sheet/
+  HUD-video/profile tooling, off the grid scroll path.
+  Priced in the ignored `bisect_columns_frost_harness` (desktop
+  Runtime, release, phone geometry 508×1130 pt @2.4 — CPU only, NOT
+  Adreno): fast scroll 2col/tw280 total p50 0.44–0.47 ms vs 3col/tw160
+  0.63–0.68 ms (3col mounts 28 tiles vs 13, so CPU-side 3col is the
+  expensive one); resident posts 100 vs 400 identical (0.435 vs
+  0.443); frost on/off identical (0.441/0.455 vs 0.438/0.445);
+  stripping the grid-content stack transition in scratch changed
+  nothing (0.467→0.455, 0.669→0.654) and a settled presence transition
+  does not isolate (opacity 1 at rest; flights isolate only while
+  animating). Owner device rulings (2026-12-11): page_size 20 vs 100
+  no difference; HUD off no subjective difference — both dropped.
+  **Columns are pure config**: `core/src/layout.rs` is untouched
+  since golden and the defaults are unchanged (tile_width 280,
+  row_height 220, waterfall); columns = `ceil(content/(tw+6))`, so at
+  508 pt the owner's current tw420 gives 2 cols and 3 cols needs
+  tw ≤235 — no derivation/default change to revert. One real
+  inefficiency found (pre-golden, not a regression): band tiles decode
+  at the *setting* `tile_width × scale`, not the laid-out tile width
+  (`GridItems::image_for` uses `spec.tile_width`), so tw420 decodes
+  1008 px-wide thumbs for 239 pt (574 px) presented tiles (~3.1× the
+  pixels). Unproven on device; owner A/B decides (below), do not
+  change on speculation. Owner A/B to close this out, same search,
+  fling the same stretch, HUD Hz + feel: (1) tile width 420 →
+  200 px (≈3 cols, decode target 480 px), (2) tile width 160 px
+  (3 cols, decode 384 px ≈ presented 377 px), (3) back to 420 px.
+  If (1)/(2) restore high HUD Hz, the lever is decode-target size
+  (then fix `image_for` to decode at `rect.width`); if all three read
+  alike, the golden 118 Hz was the poll-cadence artifact above and
+  the remaining work is the pre-existing sheet/settings-class GPU
+  re-encode suspect (Perfetto capture decides), not a regression.
 - **Perf-bisect audit + owner A/B (2026-12-11, branch `perf-bisect`)**:
   toggles shipped — Settings `animate thumbnails` (`animate_thumbs`) and
   `prefetch thumbnails` (`prefetch_thumbs`), both default ON on desktop

@@ -361,9 +361,8 @@ fn bisect_profile_harness() {
         });
         samples.report(label);
         eprintln!(
-            "bisect {label}: sheet_offset_after_wheel={:.1} sheet_moving={}",
-            rt.state.detail.sheet_offset.get(),
-            rt.state.detail.sheet_moving.get()
+            "bisect {label}: sheet_offset_after_wheel={:.1}",
+            rt.state.detail.sheet_offset.get()
         );
     }
 
@@ -393,5 +392,102 @@ fn bisect_profile_harness() {
             }
         });
         samples.report("settings-panel-wheel");
+    }
+}
+
+/// Phone-geometry columns + capsule-frost scenarios (regression hunt
+/// 2026-12-11, golden 46fdc45 vs HEAD): the owner's phone is
+/// 1220x2712 @ 384 dpi override -> 508x1130 pt at scale 2.4. At that
+/// width the waterfall column count is `ceil(484 / (tile_width + 6))`:
+/// the default stored tile_width 280 gives 2 columns; 3 columns needs
+/// tile_width <= 236. Measures fast-scroll CPU phases for both column
+/// counts (decode/upload sizes are NOT staged headless — fixture tiles
+/// are pre-inserted Ready — so the decode-target arithmetic in the
+/// regression report is code-derived, labelled as such there) and for
+/// frost on (capsule sigma 16 record) vs off (sigma 0; Rune's paint
+/// guard emits no backdrop record at sigma 0 — see the regression
+/// report's code read — so off is the element-present/record-absent
+/// cost; element-absent cannot be staged without patching the view).
+#[test]
+#[ignore = "manual regression harness: cargo test --release --features profile bisect_columns_frost_harness -- --ignored --nocapture"]
+fn bisect_columns_frost_harness() {
+    fn phone_shell(env: &TestEnv, tile_width: f32, frost: bool, count: usize, ready: usize) -> Shell {
+        let mut shell = env.shell_with_posts(count);
+        shell.grid.viewport_width = 508.0;
+        shell.grid.spec.tile_width = tile_width;
+        shell.relayout();
+        let model = shell.model().expect("model").clone();
+        let ids: Vec<_> = shell.grid.tiles.borrow()[..ready.min(count)]
+            .iter()
+            .map(|t| t.id)
+            .collect();
+        for id in ids {
+            let post = model
+                .post_at(shell.tile_index_of(id).expect("tile"))
+                .expect("post")
+                .clone();
+            let path = model
+                .media_path(id, MediaVariant::Thumbnail, post.is_video())
+                .expect("fixture thumb");
+            let tile = shell.tile_index_of(id).expect("tile");
+            let mut tiles = shell.grid.tiles.borrow_mut();
+            tiles[tile].thumb_path = Some(path);
+            tiles[tile].state = crate::grid::tile::TileState::Ready;
+        }
+        if !frost {
+            shell.toggle_frosted_glass();
+            assert!(!shell.frosted_glass());
+        }
+        shell
+    }
+
+    for (label, tile_width, frost, count, ready) in [
+        ("phone-2col-tw280-frost-on", 280.0, true, 240, 120),
+        ("phone-3col-tw160-frost-on", 160.0, true, 240, 120),
+        ("phone-2col-tw280-tw236", 236.0, true, 240, 120),
+        ("phone-2col-tw280-frost-off", 280.0, false, 240, 120),
+        // Owner's current config (2026-12-11): tile width 420 (the slider
+        // max) at page_size 100 vs the golden-era page_size 20. Resident
+        // posts change layout/append and thumb-band truncation, not the
+        // mounted band; decode *target* width is tile_width x scale
+        // (420 x 2.4 = 1008 px) regardless of the 239 pt presented tile.
+        ("phone-tw420-res20", 420.0, false, 20, 20),
+        ("phone-tw420-res100", 420.0, false, 100, 100),
+        ("phone-tw420-res400", 420.0, false, 400, 120),
+        ("phone-tw160-res100", 160.0, false, 100, 100),
+    ] {
+        let env = TestEnv::new(label);
+        let shell = phone_shell(&env, tile_width, frost, count, ready);
+        let (cols, band_len, presented_w) = {
+            let tiles = shell.grid.tiles.borrow();
+            let band = crate::grid::layout::band(&tiles, 0.0, 1130.0);
+            (
+                crate::grid::layout::column_count(&tiles),
+                band.last - band.first,
+                tiles.first().map(|t| t.rect.width).unwrap_or(0.0),
+            )
+        };
+        let mut rt = Runtime::new(shell, view, (508.0, 1130.0), Env::new(true, 2.4));
+        rt.poll = Some(crate::app::poll);
+        rt.frame(1.0 / 60.0);
+        drain_phases();
+        let capsule_sigma = rt
+            .elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some("topbar-capsule") && !e.exiting)
+            .map(|e| e.backdrop_blur);
+        eprintln!(
+            "bisect {label}: tile_width={tile_width} columns={cols} band_at_top={band_len} presented_tile_w={presented_w:.1}pt decode_target_w={:.0}px resident={count} elements={} capsule_sigma={capsule_sigma:?}",
+            tile_width * 2.4,
+            rt.elements().len()
+        );
+        let samples = sample_frames(&mut rt, 16, move |rt, i| {
+            if i != usize::MAX
+                && let Some(items) = rt.state.grid_items()
+            {
+                items.scrolled(i as f32 * 160.0, 1130.0);
+            }
+        });
+        samples.report(&format!("{label}-scroll-fast"));
     }
 }
