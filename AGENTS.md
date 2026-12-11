@@ -25,6 +25,15 @@ Source-only repo for now; no releases yet.
   removal condition, and keep the workaround small and removable.
 - **Performance decides tradeoffs**, measured on device. Label claims
   verified vs unverified; a hypothesis is not a gotcha.
+- **Testing split: desktop first, phone for proof.** UI look and design are
+  iterated on desktop (more tooling: headless snap/tree, windowed builds,
+  fast rebuilds). The phone is only for phone-specific behaviour and heavy
+  performance verification (120 Hz grid, AHB video, touch gestures) —
+  optimization work starts on desktop and is proven on the phone. The
+  phone is intermittently available at best: it may be locked, on a
+  charger, with a 10-minute screen timeout nobody sits keeping awake.
+  Never block progress waiting for it; batch phone-only checks into rare
+  sessions. Desktop tests + headless proof are the normal bar for UI work.
 - **No experimental/placeholder UI by default.** User-visible work ships
   properly, fancily styled the first time. Experiments only when the owner
   asks for one: label it, timebox it, and set a keep-or-revert decision.
@@ -35,10 +44,16 @@ Source-only repo for now; no releases yet.
   app-side. Protect that boundary now; extract a `media-ui` tier move-only
   when safe; design generic grid/detail APIs against a second real app,
   not hypothetically.
-- **Open tooling gap:** no Flutter-style timeline profiler yet, and the
-  ramp-up is still perceptible. Check upstream tooling/issues first; report
-  the profiler need with measurements rather than building throwaway
-  local tooling.
+- **Profiler largely exists; delivery is the gap:** Rune ships
+  `on_frame_encoded`/`on_frame_stage` (17 stages), opt-in `frame-profile`
+  (`RUNE_FRAME_LOG` JSONL, wall + CPU per stage), `rune-perf-monitor`
+  (`PerfPanel`, `rune.perf.v1` export) and OTLP slow-interaction traces —
+  this app uses only its own HUD. Missing: Android delivery of the frame
+  hooks (phone HUD still polls intervals), a Chrome Trace/Perfetto export,
+  pipeline/layer build events (builds hide inside `Encode`, upstream
+  #6123), GPU time. The residual ramp is still perceptible; hypotheses
+  ranked in the profiler investigation (sync pipeline builds, PaintKeep
+  cold misses — #5972 in the current pin, device DVFS).
 
 ## Stack
 
@@ -190,10 +205,13 @@ Source-only repo for now; no releases yet.
   measurement (moving backdrop re-blurs every frame); scrims stay plain dim.
 - Desktop corners: `Titlebar::own_frame(true)` makes Rune square and
   shadowless by design, and the clear colour comes from the outermost
-  `app-root` fill — leave it unfilled and clipped corners go black. The
-  proper fix is upstream draft PR #2360 (own-titlebar frame with shadow and
-  rounded corners); push/verify there instead of a transparent-window hack
-  (fallback only: no shadow, no tiled-edge API).
+  `app-root` fill. Interim fix landed: both `app-root` returns fill
+  `root_fill(theme.bg)` (desktop opaque; Android alpha-0, clear ignores
+  alpha) so clear colour is theme.bg regardless of wrappers — real-display
+  verification still pending. The proper fix is upstream draft PR #2360
+  (own-titlebar frame with shadow and rounded corners); push/verify there
+  instead of a transparent-window hack (fallback only: no shadow, no
+  tiled-edge API).
 - A shared `CARGO_TARGET_DIR` across worktrees can silently relink stale
   artifacts (identical binary hash despite source changes; `touch` does not
   always fix it). After a suspicious rebuild, verify with sha256/`strings`
@@ -208,4 +226,6 @@ Source-only repo for now; no releases yet.
   posts (added at the owner's explicit direction, 2026-12-10). Real Sankaku
   only with `rating:s` when explicitly needed for a smoke test.
 - Real-display testing is user-owned: don't launch GUI apps or send input to a
-  phone the user is testing.
+  phone the user is testing. Treat the phone as intermittently available
+  (locked / charging / 10-minute screen timeout), not a rig on demand —
+  see "Testing split" in Working principles.
