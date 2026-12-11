@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["app", "video-android"]
+members = ["app", "video-android", "leaf-pasteboard", "leaf-ui"]
 
 [workspace.package]
 version = "0.1.0"
