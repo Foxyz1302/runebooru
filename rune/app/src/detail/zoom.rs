@@ -319,6 +319,50 @@ impl Zoom {
         true
     }
 
+    /// Keyboard zoom step: multiply the scale by `factor`, anchored at the
+    /// viewport centre (the translation scales with the zoom so the centre
+    /// content point stays centred), animated like a double-tap zoom.
+    /// Rapid repeats chain from the in-flight animation target. Returns
+    /// true when the target scale changed.
+    pub fn step_zoom(&mut self, factor: f32, reduced_motion: bool) -> bool {
+        if !factor.is_finite() || factor <= 0.0 {
+            return false;
+        }
+        let base = self.anim.as_ref().map_or(self.scale, |anim| anim.to_scale);
+        let mut to_scale = (base * factor).clamp(MIN_SCALE, MAX_SCALE);
+        if (to_scale - base).abs() < f32::EPSILON {
+            return false;
+        }
+        let (mut to_tx, mut to_ty) = if to_scale <= ZOOMED_EPS {
+            to_scale = MIN_SCALE;
+            (0.0, 0.0)
+        } else {
+            let k = to_scale / base.max(f32::EPSILON);
+            (self.tx * k, self.ty * k)
+        };
+        (to_tx, to_ty) = self.clamp_at(to_scale, to_tx, to_ty);
+        self.pinch = None;
+        self.inertia = None;
+        if reduced_motion {
+            self.scale = to_scale;
+            self.tx = to_tx;
+            self.ty = to_ty;
+            self.clamp_translation();
+            self.anim = None;
+        } else {
+            self.anim = Some(ZoomAnim {
+                from_scale: self.scale,
+                from_tx: self.tx,
+                from_ty: self.ty,
+                to_scale,
+                to_tx,
+                to_ty,
+                elapsed: 0.0,
+            });
+        }
+        true
+    }
+
     /// Pointer released with velocity `velocity` (logical px/s, positive =
     /// right/down). Continues the pan with a decaying velocity, clamped to the
     /// same per-axis bounds as `pan`. Returns true when a coast starts.
@@ -783,6 +827,44 @@ mod tests {
             assert!(value >= previous - 1e-6, "easing went backwards");
             previous = value;
         }
+    }
+
+    #[test]
+    fn step_zoom_multiplies_clamps_and_resets_at_rest() {
+        let mut zoom = zoom_state((800.0, 600.0), (400.0, 300.0));
+        assert!(!zoom.step_zoom(0.8, false), "stepping out at rest is a no-op");
+        assert!(zoom.step_zoom(1.25, false));
+        run_animation(&mut zoom);
+        assert_close(zoom.scale(), 1.25);
+        for _ in 0..10 {
+            zoom.step_zoom(2.0, false);
+            run_animation(&mut zoom);
+        }
+        assert_close(zoom.scale(), 5.0);
+        assert!(!zoom.step_zoom(2.0, false), "stepping in at the cap is a no-op");
+        for _ in 0..10 {
+            zoom.step_zoom(0.5, false);
+            run_animation(&mut zoom);
+        }
+        assert_close(zoom.scale(), 1.0);
+        assert!(!zoom.is_zoomed());
+        assert!(!zoom.step_zoom(f32::NAN, false));
+        assert!(!zoom.step_zoom(0.0, false));
+    }
+
+    #[test]
+    fn step_zoom_reduced_motion_is_instant_and_chains_mid_animation() {
+        let mut zoom = zoom_state((800.0, 600.0), (400.0, 300.0));
+        assert!(zoom.step_zoom(1.25, true));
+        assert_close(zoom.scale(), 1.25,);
+        assert!(!zoom.is_animating());
+        // Mid-animation repeats chain from the target, not the midpoint.
+        let mut animated = zoom_state((800.0, 600.0), (400.0, 300.0));
+        assert!(animated.step_zoom(2.0, false));
+        assert!(animated.tick(Duration::from_millis(16), false));
+        assert!(animated.step_zoom(2.0, false), "chains toward 4.0 from the 2.0 target");
+        run_animation(&mut animated);
+        assert_close(animated.scale(), 4.0);
     }
 
     #[test]

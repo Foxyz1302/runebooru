@@ -2,12 +2,34 @@
 
 use std::time::Duration;
 
-use rune::{Drag, MagnifyEvent, Phase, PointerEvent, Tx, WheelEvent};
+use rune::{Drag, Key, KeyEvent, MagnifyEvent, Phase, PointerEvent, Tx, WheelEvent};
 
 use crate::detail::dismiss::DismissPhase;
 use crate::detail::pager::{DragAxis, Point};
 use crate::state::Shell;
 use crate::util::env::detail_log;
+
+/// Tab in detail toggles the tags sheet instead of cycling focus (owner
+/// request). Rune's routing puts built-in Tab navigation *before* the
+/// focused `App::on_key` fallback but *after* an ancestor's
+/// `on_key_preview`, so Tab is claimed here on the detail root: the
+/// preview covers a focused chrome button, while app `on_key` covers
+/// the nothing-focused case with the same decision. The decision itself
+/// (`state::shortcuts::detail_shortcut`) keeps text fields native (the
+/// preview also runs for them), settings modal ownership, and
+/// Shift+Tab navigation. Nothing else is previewed — the Escape stack
+/// and paging keys keep their existing handlers untouched.
+pub(crate) fn key_preview(s: &mut Shell, key: &KeyEvent, tx: &mut Tx) -> bool {
+    if !matches!(key.key, Key::Tab) {
+        return false;
+    }
+    match s.detail_shortcut_for(key, tx.text_focused()) {
+        Some(crate::state::DetailShortcut::ToggleSheet) => {
+            s.apply_detail_shortcut(crate::state::DetailShortcut::ToggleSheet, tx)
+        }
+        _ => false,
+    }
+}
 
 /// Minimum vertical travel (logical px) for a release to dismiss the post.
 const DISMISS_DISTANCE: f32 = 140.0;

@@ -11,7 +11,7 @@ pub(crate) mod tasks;
 mod toast;
 
 pub(crate) use search_stack::SearchFrame;
-pub(crate) use shortcuts::is_copy_command;
+pub(crate) use shortcuts::{DetailShortcut, GridShortcut, grid_shortcut};
 pub(crate) use toast::Toast;
 
 use std::cell::Cell;

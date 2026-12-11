@@ -101,7 +101,10 @@ pub(crate) fn detail_view(shell: &Shell, cx: &mut Cx<Shell>, theme: &tok::Theme)
         .transition(rune::Transition::scale(0.97))
         // Opaque fill (not the transparent clear color): the enter fade must
         // blend over page background, not black.
-        .fill(theme.bg);
+        .fill(theme.bg)
+        // Tab toggles the tags sheet here (before focus navigation);
+        // see `input::key_preview`.
+        .on_key_preview(input::key_preview);
     root = super::window_corners(root, cx);
     root = root.child(area);
     for chrome in detail_chrome(shell, theme, [top, right, bottom, left]) {

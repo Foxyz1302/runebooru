@@ -31,12 +31,18 @@ impl Shell {
             return false;
         }
         self.grid.keyboard_focus.set(true);
-        // Ctrl/Cmd+C copies the selected post's link. Rune skips this
-        // handler entirely while a text field has focus, so a focused
-        // search field keeps its native text copy; the settings guard
-        // keeps the modal's keyboard ownership.
-        if super::is_copy_command(key) && !self.settings.open && !tx.text_focused() {
-            return self.copy_grid_link(tx);
+        // Ctrl/Cmd+C copies the selected post's link; Ctrl/Cmd+F and `/`
+        // focus the search capsule. Rune skips this handler entirely
+        // while a text field has focus, so a focused search field keeps
+        // its native text editing; the settings guard keeps the modal's
+        // keyboard ownership. Decisions live in `state::shortcuts`.
+        match super::grid_shortcut(key, tx.text_focused(), self.settings.open) {
+            Some(super::GridShortcut::Copy) => return self.copy_grid_link(tx),
+            Some(super::GridShortcut::FocusSearch) => {
+                tx.focus("query", true);
+                return true;
+            }
+            None => {}
         }
         match &key.key {
             Key::Left => self.step_grid_active(-1, tx),

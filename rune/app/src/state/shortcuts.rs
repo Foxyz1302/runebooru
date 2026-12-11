@@ -1,18 +1,21 @@
-//! Desktop keyboard shortcuts: the clipboard actions behind Ctrl/Cmd+C.
+//! Desktop keyboard shortcuts: key decisions and the actions behind them.
 //!
 //! Precedence (see also `app::on_key` / `grid_keys`): a focused text field
-//! keeps its native copy — Rune's editor consumes the edit command before
-//! the focused `on_key` fallback, `El::on_key` (grid keys) is skipped while
-//! a text field has focus, and every entry point here additionally checks
-//! `Tx::text_focused()`. The settings panel keeps its close-first Escape
-//! and modal ownership: no shortcut fires while it is open. Copy results
-//! report through the toast (`state::toast`): the `copy_*_then` callbacks
-//! carry only `Ok(())` / an error — no byte count — so the image toast
-//! shows the copied image's own dimensions (`Image::size`) and never a
-//! fabricated size.
+//! keeps its native editing/copy — Rune's editor consumes edit commands
+//! before the focused `on_key` fallback, `El::on_key` (grid keys) is
+//! skipped while a text field has focus, and every decision here checks
+//! `Tx::text_focused()` first. The settings panel keeps its close-first
+//! Escape and modal ownership: no shortcut fires while it is open. The
+//! existing bindings keep their order around these (`Escape` stack in
+//! detail: zoom reset, sheet close, detail close; grid `Escape` pops the
+//! search stack; arrows/Home/End/Page and Space keep their handlers).
+//! Copy results report through the toast (`state::toast`): the
+//! `copy_*_then` callbacks carry only `Ok(())` / an error — no byte count
+//! — so the image toast shows the copied image's own dimensions
+//! (`Image::size`) and never a fabricated size.
 
 use leafbooru_core::models::Post;
-use rune::{KeyEvent, Tx};
+use rune::{Key, KeyEvent, Tx};
 
 use super::{Page, Shell};
 
@@ -21,6 +24,94 @@ use super::{Page, Shell};
 /// for command chords on every platform).
 pub(crate) fn is_copy_command(key: &KeyEvent) -> bool {
     key.is_command('c')
+}
+
+/// The single character `key` types with no command modifiers held
+/// (Shift is allowed — it is how `+`, `_`, `S` arrive). Command chords
+/// arrive as `Key::Command`, never `Text`, so a `Text` key here is a
+/// plain typing key.
+fn plain_char(key: &KeyEvent) -> Option<char> {
+    if key.mods.cmd || key.mods.alt || key.mods.ctrl {
+        return None;
+    }
+    match &key.key {
+        Key::Text(text) if text.chars().count() == 1 => text.chars().next(),
+        _ => None,
+    }
+}
+
+/// A detail-page shortcut decision. Existing detail bindings (Escaping
+/// the zoom/sheet/detail stack, arrows/Page/Home/End paging, Space
+/// play-pause) are not represented here; they keep their `on_key` arms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DetailShortcut {
+    Copy,
+    ToggleSheet,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    Fullscreen,
+    Mute,
+    Loop,
+}
+
+/// Decide a detail shortcut. `Tab` (plain only) and `S` toggle the tags
+/// sheet; zoom and video keys (`F`/`M`/`L`) are video/media actions that
+/// stay off while the sheet covers the media; copy works in every detail
+/// state (its toast paints above the sheet). A text-focused or
+/// settings-open keyboard decides nothing.
+pub(crate) fn detail_shortcut(
+    key: &KeyEvent,
+    text_focused: bool,
+    settings_open: bool,
+    sheet_open: bool,
+    is_video: bool,
+) -> Option<DetailShortcut> {
+    if text_focused || settings_open {
+        return None;
+    }
+    if is_copy_command(key) {
+        return Some(DetailShortcut::Copy);
+    }
+    if matches!(key.key, Key::Tab) && !key.mods.shift && !key.mods.alt && !key.mods.cmd {
+        return Some(DetailShortcut::ToggleSheet);
+    }
+    let ch = plain_char(key)?.to_ascii_lowercase();
+    match ch {
+        's' => Some(DetailShortcut::ToggleSheet),
+        '+' | '=' if !sheet_open => Some(DetailShortcut::ZoomIn),
+        '-' | '_' if !sheet_open => Some(DetailShortcut::ZoomOut),
+        '0' if !sheet_open => Some(DetailShortcut::ZoomReset),
+        'f' if is_video && !sheet_open => Some(DetailShortcut::Fullscreen),
+        'm' if is_video && !sheet_open => Some(DetailShortcut::Mute),
+        'l' if is_video && !sheet_open => Some(DetailShortcut::Loop),
+        _ => None,
+    }
+}
+
+/// A grid-page shortcut decision beyond the existing grid keys (arrows,
+/// Home/End/Page, Enter/Space open, Escape pop).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GridShortcut {
+    Copy,
+    FocusSearch,
+}
+
+pub(crate) fn grid_shortcut(
+    key: &KeyEvent,
+    text_focused: bool,
+    settings_open: bool,
+) -> Option<GridShortcut> {
+    if text_focused || settings_open {
+        return None;
+    }
+    if is_copy_command(key) {
+        return Some(GridShortcut::Copy);
+    }
+    if key.is_command('f') || plain_char(key) == Some('/') {
+        return Some(GridShortcut::FocusSearch);
+    }
+    None
 }
 
 impl Shell {
@@ -103,6 +194,68 @@ impl Shell {
             );
         });
         true
+    }
+
+    /// Apply a decided detail shortcut. Returns whether the key is
+    /// consumed (every decided shortcut consumes).
+    pub(crate) fn apply_detail_shortcut(&mut self, action: DetailShortcut, tx: &mut Tx) -> bool {
+        match action {
+            DetailShortcut::Copy => self.copy_detail(tx),
+            DetailShortcut::ToggleSheet => {
+                self.detail.sheet = !self.detail.sheet;
+                true
+            }
+            DetailShortcut::ZoomIn => {
+                self.step_detail_zoom(1.25);
+                true
+            }
+            DetailShortcut::ZoomOut => {
+                self.step_detail_zoom(1.0 / 1.25);
+                true
+            }
+            DetailShortcut::ZoomReset => {
+                self.detail.zoom.reset();
+                true
+            }
+            DetailShortcut::Fullscreen => {
+                self.toggle_video_fullscreen(tx);
+                true
+            }
+            DetailShortcut::Mute => {
+                self.toggle_video_mute();
+                true
+            }
+            DetailShortcut::Loop => {
+                self.toggle_video_loop();
+                true
+            }
+        }
+    }
+
+    /// One keyboard zoom step around the viewport centre (see
+    /// `Zoom::step_zoom`); poll ticks the animation like a double-tap zoom.
+    pub(crate) fn step_detail_zoom(&mut self, factor: f32) {
+        let reduced = self.ui.reduced_motion.get();
+        self.detail.zoom.step_zoom(factor, reduced);
+    }
+
+    /// Whether the current detail post is a video (the detail-shortcut
+    /// decision's video gate, shared by `on_key` and the Tab preview).
+    pub(crate) fn current_post_is_video(&self) -> bool {
+        self.model()
+            .and_then(|model| model.post_at(self.detail.index))
+            .is_some_and(|post| post.is_video())
+    }
+
+    /// The decided detail shortcut for `key` in the current state.
+    pub(crate) fn detail_shortcut_for(&self, key: &KeyEvent, text_focused: bool) -> Option<DetailShortcut> {
+        detail_shortcut(
+            key,
+            text_focused,
+            self.settings.open,
+            self.detail.sheet,
+            self.current_post_is_video(),
+        )
     }
 }
 
@@ -318,5 +471,286 @@ mod tests {
         frame(&mut rt, 2);
         assert!(rt.take_copy_request().is_none(), "settings owns the keyboard");
         assert!(toast_text(&rt).is_none());
+    }
+
+    fn text_key(text: &str) -> KeyEvent {
+        KeyEvent {
+            key: Key::Text(text.to_owned()),
+            mods: Mods::default(),
+        }
+    }
+
+    fn shifted(text: &str) -> KeyEvent {
+        KeyEvent {
+            key: Key::Text(text.to_owned()),
+            mods: Mods {
+                shift: true,
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn detail_decisions_gate_on_focus_settings_sheet_and_video() {
+        let decide = |key: &KeyEvent, text: bool, settings: bool, sheet: bool, video: bool| {
+            detail_shortcut(key, text, settings, sheet, video)
+        };
+        // Tab: plain only; Shift+Tab keeps native reverse navigation.
+        let tab = KeyEvent {
+            key: Key::Tab,
+            mods: Mods::default(),
+        };
+        assert_eq!(decide(&tab, false, false, false, false), Some(DetailShortcut::ToggleSheet));
+        assert_eq!(decide(&tab, false, false, true, true), Some(DetailShortcut::ToggleSheet));
+        let shift_tab = KeyEvent {
+            key: Key::Tab,
+            mods: Mods { shift: true, ..Default::default() },
+        };
+        assert_eq!(decide(&shift_tab, false, false, false, false), None);
+        // Guards beat everything, Tab and copy included.
+        assert_eq!(decide(&tab, true, false, false, false), None, "text focus keeps Tab native");
+        assert_eq!(decide(&tab, false, true, false, false), None, "settings owns Tab");
+        assert_eq!(decide(&copy_key(), true, false, false, false), None);
+        assert_eq!(decide(&copy_key(), false, true, false, false), None);
+        // Copy works with the sheet open and on either media kind.
+        assert_eq!(decide(&copy_key(), false, false, true, false), Some(DetailShortcut::Copy));
+        assert_eq!(decide(&copy_key(), false, false, false, true), Some(DetailShortcut::Copy));
+        // Sheet toggle alias and zoom keys (sheet-closed only).
+        assert_eq!(decide(&text_key("s"), false, false, true, false), Some(DetailShortcut::ToggleSheet));
+        assert_eq!(decide(&shifted("S"), false, false, false, false), Some(DetailShortcut::ToggleSheet));
+        assert_eq!(decide(&shifted("+"), false, false, false, false), Some(DetailShortcut::ZoomIn));
+        assert_eq!(decide(&text_key("="), false, false, false, false), Some(DetailShortcut::ZoomIn));
+        assert_eq!(decide(&text_key("-"), false, false, false, false), Some(DetailShortcut::ZoomOut));
+        assert_eq!(decide(&shifted("_"), false, false, false, false), Some(DetailShortcut::ZoomOut));
+        assert_eq!(decide(&text_key("0"), false, false, false, false), Some(DetailShortcut::ZoomReset));
+        assert_eq!(decide(&text_key("+"), false, false, true, false), None, "no zoom behind the sheet");
+        assert_eq!(decide(&text_key("0"), false, false, true, false), None);
+        // Video keys: video posts only, sheet closed.
+        for (key, want) in [
+            ("f", DetailShortcut::Fullscreen),
+            ("m", DetailShortcut::Mute),
+            ("l", DetailShortcut::Loop),
+        ] {
+            assert_eq!(decide(&text_key(key), false, false, false, true), Some(want), "{key}");
+            assert_eq!(decide(&text_key(key), false, false, false, false), None, "{key} on an image");
+            assert_eq!(decide(&text_key(key), false, false, true, true), None, "{key} behind the sheet");
+            assert_eq!(decide(&shifted(&key.to_ascii_uppercase()), false, false, false, true), Some(want), "{key} shifted");
+        }
+        // Existing bindings are not this layer's business.
+        for key in [
+            text_key(" "),
+            text_key("x"),
+            KeyEvent { key: Key::Escape, mods: Mods::default() },
+            KeyEvent { key: Key::Left, mods: Mods::default() },
+            KeyEvent { key: Key::Right, mods: Mods::default() },
+        ] {
+            assert_eq!(decide(&key, false, false, false, true), None, "{key:?}");
+        }
+    }
+
+    #[test]
+    fn grid_decisions_copy_and_focus_search() {
+        let ctrl_f = KeyEvent {
+            key: Key::Command('f'),
+            mods: Mods { cmd: true, ctrl: true, ..Default::default() },
+        };
+        assert_eq!(grid_shortcut(&ctrl_f, false, false), Some(GridShortcut::FocusSearch));
+        assert_eq!(grid_shortcut(&text_key("/"), false, false), Some(GridShortcut::FocusSearch));
+        assert_eq!(grid_shortcut(&copy_key(), false, false), Some(GridShortcut::Copy));
+        // Guards: a focused field types `/`; settings owns the keyboard.
+        assert_eq!(grid_shortcut(&text_key("/"), true, false), None);
+        assert_eq!(grid_shortcut(&ctrl_f, true, false), None);
+        assert_eq!(grid_shortcut(&ctrl_f, false, true), None);
+        assert_eq!(grid_shortcut(&text_key("s"), false, false), None, "S is a detail-only alias");
+        assert_eq!(grid_shortcut(&text_key("f"), false, false), None, "plain f does not search");
+    }
+
+    #[test]
+    fn tab_toggles_sheet_in_detail_without_focus_and_with_button_focus() {
+        let env = TestEnv::new("tab-sheet");
+        let mut shell = env.shell_with_posts(20);
+        shell.detail.width = 1280.0;
+        shell.detail.height = 800.0;
+        shell.open_detail(0);
+        let mut rt = runtime(shell);
+        let tab = KeyEvent {
+            key: Key::Tab,
+            mods: Mods::default(),
+        };
+
+        assert!(!rt.state.detail.sheet);
+        rt.key(tab.clone());
+        frame(&mut rt, 2);
+        assert!(rt.state.detail.sheet, "Tab opens the tags sheet in detail");
+
+        // With a chrome button focused, Tab must still toggle (preview
+        // claims it before focus navigation) rather than cycle focus.
+        rt.update(|_, tx| tx.focus("detail-tags", true));
+        frame(&mut rt, 2);
+        assert_eq!(rt.presented_focus_key(), Some("detail-tags"));
+        rt.key(tab);
+        frame(&mut rt, 2);
+        assert!(!rt.state.detail.sheet, "Tab closes the sheet with a button focused");
+        assert_eq!(
+            rt.presented_focus_key(),
+            Some("detail-tags"),
+            "Tab did not cycle focus away"
+        );
+    }
+
+    #[test]
+    fn s_toggles_sheet_in_detail_only() {
+        let env = TestEnv::new("s-sheet");
+        let mut shell = env.shell_with_posts(20);
+        shell.detail.width = 1280.0;
+        shell.detail.height = 800.0;
+        shell.open_detail(0);
+        let mut rt = runtime(shell);
+
+        rt.key(text_key("s"));
+        frame(&mut rt, 2);
+        assert!(rt.state.detail.sheet, "S opens the sheet in detail");
+        rt.key(text_key("s"));
+        frame(&mut rt, 2);
+        assert!(!rt.state.detail.sheet, "S closes it again");
+
+        // Escape precedence is untouched: with the sheet open, Escape
+        // closes the sheet (not detail, not the search stack).
+        rt.key(text_key("s"));
+        frame(&mut rt, 2);
+        assert!(rt.state.detail.sheet);
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        frame(&mut rt, 2);
+        assert!(!rt.state.detail.sheet, "Escape closes the sheet");
+        assert_eq!(rt.state.page, Page::Detail, "Escape did not fall through to close");
+    }
+
+    #[test]
+    fn zoom_keys_step_and_reset_detail_zoom() {
+        let env = TestEnv::new("zoom-keys");
+        let mut shell = env.shell_with_posts(20);
+        shell.detail.width = 1280.0;
+        shell.detail.height = 800.0;
+        shell.open_detail(0);
+        shell.update_zoom_bounds();
+        let mut rt = runtime(shell);
+        assert!(!rt.state.detail.zoom.is_zoomed());
+
+        rt.key(text_key("+"));
+        frame(&mut rt, 40);
+        let scale = rt.state.detail.zoom.scale();
+        assert!(
+            (scale - 1.25).abs() < 0.01,
+            "'+' steps zoom to 1.25x, got {scale}"
+        );
+
+        rt.key(text_key("-"));
+        frame(&mut rt, 40);
+        let scale = rt.state.detail.zoom.scale();
+        assert!((scale - 1.0).abs() < 0.01, "'-' steps back to fit, got {scale}");
+
+        rt.key(text_key("+"));
+        frame(&mut rt, 5);
+        assert!(rt.state.detail.zoom.is_zoomed());
+        rt.key(text_key("0"));
+        frame(&mut rt, 2);
+        assert!(!rt.state.detail.zoom.is_zoomed(), "'0' resets zoom to fit");
+        assert_eq!(rt.state.detail.zoom.scale(), 1.0);
+    }
+
+    #[test]
+    fn video_keys_toggle_mute_loop_and_fullscreen() {
+        let env = TestEnv::new("video-keys");
+        let mut shell = env.shell_with_posts(20);
+        let (index, id) = {
+            let tiles = shell.grid.tiles.borrow();
+            tiles
+                .iter()
+                .enumerate()
+                .find(|(_, tile)| tile.video)
+                .map(|(index, tile)| (index, tile.id))
+                .expect("fixture video")
+        };
+        shell.detail.width = 1280.0;
+        shell.detail.height = 800.0;
+        shell.open_detail(index);
+        shell.detail.video_request = Some((id, 3));
+        shell.detail.video_state = crate::state::VideoState::Paused;
+        let model = shell.model().unwrap().clone();
+        let mut rt = runtime(shell);
+
+        let settings = || {
+            let locked = model.settings.lock().unwrap();
+            (locked.video_muted, locked.video_loop)
+        };
+        assert_eq!(settings(), (false, false));
+
+        rt.key(text_key("m"));
+        frame(&mut rt, 2);
+        assert_eq!(settings(), (true, false), "M toggles mute via the chip path");
+        rt.key(text_key("l"));
+        frame(&mut rt, 2);
+        assert_eq!(settings(), (true, true), "L toggles loop via the chip path");
+        rt.key(text_key("f"));
+        frame(&mut rt, 2);
+        assert!(rt.state.detail.video_fullscreen, "F toggles fullscreen");
+        rt.key(text_key("f"));
+        frame(&mut rt, 2);
+        assert!(!rt.state.detail.video_fullscreen, "F toggles back");
+    }
+
+    #[test]
+    fn video_keys_are_noops_on_image_posts() {
+        let env = TestEnv::new("video-keys-image");
+        let mut shell = env.shell_with_posts(20);
+        shell.detail.width = 1280.0;
+        shell.detail.height = 800.0;
+        shell.open_detail(0);
+        let model = shell.model().unwrap().clone();
+        let mut rt = runtime(shell);
+
+        for key in ["m", "l", "f"] {
+            rt.key(text_key(key));
+        }
+        frame(&mut rt, 3);
+        let locked = model.settings.lock().unwrap();
+        assert!(!locked.video_muted && !locked.video_loop, "image post: M/L do nothing");
+        assert!(!rt.state.detail.video_fullscreen, "image post: F does nothing");
+    }
+
+    #[test]
+    fn slash_and_ctrl_f_focus_search_from_grid() {
+        let env = TestEnv::new("focus-search");
+        let mut rt = runtime(env.shell_with_posts(20));
+
+        rt.key(text_key("/"));
+        frame(&mut rt, 3);
+        assert_eq!(
+            rt.presented_focus_key(),
+            Some("query"),
+            "'/' focuses the search capsule"
+        );
+        assert!(rt.state.query.text.is_empty(), "'/' focused instead of typing");
+
+        // Already focused: '/' is plain typing for the field.
+        rt.key(text_key("/"));
+        frame(&mut rt, 2);
+        assert_eq!(rt.state.query.text, "/", "a focused field receives '/' as text");
+    }
+
+    #[test]
+    fn ctrl_f_focuses_search_from_grid() {
+        let env = TestEnv::new("ctrl-f-search");
+        let mut rt = runtime(env.shell_with_posts(20));
+
+        rt.key(KeyEvent {
+            key: Key::Command('f'),
+            mods: Mods { cmd: true, ctrl: true, ..Default::default() },
+        });
+        frame(&mut rt, 3);
+        assert_eq!(rt.presented_focus_key(), Some("query"), "Ctrl+F focuses search");
     }
 }

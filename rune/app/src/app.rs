@@ -429,21 +429,30 @@ pub(crate) fn on_key(shell: &mut Shell, key: &rune::KeyEvent, tx: &mut Tx) -> bo
     {
         return true;
     }
-    // Desktop shortcuts (see `state::shortcuts`): a focused text field
-    // keeps its native copy — Rune's editor consumes the edit command
-    // before this fallback, and `text_focused` guards the paths where
-    // this handler runs first. The settings panel's modal ownership
+    // Grid desktop shortcuts (see `state::shortcuts`): a focused text
+    // field keeps its native editing/copy — Rune's editor consumes edit
+    // commands before this fallback, and `text_focused` guards the paths
+    // where this handler runs first. The settings panel's modal ownership
     // above keeps every shortcut off while it is open.
-    if !shell.settings.open && !tx.text_focused() && crate::state::is_copy_command(key) {
-        return match shell.page {
-            Page::Detail => shell.copy_detail(tx),
-            Page::Grid => shell.copy_grid_link(tx),
+    if shell.page == Page::Grid
+        && let Some(action) =
+            crate::state::grid_shortcut(key, tx.text_focused(), shell.settings.open)
+    {
+        return match action {
+            crate::state::GridShortcut::Copy => shell.copy_grid_link(tx),
+            crate::state::GridShortcut::FocusSearch => {
+                tx.focus("query", true);
+                true
+            }
         };
     }
     if shell.page != Page::Detail {
         return false;
     }
     shell.note_video_activity();
+    if let Some(action) = shell.detail_shortcut_for(key, tx.text_focused()) {
+        return shell.apply_detail_shortcut(action, tx);
+    }
     match &key.key {
         rune::Key::Escape => {
             if shell.detail.zoom.is_zoomed() {
