@@ -589,6 +589,41 @@ pub fn spec() -> AppSpec<Shell> {
     }
 }
 
+/// One-line summary of the last presented frame's damage, for the
+/// `LEAFBOORU_FRAME_LOG` frosted-glass discriminator: `rects:N` is a
+/// partial (damage-armed) present, `whole:<reason>` a whole-frame draw
+/// (the reason is the host planner's, e.g. `alpha`, `kept behind`, or a
+/// `draw_armed` rejection such as `backdrop blur`), `none` before any
+/// GPU window frame (headless, or a CPU-painted window, which never
+/// records GPU present damage).
+fn presented_summary(presented: &Option<rune::PresentedDamage>) -> String {
+    match presented {
+        None => "none".to_owned(),
+        Some(rune::PresentedDamage::Rects(rects)) => format!("rects:{}", rects.len()),
+        Some(rune::PresentedDamage::Whole(reason)) => format!("whole:{reason}"),
+        Some(_) => "unknown".to_owned(),
+    }
+}
+
+/// Logs each presented-damage summary once per change, so a scrolled
+/// capsule under `LEAFBOORU_FRAME_LOG=1` prints transitions instead of
+/// one line per frame.
+#[derive(Default)]
+struct PresentedLog {
+    last: std::sync::Mutex<Option<String>>,
+}
+
+impl PresentedLog {
+    fn note(&self, summary: &str) -> bool {
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        if last.as_deref() == Some(summary) {
+            return false;
+        }
+        *last = Some(summary.to_owned());
+        true
+    }
+}
+
 pub fn app() -> App<Shell> {
     let hud = hud::install();
     let app = App::new(spec())
@@ -603,6 +638,7 @@ pub fn app() -> App<Shell> {
     let handle = app.handle();
     let hook = hud.clone();
     let hook_handle = handle.clone();
+    let presented_log = Arc::new(PresentedLog::default());
     app.on_frame_encoded(move |frame| {
         if !hook.enabled() {
             return;
@@ -612,7 +648,52 @@ pub fn app() -> App<Shell> {
         };
         hook_handle.update_if(move |shell, _| hud::commit(shell, stats));
     })
+    .on_frame_drawn(move |rt| {
+        if !frame_log() {
+            return;
+        }
+        let summary = presented_summary(&rt.frame_damage().presented);
+        if presented_log.note(&summary) {
+            eprintln!("leafbooru: presented damage {summary}");
+        }
+    })
     .on_ready(move |_| {
         handle.update(|shell, tx| shell.on_ready(tx));
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::PresentedDamage;
+
+    use super::{PresentedLog, presented_summary};
+
+    #[test]
+    fn presented_summary_names_partial_whole_and_unrecorded() {
+        assert_eq!(presented_summary(&None), "none");
+        assert_eq!(
+            presented_summary(&Some(PresentedDamage::Rects(vec![[0.0, 0.0, 1.0, 1.0]]))),
+            "rects:1"
+        );
+        assert_eq!(
+            presented_summary(&Some(PresentedDamage::Rects(vec![
+                [0.0, 0.0, 1.0, 1.0],
+                [2.0, 2.0, 3.0, 3.0],
+            ]))),
+            "rects:2"
+        );
+        assert_eq!(
+            presented_summary(&Some(PresentedDamage::Whole("backdrop blur"))),
+            "whole:backdrop blur"
+        );
+    }
+
+    #[test]
+    fn presented_log_notes_each_change_once() {
+        let log = PresentedLog::default();
+        assert!(log.note("whole:alpha"));
+        assert!(!log.note("whole:alpha"));
+        assert!(log.note("rects:1"));
+        assert!(log.note("whole:alpha"));
+    }
 }

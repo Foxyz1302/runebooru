@@ -34,6 +34,29 @@ fn app_root_fill(bg: rune::Color) -> rune::Color {
     bg.alpha(0.0)
 }
 
+/// Whether this window's renderer paints frosted glass degraded (fill
+/// only): the CPU painter paints root `backdrop_blur` records without
+/// their GPU modifier, so every frosted surface shows its translucent
+/// fill alone. `Cx::renderer_kind`/`render_tier` are Rune's supported
+/// detection hooks, and a settled tier/kind change invalidates the view,
+/// so checking in `view` runs exactly on the transition frame.
+fn frost_degraded_on_cpu(kind: rune::RendererKind, tier: Option<rune::RenderTier>) -> bool {
+    kind.is_cpu() || tier.is_some_and(rune::RenderTier::is_cpu)
+}
+
+static CPU_FROST_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn note_cpu_frost_degradation(cx: &Cx<Shell>) {
+    if frost_degraded_on_cpu(cx.renderer_kind(), cx.render_tier())
+        && !CPU_FROST_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
+        eprintln!(
+            "leafbooru: frosted glass degraded to fill-only: window settled on the CPU renderer (tier {:?}); backdrop blur needs the GPU",
+            cx.render_tier()
+        );
+    }
+}
+
 const WINDOW_CORNER_RADIUS: f32 = 12.0;
 
 /// Apply the desktop window corners to a page root. Radii are
@@ -179,6 +202,7 @@ pub fn view(shell: &Shell, cx: &mut Cx<Shell>) -> El {
     if !cfg!(target_os = "android") {
         cx.caption_color(theme.text);
     }
+    note_cpu_frost_degradation(cx);
     shell.ui.scale.set(cx.env().scale);
     shell.ui.safe_top.set(cx.safe_area()[0]);
     shell.ui.safe_bottom.set(cx.safe_area()[2]);
@@ -395,4 +419,33 @@ pub fn view(shell: &Shell, cx: &mut Cx<Shell>) -> El {
         .h_full()
         .fill(app_root_fill(theme.bg))
         .child(root)
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::{RenderTier, RendererKind};
+
+    use super::frost_degraded_on_cpu;
+
+    #[test]
+    fn frost_degrades_only_on_the_cpu_renderer() {
+        assert!(!frost_degraded_on_cpu(RendererKind::Gpu, None));
+        assert!(!frost_degraded_on_cpu(
+            RendererKind::Gpu,
+            Some(RenderTier::HardwareGpu)
+        ));
+        assert!(!frost_degraded_on_cpu(
+            RendererKind::Gpu,
+            Some(RenderTier::SoftwareGpu)
+        ));
+        assert!(frost_degraded_on_cpu(RendererKind::Cpu, None));
+        assert!(frost_degraded_on_cpu(
+            RendererKind::Gpu,
+            Some(RenderTier::SoftwareCpu)
+        ));
+        assert!(frost_degraded_on_cpu(
+            RendererKind::Cpu,
+            Some(RenderTier::SoftwareCpu)
+        ));
+    }
 }
