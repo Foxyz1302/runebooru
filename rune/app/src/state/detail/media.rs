@@ -70,6 +70,7 @@ impl Shell {
         // translation against the new post's bounds instead of snapping to 1.0.
         self.detail.requests.retain(|id, _| near.contains(id));
         self.detail.sheet = false;
+        self.detail.tag_menu = None;
         self.retain_detail_media();
         self.drop_stale_detail_progress();
         self.request_detail_previews();

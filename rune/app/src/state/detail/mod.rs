@@ -109,6 +109,16 @@ pub(crate) struct CopyMenuState {
     pub(crate) selected: usize,
 }
 
+/// The open tag-chip menu (long-press / right-click on a sheet tag chip):
+/// presence means open; `selected` indexes the current menu items (see
+/// `state::tag_menu::tag_menu_items`), which depend on the live query.
+/// Cleared on page change, detail close, sheet close and selection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TagMenuState {
+    pub(crate) tag: String,
+    pub(crate) selected: usize,
+}
+
 /// Transient double-tap feedback shown over a video post.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DetailFeedback {
@@ -248,6 +258,8 @@ pub(crate) struct DetailState {
     pub(crate) sheet: bool,
     /// The open copy menu, if any (see [`CopyMenuState`]).
     pub(crate) copy_menu: Option<CopyMenuState>,
+    /// The open tag-chip menu, if any (see [`TagMenuState`]).
+    pub(crate) tag_menu: Option<TagMenuState>,
     /// The current gesture was handed from a zoom pan to the pager; the pager
     /// owns the rest of it and the zoom must not pan until the finger lifts.
     pub(crate) pager_handoff: bool,
@@ -315,6 +327,7 @@ impl Default for DetailState {
             video_fullscreen: false,
             sheet: false,
             copy_menu: None,
+            tag_menu: None,
             pager_handoff: false,
             image_ready_seen: false,
             drag_last: [0.0; 2],
@@ -441,6 +454,7 @@ impl Shell {
         self.detail.path_order.clear();
         self.detail.sheet = false;
         self.detail.copy_menu = None;
+        self.detail.tag_menu = None;
         self.detail.large_approved.clear();
         self.detail.pager_handoff = false;
         self.detail.dismiss.reset();

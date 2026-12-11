@@ -405,6 +405,8 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
             .cursor(rune::Cursor::Pointer)
             .on_press(|s: &mut Shell| {
                 s.detail.sheet = !s.detail.sheet;
+                // The tag menu belongs to the sheet it opened from.
+                s.detail.tag_menu = None;
                 s.note_video_activity();
             })
             .child(

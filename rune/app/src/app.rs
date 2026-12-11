@@ -513,6 +513,12 @@ pub(crate) fn on_key(shell: &mut Shell, key: &rune::KeyEvent, tx: &mut Tx) -> bo
     if shell.detail.copy_menu.is_some() {
         return shell.handle_copy_menu_key(key, tx);
     }
+    // The tag-chip menu owns the keyboard the same way while open: its
+    // Escape closes it before the sheet/detail stack below (Android back
+    // arrives as Escape here too). It can only be open over the sheet.
+    if shell.detail.tag_menu.is_some() {
+        return shell.handle_tag_menu_key(key, tx);
+    }
     shell.note_video_activity();
     if let Some(action) = shell.detail_shortcut_for(key, tx.text_focused()) {
         return shell.apply_detail_shortcut(action, tx);
@@ -537,6 +543,7 @@ pub(crate) fn on_key(shell: &mut Shell, key: &rune::KeyEvent, tx: &mut Tx) -> bo
                 shell.detail.zoom.reset();
             } else if shell.detail.sheet {
                 shell.detail.sheet = false;
+                shell.detail.tag_menu = None;
             } else {
                 shell.close_detail_at(tx.clock());
             }

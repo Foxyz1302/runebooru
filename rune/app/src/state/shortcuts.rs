@@ -71,7 +71,7 @@ pub(crate) fn copy_chord(key: &KeyEvent) -> Option<CopyChord> {
 /// (Shift is allowed — it is how `+`, `_`, `S` arrive). Command chords
 /// arrive as `Key::Command`, never `Text`, so a `Text` key here is a
 /// plain typing key.
-fn plain_char(key: &KeyEvent) -> Option<char> {
+pub(crate) fn plain_char(key: &KeyEvent) -> Option<char> {
     if key.mods.cmd || key.mods.alt || key.mods.ctrl {
         return None;
     }
@@ -1155,6 +1155,8 @@ impl Shell {
             DetailShortcut::CopyMenu => self.open_copy_menu(tx),
             DetailShortcut::ToggleSheet => {
                 self.detail.sheet = !self.detail.sheet;
+                // The tag menu belongs to the sheet it opened from.
+                self.detail.tag_menu = None;
                 true
             }
             DetailShortcut::ZoomIn => {
