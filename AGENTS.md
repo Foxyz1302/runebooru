@@ -547,7 +547,27 @@ Source-only repo for now; no releases yet.
   blur degraded), and GL/XWayland adapter fallback. Upstream issue drafted
   (unfiled) in the frost-diag handoff; owner re-check: steady capsule over
   busy tiles with the toggle on — visibly melted or still sharp (if still
-  sharp, capture stderr with `RUNE_GPU_LOG=1`).
+  sharp, capture stderr with `RUNE_GPU_LOG=1`). Follow-up investigation
+  (2026-12-11, frost-workaround branch): no clean supported app-side
+  force-whole knob exists — `RUNE_WHOLE_FRAMES=1` is Rune-internal
+  (`pub(crate)`, diagnostic intent, `OnceLock` env read), and
+  `Tx::release_damage_copy` is a documented reclaim applied after the
+  frame (`shell` post-redraw) that primes exactly one whole-direct frame
+  before allocate-whole then partials resume, so holding whole would
+  need a ≤2-frame re-queue that poll cadence cannot guarantee during
+  Rune-driven scroll/animation. Discriminators shipped instead: a
+  CPU-settled window logs `frosted glass degraded to fill-only` once
+  (`Cx::renderer_kind`/`render_tier` in `view`), and
+  `LEAFBOORU_FRAME_LOG=1` logs presented-damage transitions
+  (`rects:N` vs `whole:<reason>`, from `FrameDamage` in
+  `App::on_frame_drawn`). Owner re-check: launch with
+  `RUNE_GPU_LOG=1 LEAFBOORU_FRAME_LOG=1`, scroll the capsule over busy
+  tiles, send the stderr lines (`rune: GPU …`, `a surface draws with …`,
+  app `presented damage …`) plus melted-or-sharp.
+  `RUNE_CPU_FIRST=off` discriminates branch 2 without a rebuild: on a
+  transparent window it only removes the silent Linux CPU fallback
+  (startup error instead of a degraded window), so an error confirms
+  that branch and unchanged fill-only refutes it.
 <- Desktop corners: transparent window on desktop only
   (`App::transparent(!cfg!(target_os = "android"))` in `app.rs`; Android
   stays opaque), outermost `app-root` fill alpha-0 (`app_root_fill`),
