@@ -445,8 +445,16 @@ impl Shell {
         self.detail.pager_handoff = false;
         self.detail.dismiss.reset();
         self.detail.ambient.clear();
-        self.model()
-            .map(|model| model.retain_detail_progress(|_| false));
+        // Progress for running registry downloads (and a pending
+        // download-then-copy) survives the trip to the grid: reopening the
+        // post shows the same download continuing, not a restart.
+        let pending_id = self.pending_copy.as_ref().map(|job| job.post_id);
+        if let Some(model) = self.model().cloned() {
+            let running = model.detail_download_running_ids();
+            model.retain_detail_progress(|id| {
+                running.contains(&id) || Some(id) == pending_id
+            });
+        }
     }
 
     pub(crate) fn step_detail(&mut self, delta: i32) {

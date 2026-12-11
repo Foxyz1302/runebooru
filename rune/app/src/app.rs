@@ -249,6 +249,13 @@ pub fn poll(shell: &mut Shell, now: f64, tx: &mut Tx) -> bool {
         }
     }
 
+    // Download-then-copy settlement runs after the detail answer above (a
+    // joined waiter may already have stored the path) and on every page:
+    // closing the menu, paging away or leaving detail never drops the job.
+    if shell.poll_pending_copy(tx) {
+        changed = true;
+    }
+
     if let Some(index) = shell.grid.open_request.take() {
         shell.open_detail(index);
         // Poll commits are unprompted (would unmount/mount at once); mark
@@ -319,8 +326,21 @@ pub fn poll(shell: &mut Shell, now: f64, tx: &mut Tx) -> bool {
         if let Some(model) = shell.model()
             && model.take_detail_progress_update()
         {
+            // The copy menu's file row reads registry progress too: while
+            // it is open on this post (or a pending copy targets it), a
+            // progress revision must repaint even when no detail/media
+            // request is waiting on those bytes.
+            let pending_id = shell.pending_copy.as_ref().map(|job| job.post_id);
+            let menu_id = shell
+                .detail
+                .copy_menu
+                .is_some()
+                .then(|| shell.current_detail_id())
+                .flatten();
             let active = current_request.is_some_and(|id| model.detail_progress(id).is_some())
-                || video_id.is_some_and(|id| model.detail_progress(id).is_some());
+                || video_id.is_some_and(|id| model.detail_progress(id).is_some())
+                || pending_id.is_some_and(|id| model.detail_progress(id).is_some())
+                || menu_id.is_some_and(|id| model.detail_progress(id).is_some());
             if active {
                 changed = true;
             }
@@ -422,7 +442,10 @@ pub fn poll(shell: &mut Shell, now: f64, tx: &mut Tx) -> bool {
             shell.grid.offset.get()
         );
     }
-    let spinner_visible = crate::view::detail::media::detail_spinner_visible(shell);
+    // A running download-then-copy (pending job, or the open menu's file
+    // download) pumps like the loading spinner: its worker has no waker.
+    let spinner_visible = crate::view::detail::media::detail_spinner_visible(shell)
+        || shell.copy_download_visible();
     let animated_visible = crate::view::detail::media::animated_image_visible(shell);
     if hud::wants_frame_pump(spinner_visible, animated_visible) {
         tx.wake_after(std::time::Duration::ZERO);

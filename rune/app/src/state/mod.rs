@@ -109,6 +109,13 @@ pub struct Shell {
     /// Clipboard copies with honest sizes (leaf-pasteboard); its worker
     /// settles from `poll_pasteboard` in `shortcuts.rs`.
     pub(crate) pasteboard: leaf_pasteboard::Pasteboard<Shell>,
+    /// A copy-menu file row the user chose before the file was downloaded:
+    /// `poll_pending_copy` (in `shortcuts.rs`) watches the joined
+    /// registry entry and dispatches the pasteboard copy when it lands.
+    /// Lives on the shell (not detail state) so closing detail, paging
+    /// away or reopening the same post never drops it; the download itself
+    /// lives in the model registry either way.
+    pub(crate) pending_copy: Option<shortcuts::PendingCopy>,
     pub(crate) ui: UiState,
 }
 
@@ -166,6 +173,7 @@ impl Shell {
             settings: SettingsState::default(),
             tasks: Tasks::default(),
             pasteboard: leaf_pasteboard::Pasteboard::default(),
+            pending_copy: None,
             ui: UiState::default(),
         }
     }

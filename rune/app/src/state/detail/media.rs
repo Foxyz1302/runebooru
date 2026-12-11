@@ -33,6 +33,9 @@ impl Shell {
     /// its session instead of keeping a dead one. Downloaded video paths are
     /// gone too, so the reopened video falls back to the stream.
     pub(crate) fn clear_detail_media(&mut self) {
+        // The cache (and every registry entry) is gone: a pending
+        // download-then-copy would dispatch a deleted path, so drop it.
+        self.pending_copy = None;
         self.detail.images.clear();
         self.detail.image_order.clear();
         self.detail.full_image = None;
@@ -353,7 +356,7 @@ impl Shell {
     /// thread, without a `Latest` waiter. The worker always runs to
     /// completion into the registry entry; a later visit submits a cheap
     /// waiter that replays the finished path.
-    fn start_detail_download(
+    pub(crate) fn start_detail_download(
         model: &Arc<AppModel>,
         id: PostId,
         is_video: bool,

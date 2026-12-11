@@ -25,9 +25,12 @@
 //! Escape closes it before the zoom/sheet/detail stack.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use leafbooru_core::models::Post;
+use leafbooru_core::models::{Post, PostId};
 use rune::{Image, Key, KeyEvent, Tx};
+
+use crate::model::{DetailDownload, DownloadProgress};
 
 use super::{CopyMenuState, Page, Shell};
 
@@ -176,17 +179,36 @@ pub(crate) enum CopyAction {
 }
 
 /// One rendered copy-menu row. Platform/post-impossible rows are absent;
-/// not-ready rows are present but `enabled: false` with an honest hint.
+/// not-ready rows are present but `enabled: false` with an honest hint —
+/// except the file rows, which stay enabled and download-then-copy.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CopyMenuItem {
     pub action: CopyAction,
     pub label: &'static str,
     pub icon: &'static str,
     /// Right-aligned hint: the delivered format/size when knowable from
-    /// post metadata without producing bytes, else why a disabled row is
-    /// not ready (`loading` / `not downloaded` / `no frame yet`).
+    /// post metadata without producing bytes, live `Downloading… N% · size`
+    /// while a file download runs, else why a disabled row is not ready
+    /// (`loading` / `no frame yet`).
     pub hint: Option<String>,
     pub enabled: bool,
+}
+
+/// A copy-menu file row chosen before its file was downloaded
+/// (download-then-copy): the post/action to copy once the joined registry
+/// download lands. The entry `Arc` is held directly, so completion is
+/// observed on exactly the download the user joined even if the registry
+/// entry is later replaced (new search, cache clear drops the job with
+/// the entry — see `clear_detail_media`). One job at a time on the shell;
+/// arming another file copy replaces it (the earlier download keeps
+/// running in the registry and lands in the cache, it just no longer
+/// auto-copies). There is deliberately no cancel-download path: a
+/// finished download in the cache is harmless and useful, and registry
+/// dedup means re-selecting never downloads twice.
+pub(crate) struct PendingCopy {
+    pub(crate) post_id: PostId,
+    pub(crate) action: CopyAction,
+    pub(crate) download: Arc<DetailDownload>,
 }
 
 /// What the current post can copy right now, as the shell knows it without
@@ -197,6 +219,13 @@ pub(crate) struct CopyAvailability {
     pub image_ready: bool,
     pub image_path: Option<PathBuf>,
     pub video_path: Option<PathBuf>,
+    /// The post's file download is running in the model registry (started
+    /// by detail loading, a neighbour preload, or an earlier
+    /// download-then-copy selection): its progress, with `done: 0` /
+    /// `total: None` while the worker is queued and no bytes have landed
+    /// yet. `None` when no download is running (never started, finished —
+    /// the path then surfaces as `image_path`/`video_path` — or failed).
+    pub file_download: Option<DownloadProgress>,
     /// Desktop only: the live session frame's size when its pixels are
     /// readable (Android frames paint into a native surface; the row is
     /// hidden there).
@@ -213,15 +242,66 @@ fn file_hint(post: &Post) -> Option<String> {
         .map(|ext| ext.to_ascii_uppercase())
 }
 
+/// The right-aligned hint while a file download runs: percent + total
+/// size when a total is known (the worker's `Content-Length`, else the
+/// post metadata size), else the bytes landed so far.
+fn downloading_hint(progress: &DownloadProgress, post: &Post) -> String {
+    match progress.total.or(post.file_size).filter(|total| *total > 0) {
+        Some(total) => {
+            let pct = (progress.done.saturating_mul(100) / total).min(100);
+            format!(
+                "Downloading… {pct}% · {}",
+                crate::util::format::format_bytes(total)
+            )
+        }
+        None if progress.done > 0 => format!(
+            "Downloading… · {}",
+            crate::util::format::format_bytes(progress.done)
+        ),
+        None => "Downloading…".to_owned(),
+    }
+}
+
+/// One original-file menu row (image or video). The row is enabled in
+/// every state the platform supports it: downloaded copies at once,
+/// anything else starts (or joins) the registry download and copies when
+/// it lands — so the hint always carries the metadata file size when the
+/// post reports one, downloaded or not.
+fn copy_file_item(
+    post: &Post,
+    path_present: bool,
+    file_download: Option<DownloadProgress>,
+    action: CopyAction,
+    label: &'static str,
+    icon: &'static str,
+    ready_fallback: &'static str,
+) -> CopyMenuItem {
+    let hint = if path_present {
+        file_hint(post).unwrap_or_else(|| ready_fallback.to_owned())
+    } else if let Some(progress) = &file_download {
+        downloading_hint(progress, post)
+    } else {
+        file_hint(post).unwrap_or_else(|| "not downloaded".to_owned())
+    };
+    CopyMenuItem {
+        action,
+        label,
+        icon,
+        hint: Some(hint),
+        enabled: true,
+    }
+}
+
 /// The copy-menu rows for `post` given `availability`, on (`is_android`)
 /// or off it. Hidden rows (never dead): a missing URL/source, the
 /// original-file row on Android (the pasteboard plan there delivers
 /// stills only as a decoded PNG re-encode and video not at all, so no
 /// original-bytes form exists), the whole video-file row off desktop
 /// (Android plan is `Unsupported` for video), and the frame row on
-/// Android (frames are GPU surfaces with no CPU pixels). Not-ready rows
-/// (image still loading, original not downloaded, no frame yet) stay
-/// visible but disabled with their hint.
+/// Android (frames are GPU surfaces with no CPU pixels). File rows are
+/// enabled in every shown state (download-then-copy covers not-yet /
+/// still-downloading files); the still-not-ready rows that stay disabled
+/// are the image PNG (`loading`) and the desktop frame (`no frame yet`).
 pub(crate) fn copy_menu_items(
     post: &Post,
     availability: &CopyAvailability,
@@ -241,18 +321,15 @@ pub(crate) fn copy_menu_items(
             Some("video/mp4"),
         ) != leaf_pasteboard::FilePlan::Unsupported;
         if video_file_supported {
-            let enabled = availability.video_path.is_some();
-            items.push(CopyMenuItem {
-                action: CopyAction::VideoFile,
-                label: "Copy video file",
-                icon: icons::FILE_VIDEO,
-                hint: Some(if enabled {
-                    file_hint(post).unwrap_or_else(|| "video".to_owned())
-                } else {
-                    "not downloaded".to_owned()
-                }),
-                enabled,
-            });
+            items.push(copy_file_item(
+                post,
+                availability.video_path.is_some(),
+                availability.file_download,
+                CopyAction::VideoFile,
+                "Copy video file",
+                icons::FILE_VIDEO,
+                "video",
+            ));
         }
         if !is_android {
             let enabled = availability.frame_size.is_some();
@@ -289,18 +366,15 @@ pub(crate) fn copy_menu_items(
             enabled: availability.image_ready,
         });
         if !is_android {
-            let enabled = availability.image_path.is_some();
-            items.push(CopyMenuItem {
-                action: CopyAction::OriginalFile,
-                label: "Copy original file",
-                icon: icons::FILE_IMAGE,
-                hint: Some(if enabled {
-                    file_hint(post).unwrap_or_else(|| "original".to_owned())
-                } else {
-                    "not downloaded".to_owned()
-                }),
-                enabled,
-            });
+            items.push(copy_file_item(
+                post,
+                availability.image_path.is_some(),
+                availability.file_download,
+                CopyAction::OriginalFile,
+                "Copy original file",
+                icons::FILE_IMAGE,
+                "original",
+            ));
         }
         if non_empty(&post.file_url).is_some() {
             items.push(CopyMenuItem {
@@ -334,13 +408,22 @@ pub(crate) fn copy_menu_items(
 }
 
 /// The toast line for a copied original file, from a settled outcome only:
-/// `File copied`, plus the exact byte size when the crate held the bytes.
-fn file_copied_message(outcome: &leaf_pasteboard::CopyOutcome) -> String {
-    let mut text = "File copied".to_owned();
+/// `{label} copied` (`File` for an image original, `Video file` for a
+/// video), plus the exact byte size when the crate held the bytes.
+fn file_copied_message(outcome: &leaf_pasteboard::CopyOutcome, label: &'static str) -> String {
+    let mut text = format!("{label} copied");
     if let Some(bytes) = outcome.bytes {
         text.push_str(&format!(" · {}", leaf_pasteboard::format_bytes(bytes)));
     }
     text
+}
+
+/// The toast label for an original-file copy action.
+fn file_copy_label(action: CopyAction) -> &'static str {
+    match action {
+        CopyAction::VideoFile => "Video file",
+        _ => "File",
+    }
 }
 
 impl Shell {
@@ -418,21 +501,56 @@ impl Shell {
         } else {
             None
         };
+        let mut image_path = if post.is_video() {
+            None
+        } else {
+            match self.detail.paths.get(&id) {
+                Some(Ok(path)) => Some(path.clone()),
+                _ => None,
+            }
+        };
+        let mut video_path = if post.is_video() {
+            self.detail.video_paths.get(&id).cloned()
+        } else {
+            None
+        };
+        // A registry download the shell maps have not caught up with yet
+        // (it finished while another post was showing): a finished entry's
+        // path is the downloaded file; a running one reports progress for
+        // the download-then-copy row. A failed entry is neither — the row
+        // falls back to its not-downloaded state and re-selecting retries.
+        let mut file_download = None;
+        let local_path = if post.is_video() {
+            &video_path
+        } else {
+            &image_path
+        };
+        if local_path.is_none()
+            && let Some(model) = self.model()
+            && let Some(entry) = model.detail_download(id)
+        {
+            match entry.result() {
+                Some(Ok(path)) => {
+                    if post.is_video() {
+                        video_path = Some(path);
+                    } else {
+                        image_path = Some(path);
+                    }
+                }
+                Some(Err(_)) => {}
+                None => {
+                    file_download = Some(model.detail_progress(id).unwrap_or(DownloadProgress {
+                        done: 0,
+                        total: None,
+                    }));
+                }
+            }
+        }
         CopyAvailability {
             image_ready: self.ready_detail_image(post).is_some(),
-            image_path: if post.is_video() {
-                None
-            } else {
-                match self.detail.paths.get(&id) {
-                    Some(Ok(path)) => Some(path.clone()),
-                    _ => None,
-                }
-            },
-            video_path: if post.is_video() {
-                self.detail.video_paths.get(&id).cloned()
-            } else {
-                None
-            },
+            image_path,
+            video_path,
+            file_download,
             frame_size,
         }
     }
@@ -474,10 +592,13 @@ impl Shell {
         self.detail.copy_menu = None;
     }
 
-    /// Run one menu row: close the menu, then copy through leaf-pasteboard
-    /// (or, for the desktop frame, its PNG encoder + a direct offer, the
-    /// same shape the crate uses internally) and toast the settled
-    /// outcome. Returns whether the action was consumed.
+    /// Run one menu row: copy through leaf-pasteboard (or, for the desktop
+    /// frame, its PNG encoder + a direct offer, the same shape the crate
+    /// uses internally) and toast the settled outcome. Most rows close the
+    /// menu first; a file row whose download has not landed keeps the menu
+    /// open showing live progress instead (see
+    /// [`Self::apply_copy_file_action`]). Returns whether the action was
+    /// consumed.
     pub(crate) fn apply_copy_action(&mut self, action: CopyAction, tx: &mut Tx) -> bool {
         let Some(post) = self
             .model()
@@ -486,19 +607,21 @@ impl Shell {
             self.close_copy_menu();
             return false;
         };
+        match action {
+            CopyAction::OriginalFile | CopyAction::VideoFile => {
+                self.apply_copy_file_action(&post, action, tx)
+            }
+            _ => self.apply_copy_action_now(&post, action, tx),
+        }
+    }
+
+    /// Every non-file menu row: close the menu, then act at once.
+    fn apply_copy_action_now(&mut self, post: &Post, action: CopyAction, tx: &mut Tx) -> bool {
         self.close_copy_menu();
         match action {
-            CopyAction::ImagePng => self.copy_ready_image(&post, tx),
-            CopyAction::OriginalFile => {
-                let path = self.copy_availability(&post).image_path;
-                let fallback = self.ready_detail_image(&post);
-                self.copy_original_file(path, fallback, tx)
-            }
-            CopyAction::VideoFile => {
-                let path = self.copy_availability(&post).video_path;
-                self.copy_original_file(path, None, tx)
-            }
-            CopyAction::FramePng => self.copy_video_frame(&post, tx),
+            CopyAction::ImagePng => self.copy_ready_image(post, tx),
+            CopyAction::OriginalFile | CopyAction::VideoFile => unreachable!("file rows"),
+            CopyAction::FramePng => self.copy_video_frame(post, tx),
             CopyAction::FileUrl => {
                 let success = if post.is_video() {
                     "Video link copied"
@@ -516,24 +639,161 @@ impl Shell {
         }
     }
 
-    /// Copy a downloaded file's original bytes (the menu is closed first by
-    /// the caller). A missing download toasts instead of guessing.
+    /// A file row (Copy video file / Copy original file): with the file
+    /// downloaded, close the menu and copy now (superseding any pending
+    /// download-then-copy for this post). Otherwise arm the pending copy:
+    /// start (or join) the registry download and keep the menu open so
+    /// the row shows live progress; closing the menu, paging away or
+    /// leaving detail never cancels it — `poll_pending_copy` dispatches
+    /// the copy when the download lands.
+    fn apply_copy_file_action(&mut self, post: &Post, action: CopyAction, tx: &mut Tx) -> bool {
+        let availability = self.copy_availability(post);
+        let (path, fallback) = match action {
+            CopyAction::VideoFile => (availability.video_path, None),
+            _ => (availability.image_path, self.ready_detail_image(post)),
+        };
+        if let Some(path) = path {
+            self.close_copy_menu();
+            if self
+                .pending_copy
+                .as_ref()
+                .is_some_and(|job| job.post_id == post.id)
+            {
+                self.pending_copy = None;
+            }
+            return self.copy_original_file(Some(path), fallback, action, tx);
+        }
+        self.arm_pending_copy(post, action, tx)
+    }
+
+    /// Start (or join) the registry download for a download-then-copy
+    /// selection and remember the intent. Joining is the registry's job:
+    /// a running entry is reused as-is (never a parallel re-download —
+    /// a streaming video's mpv session is a separate HTTP fetch and does
+    /// not count), a failed entry starts one fresh attempt. Selecting
+    /// again while running just re-affirms the same job.
+    fn arm_pending_copy(&mut self, post: &Post, action: CopyAction, tx: &mut Tx) -> bool {
+        let Some(model) = self.model().cloned() else {
+            self.show_text_toast("Download failed", tx.clock());
+            return true;
+        };
+        if action == CopyAction::OriginalFile {
+            // The copy explicitly wants the bytes: the large-image gate
+            // must not hold the download this selection asked for.
+            self.approve_large_image(post.id);
+        }
+        let download = Self::start_detail_download(&model, post.id, post.is_video());
+        self.pending_copy = Some(PendingCopy {
+            post_id: post.id,
+            action,
+            download,
+        });
+        true
+    }
+
+    /// Settle a pending download-then-copy from the poll tick, on
+    /// whatever page the user is on now. Running: nothing (the menu row
+    /// reads registry progress each frame; progress revisions repaint in
+    /// `app::poll`). Landed: store the path like a detail answer would
+    /// (a video keeps its streaming session — only the copy uses the
+    /// file), close the menu if it is still open on this post, and
+    /// dispatch the pasteboard copy (its own settled outcome toasts
+    /// `Video file copied · …` / `File copied · …`). Failed: toast
+    /// `Download failed` and drop the job — an open menu's row falls
+    /// back to its not-downloaded hint and can be selected again to
+    /// retry. Returns true when a job settled.
+    pub(crate) fn poll_pending_copy(&mut self, tx: &mut Tx) -> bool {
+        let Some(job) = self.pending_copy.as_ref() else {
+            return false;
+        };
+        let (post_id, action, download) = (job.post_id, job.action, Arc::clone(&job.download));
+        let Some(result) = download.result() else {
+            return false;
+        };
+        self.pending_copy = None;
+        let is_current = self.page == Page::Detail && self.current_detail_id() == Some(post_id);
+        match result {
+            Ok(path) => {
+                if is_current {
+                    self.close_copy_menu();
+                }
+                if action == CopyAction::VideoFile {
+                    // Insert directly: `store_video_path` also clears the
+                    // full-image handle, which may belong to the post the
+                    // user has since paged to.
+                    self.detail.video_paths.insert(post_id, path.clone());
+                } else {
+                    self.store_detail_path(post_id, Ok(path.clone()));
+                    if is_current {
+                        // No Latest waiter may exist (gated image, or the
+                        // waiter was superseded): decode from the path
+                        // we just stored.
+                        self.ensure_detail_media();
+                    }
+                }
+                let fallback = if action == CopyAction::OriginalFile {
+                    self.model()
+                        .and_then(|model| {
+                            model
+                                .posts_snapshot()
+                                .into_iter()
+                                .find(|post| post.id == post_id)
+                        })
+                        .and_then(|post| self.ready_detail_image(&post))
+                } else {
+                    None
+                };
+                self.copy_original_file(Some(path), fallback, action, tx)
+            }
+            Err(_) => {
+                if let Some(model) = self.model().cloned() {
+                    model.retain_detail_progress(|keep| keep != post_id);
+                }
+                self.show_text_toast("Download failed", tx.clock());
+                true
+            }
+        }
+    }
+
+    /// Whether poll must keep waking for a copy download: a pending job
+    /// is running (its settlement toasts/dispatches even from the grid),
+    /// or the open copy menu's post has a registry download running
+    /// (the row's live progress). The registry worker thread has no
+    /// waker, so without this pump a paused streamed video would sleep
+    /// through both the progress updates and the completion.
+    pub(crate) fn copy_download_visible(&self) -> bool {
+        if self.pending_copy.is_some() {
+            return true;
+        }
+        if self.detail.copy_menu.is_none() {
+            return false;
+        }
+        self.model()
+            .and_then(|model| model.post_at(self.detail.index))
+            .is_some_and(|post| self.copy_availability(&post).file_download.is_some())
+    }
+
+    /// Copy a downloaded file's original bytes. A missing path toasts
+    /// instead of guessing (defensive: the file-row paths arm a download
+    /// instead of reaching here pathless).
     fn copy_original_file(
         &mut self,
         path: Option<PathBuf>,
         fallback_image: Option<Image>,
+        action: CopyAction,
         tx: &mut Tx,
     ) -> bool {
         let Some(path) = path else {
             self.show_text_toast("Not downloaded yet", tx.clock());
             return true;
         };
+        let label = file_copy_label(action);
         self.pasteboard.copy_file_bytes(
             path,
             fallback_image,
             Box::new(move |s: &mut Shell, res, tx| {
                 let text = match res {
-                    Ok(outcome) => file_copied_message(&outcome),
+                    Ok(outcome) => file_copied_message(&outcome, label),
                     Err(_) => "Copy failed".to_owned(),
                 };
                 s.show_text_toast(text, tx.clock());
@@ -960,9 +1220,18 @@ mod tests {
             "opening the menu copies nothing"
         );
         // The streaming fixture video is not downloaded and has no live
-        // frame, so the first enabled row is the file URL: Enter copies
-        // exactly the old direct-copy link.
+        // frame: the file row is enabled (download-then-copy) and
+        // selected first, the frame row is disabled. Down skips the
+        // frame to the file URL; Enter there copies exactly the old
+        // direct-copy link.
         let items = rt.state.current_copy_items().expect("items");
+        let selected = rt.state.detail.copy_menu.expect("menu").selected;
+        assert_eq!(items[selected].action, CopyAction::VideoFile);
+        rt.key(KeyEvent {
+            key: Key::Down,
+            mods: Mods::default(),
+        });
+        frame(&mut rt, 1);
         let selected = rt.state.detail.copy_menu.expect("menu").selected;
         assert_eq!(items[selected].action, CopyAction::FileUrl);
 
@@ -1391,6 +1660,7 @@ mod tests {
             image_ready: true,
             image_path: Some("/cache/full.jpg".into()),
             video_path: None,
+            file_download: None,
             frame_size: None,
         };
         let items = copy_menu_items(&post, &availability, false);
@@ -1418,8 +1688,9 @@ mod tests {
         let env = TestEnv::new("menu-items-image-loading");
         let mut post = fixture_post(&env);
         post.source_url = None;
-        // Still loading, nothing downloaded: both file rows disabled with
-        // honest hints, URL rows always available.
+        // Still loading, nothing downloaded: the PNG row is disabled,
+        // the original-file row is enabled download-then-copy carrying
+        // the metadata size, URL rows always available.
         let loading = CopyAvailability::default();
         let items = copy_menu_items(&post, &loading, false);
         assert_eq!(
@@ -1433,8 +1704,12 @@ mod tests {
         );
         assert!(!items[0].enabled);
         assert_eq!(items[0].hint.as_deref(), Some("loading"));
-        assert!(!items[1].enabled);
-        assert_eq!(items[1].hint.as_deref(), Some("not downloaded"));
+        assert!(items[1].enabled, "original file downloads-then-copies");
+        assert_eq!(
+            items[1].hint.as_deref(),
+            Some(crate::util::format::format_bytes(12_345).as_str()),
+            "the size shows even before the download"
+        );
         assert!(items[2].enabled && items[3].enabled);
 
         // Android: the original-file row hides (no original-bytes form);
@@ -1443,6 +1718,7 @@ mod tests {
             image_ready: true,
             image_path: Some("/cache/full.jpg".into()),
             video_path: None,
+            file_download: None,
             frame_size: None,
         };
         let items = copy_menu_items(&post, &ready, true);
@@ -1462,7 +1738,9 @@ mod tests {
         post.source_url = Some("https://example.invalid/src/9".to_owned());
         post.file_size = Some(9_000_000);
 
-        // Streaming, no frame yet: file rows present but honest-disabled.
+        // Streaming, no frame yet: the video-file row is enabled
+        // download-then-copy and shows the metadata size; the frame row
+        // stays honest-disabled.
         let streaming = CopyAvailability::default();
         let items = copy_menu_items(&post, &streaming, false);
         assert_eq!(
@@ -1475,8 +1753,12 @@ mod tests {
                 CopyAction::SourceUrl,
             ]
         );
-        assert!(!items[0].enabled);
-        assert_eq!(items[0].hint.as_deref(), Some("not downloaded"));
+        assert!(items[0].enabled, "video file downloads-then-copies");
+        assert_eq!(
+            items[0].hint.as_deref(),
+            Some(crate::util::format::format_bytes(9_000_000).as_str()),
+            "the size shows while streaming, before any download"
+        );
         assert!(!items[1].enabled);
         assert_eq!(items[1].hint.as_deref(), Some("no frame yet"));
         assert!(items[2].enabled && items[3].enabled && items[4].enabled);
@@ -1486,6 +1768,7 @@ mod tests {
             image_ready: false,
             image_path: None,
             video_path: Some("/cache/clip.mp4".into()),
+            file_download: None,
             frame_size: Some((640, 360)),
         };
         let items = copy_menu_items(&post, &ready, false);
@@ -1496,6 +1779,27 @@ mod tests {
         );
         assert!(items[1].enabled);
         assert_eq!(items[1].hint.as_deref(), Some("640×360 PNG"));
+
+        // Download running: the row shows live progress (percent + total).
+        let downloading = CopyAvailability {
+            file_download: Some(crate::model::DownloadProgress {
+                done: 4_300_000,
+                total: Some(10_000_000),
+            }),
+            ..CopyAvailability::default()
+        };
+        let items = copy_menu_items(&post, &downloading, false);
+        assert!(items[0].enabled, "a running download stays selectable (joins)");
+        assert_eq!(
+            items[0].hint.as_deref(),
+            Some(
+                format!(
+                    "Downloading… 43% · {}",
+                    crate::util::format::format_bytes(10_000_000)
+                )
+                .as_str()
+            )
+        );
 
         // Android: video-file and frame rows hide outright (the file row
         // would be the pasteboard's `Unsupported` plan; frames have no
@@ -1651,11 +1955,20 @@ mod tests {
         let env = TestEnv::new("copy-menu-nav");
         let mut shell = env.shell_with_posts(20);
         let (index, _) = video_index(&shell);
+        let video_id = shell
+            .model()
+            .expect("fixture model")
+            .post_at(index)
+            .expect("video post")
+            .id;
+        // Pin a workerless running registry entry BEFORE opening, so the
+        // open joins it instead of spawning the fixture worker, and digit
+        // 1 arms the download-then-copy deterministically.
+        let (model, entry) = pinned_download(&shell, video_id);
         shell.open_detail(index);
         // Freeze the "streaming, no frame" state the fixture otherwise
         // outruns: forget any downloaded path and stand a request guard
-        // so poll cannot restart the download mid-test.
-        let video_id = shell.current_detail_id().expect("current post");
+        // so poll cannot restart anything mid-test.
         shell.detail.video_paths.remove(&video_id);
         shell.detail.video = None;
         shell.detail.video_request = None;
@@ -1668,27 +1981,53 @@ mod tests {
         let items = rt.state.current_copy_items().expect("items");
         assert_eq!(items[0].action, CopyAction::VideoFile);
         assert!(
-            !items[0].enabled,
-            "streaming video file row is disabled: {items:?} paths={:?}",
+            items[0].enabled,
+            "streaming video file row downloads-then-copies: {items:?} paths={:?}",
             rt.state.detail.video_paths
         );
         assert_eq!(items[1].action, CopyAction::FramePng);
         assert!(!items[1].enabled, "no live frame yet");
 
-        // Digit 1 names the disabled video-file row: nothing happens.
-        rt.key(text_key("1"));
+        // Digit 2 names the disabled frame row: nothing happens.
+        rt.key(text_key("2"));
         frame(&mut rt, 2);
         assert!(rt.state.detail.copy_menu.is_some(), "menu stays open");
+        assert!(rt.state.pending_copy.is_none(), "a disabled row arms nothing");
         assert!(rt.take_copy_request().is_none(), "a disabled row never copies");
 
-        // Arrows wrap among enabled rows only: Down from the file URL
-        // (selected at open) reaches the post link, skipping nothing
-        // enabled; Up returns.
+        // Digit 1 arms download-then-copy on the running entry (joined,
+        // not restarted); the menu stays open showing progress.
+        rt.key(text_key("1"));
+        frame(&mut rt, 2);
+        assert!(rt.state.detail.copy_menu.is_some(), "arming keeps the menu open");
+        let job = rt.state.pending_copy.as_ref().expect("pending copy armed");
+        assert_eq!(job.post_id, video_id);
+        assert_eq!(job.action, CopyAction::VideoFile);
+        assert!(
+            std::sync::Arc::ptr_eq(&job.download, &entry),
+            "the running entry is joined"
+        );
+        assert_eq!(model.detail_download_starts(video_id), 1, "no second download");
+        assert!(rt.take_copy_request().is_none(), "nothing copies until it lands");
+
+        // Arrows move among enabled rows only (the frame row is skipped):
+        // Down from the video file (selected at open) lands on the file
+        // URL, Down again on the post link; Up returns.
         let file_url_row = items
             .iter()
             .position(|item| item.action == CopyAction::FileUrl)
             .expect("file url row");
-        assert_eq!(rt.state.detail.copy_menu.expect("menu").selected, file_url_row);
+        assert_eq!(rt.state.detail.copy_menu.expect("menu").selected, 0);
+        rt.key(KeyEvent {
+            key: Key::Down,
+            mods: Mods::default(),
+        });
+        frame(&mut rt, 1);
+        assert_eq!(
+            rt.state.detail.copy_menu.expect("menu").selected,
+            file_url_row,
+            "Down skips the disabled frame row"
+        );
         rt.key(KeyEvent {
             key: Key::Down,
             mods: Mods::default(),
@@ -1724,8 +2063,16 @@ mod tests {
     fn menu_on_loading_image_marks_file_rows_loading() {
         let env = TestEnv::new("copy-menu-loading");
         let mut shell = env.shell_with_posts(20);
+        let id = shell
+            .model()
+            .expect("fixture model")
+            .post_at(0)
+            .expect("image post")
+            .id;
+        // Pin a workerless running entry before opening so the loading
+        // download state is deterministic (the open joins it).
+        let _pinned = pinned_download(&shell, id).1;
         shell.open_detail(0);
-        let id = shell.current_detail_id().expect("current post");
         shell.detail.images.remove(&id);
         shell.detail.full_image = None;
         // Freeze the loading state: a standing request stops poll from
@@ -1740,9 +2087,19 @@ mod tests {
         assert_eq!(items[0].action, CopyAction::ImagePng);
         assert!(!items[0].enabled, "Copy image is disabled while loading");
         assert_eq!(items[0].hint.as_deref(), Some("loading"));
-        assert!(!items[1].enabled);
-        assert_eq!(items[1].hint.as_deref(), Some("not downloaded"));
-        // Selection starts on the first enabled (URL) row.
+        assert!(items[1].enabled, "the original row downloads-then-copies");
+        assert_eq!(
+            items[1].hint.as_deref(),
+            Some(
+                format!(
+                    "Downloading… 0% · {}",
+                    crate::util::format::format_bytes(12_345)
+                )
+                .as_str()
+            ),
+            "the loading download shows progress + the metadata size"
+        );
+        // Selection starts on the first enabled row (the original file).
         let selected = rt.state.detail.copy_menu.expect("menu").selected;
         assert!(items[selected].enabled, "selection never rests on a disabled row");
         assert!(rt.take_copy_request().is_none());
@@ -1909,7 +2266,14 @@ mod tests {
             .expect("desktop video menu has a frame row");
         assert!(frame_item.enabled, "live frame enables the row: {frame_item:?}");
         // Plain Ctrl+C selection starts at the first enabled row: the
-        // frame (the video file is not downloaded in the fixture).
+        // video file (download-then-copy). Down lands on the frame.
+        let selected = rt.state.detail.copy_menu.expect("menu").selected;
+        assert_eq!(items[selected].action, CopyAction::VideoFile);
+        rt.key(KeyEvent {
+            key: Key::Down,
+            mods: Mods::default(),
+        });
+        frame(&mut rt, 1);
         let selected = rt.state.detail.copy_menu.expect("menu").selected;
         assert_eq!(items[selected].action, CopyAction::FramePng);
 
@@ -1932,5 +2296,350 @@ mod tests {
             toast.starts_with("Image copied · "),
             "frame toast carries the settled outcome: {toast}"
         );
+    }
+
+    /// A sniffable synthetic MP4 (ftypisom box + filler) on disk, as a
+    /// finished registry download would leave in the cache.
+    fn synthetic_mp4(tag: &str) -> (PathBuf, Vec<u8>) {
+        let mut bytes = vec![0u8, 0, 0, 24];
+        bytes.extend_from_slice(b"ftypisom");
+        bytes.extend(std::iter::repeat_n(7u8, 500));
+        let path = std::env::temp_dir().join(format!(
+            "leafbooru-dlcopy-{tag}-{}.mp4",
+            std::process::id()
+        ));
+        std::fs::write(&path, &bytes).expect("write fixture");
+        (path, bytes)
+    }
+
+    /// Pin a workerless running registry entry for `id` (the download
+    /// dedupe tests' idiom): detail visits join it, nothing downloads.
+    fn pinned_download(
+        shell: &Shell,
+        id: leafbooru_core::models::PostId,
+    ) -> (std::sync::Arc<crate::model::AppModel>, std::sync::Arc<crate::model::DetailDownload>) {
+        let model = shell.model().expect("fixture model").clone();
+        let (entry, started) = model.begin_detail_download(id, model.search_gen());
+        assert!(started, "first pin starts the (workerless) entry");
+        (model, entry)
+    }
+
+    /// Frame until the pasteboard worker queues a file copy; return its
+    /// payload at `mime` and the completion id.
+    fn await_file_copy(rt: &mut Runtime<Shell>, mime: &str) -> (Vec<u8>, u64) {
+        for _ in 0..200 {
+            frame(rt, 1);
+            if let Some(write) = rt.take_copy_request() {
+                let payload = write
+                    .clipboard_offer()
+                    .and_then(|offer| offer.resolve(mime))
+                    .expect("the queued offer carries the file mime");
+                return (payload, write.id().expect("completion id"));
+            }
+        }
+        panic!("the finished download queues a {mime} copy");
+    }
+
+    fn enter_key() -> KeyEvent {
+        KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        }
+    }
+
+    #[test]
+    fn download_then_copy_video_joins_download_shows_progress_and_copies_on_finish() {
+        let env = TestEnv::new("dlcopy-video-finish");
+        let mut shell = env.shell_with_posts(20);
+        let (index, _) = video_index(&shell);
+        let id = shell
+            .model()
+            .expect("fixture model")
+            .post_at(index)
+            .expect("video post")
+            .id;
+        let (model, entry) = pinned_download(&shell, id);
+        model.note_detail_progress(id, 8_600, Some(20_000));
+        shell.open_detail(index);
+        // Freeze streaming: no session/path may outrun the pinned entry.
+        shell.detail.video_paths.remove(&id);
+        shell.detail.video = None;
+        shell.detail.video_request = None;
+        shell.detail.video_state = crate::state::VideoState::Idle;
+        shell.detail.requests.insert(id, 999);
+        let mut rt = runtime(shell);
+
+        rt.key(copy_key());
+        frame(&mut rt, 2);
+        assert!(rt.find("copy-menu").is_some(), "the menu opens");
+        assert!(rt.find("copy-menu-row-0").is_some(), "the video file row mounts");
+        let items = rt.state.current_copy_items().expect("items");
+        assert_eq!(items[0].action, CopyAction::VideoFile);
+        assert!(items[0].enabled);
+        assert_eq!(
+            items[0].hint.as_deref(),
+            Some(
+                format!(
+                    "Downloading… 43% · {}",
+                    crate::util::format::format_bytes(20_000)
+                )
+                .as_str()
+            ),
+            "the row shows live progress before any selection"
+        );
+
+        // Selecting arms the pending copy on the joined entry; the menu
+        // stays open (no copy, no toast yet) and no second download starts.
+        rt.key(enter_key());
+        frame(&mut rt, 2);
+        assert!(rt.state.detail.copy_menu.is_some(), "arming keeps the menu open");
+        let job = rt.state.pending_copy.as_ref().expect("pending copy armed");
+        assert_eq!(job.post_id, id);
+        assert_eq!(job.action, CopyAction::VideoFile);
+        assert!(std::sync::Arc::ptr_eq(&job.download, &entry), "joined, not restarted");
+        assert_eq!(model.detail_download_starts(id), 1);
+        assert!(rt.take_copy_request().is_none());
+        assert!(toast_text(&rt).is_none());
+        assert!(rt.state.copy_download_visible(), "poll pumps while it runs");
+
+        // Progress keeps painting into the open row.
+        model.note_detail_progress(id, 15_000, Some(20_000));
+        frame(&mut rt, 2);
+        let items = rt.state.current_copy_items().expect("items");
+        assert_eq!(
+            items[0].hint.as_deref(),
+            Some(
+                format!(
+                    "Downloading… 75% · {}",
+                    crate::util::format::format_bytes(20_000)
+                )
+                .as_str()
+            )
+        );
+
+        // Closing the menu does not cancel: finish still copies + toasts.
+        rt.key(esc_key());
+        frame(&mut rt, 1);
+        assert!(rt.state.detail.copy_menu.is_none());
+        assert!(rt.state.pending_copy.is_some(), "the job survives the menu");
+        assert!(rt.state.copy_download_visible(), "poll still pumps for the job");
+        let (path, bytes) = synthetic_mp4("video-finish");
+        entry.finish(Ok(path.clone()));
+        let (payload, copy_id) = await_file_copy(&mut rt, "video/mp4");
+        assert_eq!(payload, bytes, "the original file bytes are copied");
+        assert!(rt.state.pending_copy.is_none(), "the job settles once");
+        assert!(rt.complete_copy(copy_id, Ok(())));
+        frame(&mut rt, 2);
+        assert_eq!(
+            toast_text(&rt).as_deref(),
+            Some(format!("Video file copied · {}", leaf_pasteboard::format_bytes(bytes.len())).as_str())
+        );
+        assert_eq!(rt.state.detail.video_paths.get(&id), Some(&path));
+        assert!(!rt.state.copy_download_visible(), "settled: pump stops");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn pending_copy_survives_close_and_reopen_of_the_same_video() {
+        let env = TestEnv::new("dlcopy-video-reopen");
+        let mut shell = env.shell_with_posts(20);
+        let (index, _) = video_index(&shell);
+        let id = shell
+            .model()
+            .expect("fixture model")
+            .post_at(index)
+            .expect("video post")
+            .id;
+        let (model, entry) = pinned_download(&shell, id);
+        model.note_detail_progress(id, 8_600, Some(20_000));
+        shell.open_detail(index);
+        shell.detail.video_paths.remove(&id);
+        shell.detail.video = None;
+        shell.detail.video_request = None;
+        shell.detail.video_state = crate::state::VideoState::Idle;
+        shell.detail.requests.insert(id, 999);
+        let mut rt = runtime(shell);
+
+        rt.key(copy_key());
+        frame(&mut rt, 2);
+        rt.key(enter_key());
+        frame(&mut rt, 2);
+        assert!(rt.state.pending_copy.is_some(), "armed on the first visit");
+
+        // Leave detail entirely and come back: job and progress survive.
+        rt.key(esc_key());
+        frame(&mut rt, 1);
+        rt.update(|s, _| s.close_detail());
+        frame(&mut rt, 2);
+        assert_eq!(rt.state.page, Page::Grid);
+        assert!(rt.state.pending_copy.is_some(), "closing detail keeps the job");
+        assert_eq!(
+            model.detail_progress(id),
+            Some(crate::model::DownloadProgress {
+                done: 8_600,
+                total: Some(20_000)
+            }),
+            "running progress survives the trip to the grid"
+        );
+        rt.update(|s, _| {
+            s.open_detail(index);
+            s.detail.video_paths.remove(&id);
+            s.detail.video = None;
+            s.detail.video_request = None;
+            s.detail.video_state = crate::state::VideoState::Idle;
+            s.detail.requests.insert(id, 999);
+        });
+        frame(&mut rt, 2);
+        assert_eq!(model.detail_download_starts(id), 1, "reopen joins, never restarts");
+
+        // The reopened menu shows the same download still running.
+        rt.key(copy_key());
+        frame(&mut rt, 2);
+        assert!(rt.find("copy-menu-row-0").is_some(), "the video file row mounts again");
+        let items = rt.state.current_copy_items().expect("items");
+        assert_eq!(
+            items[0].hint.as_deref(),
+            Some(
+                format!(
+                    "Downloading… 43% · {}",
+                    crate::util::format::format_bytes(20_000)
+                )
+                .as_str()
+            )
+        );
+
+        let (path, bytes) = synthetic_mp4("video-reopen");
+        entry.finish(Ok(path.clone()));
+        let (payload, copy_id) = await_file_copy(&mut rt, "video/mp4");
+        assert_eq!(payload, bytes);
+        assert!(rt.complete_copy(copy_id, Ok(())));
+        frame(&mut rt, 2);
+        assert_eq!(
+            toast_text(&rt).as_deref(),
+            Some(format!("Video file copied · {}", leaf_pasteboard::format_bytes(bytes.len())).as_str())
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn download_then_copy_failure_toasts_resets_row_and_retries_fresh() {
+        let env = TestEnv::new("dlcopy-video-failure");
+        let mut shell = env.shell_with_posts(20);
+        let (index, _) = video_index(&shell);
+        let id = shell
+            .model()
+            .expect("fixture model")
+            .post_at(index)
+            .expect("video post")
+            .id;
+        let (model, entry) = pinned_download(&shell, id);
+        model.note_detail_progress(id, 8_600, Some(20_000));
+        shell.open_detail(index);
+        shell.detail.video_paths.remove(&id);
+        shell.detail.video = None;
+        shell.detail.video_request = None;
+        shell.detail.video_state = crate::state::VideoState::Idle;
+        shell.detail.requests.insert(id, 999);
+        let mut rt = runtime(shell);
+
+        rt.key(copy_key());
+        frame(&mut rt, 2);
+        rt.key(enter_key());
+        frame(&mut rt, 2);
+        assert!(rt.state.pending_copy.is_some(), "armed");
+
+        entry.finish(Err("network down".to_owned()));
+        frame(&mut rt, 3);
+        assert_eq!(toast_text(&rt).as_deref(), Some("Download failed"));
+        assert!(rt.state.pending_copy.is_none(), "the failed job is dropped");
+        assert!(!rt.state.copy_download_visible(), "settled: pump stops");
+        assert!(rt.take_copy_request().is_none(), "a failed download copies nothing");
+        assert_eq!(model.detail_progress(id), None, "stale progress is cleared");
+        assert!(rt.state.detail.copy_menu.is_some(), "the menu stays to show the reset");
+
+        let items = rt.state.current_copy_items().expect("items");
+        assert_eq!(items[0].action, CopyAction::VideoFile);
+        assert!(items[0].enabled, "the row can be selected again to retry");
+        assert_eq!(
+            items[0].hint.as_deref(),
+            Some(crate::util::format::format_bytes(12_345).as_str()),
+            "reset to the not-downloaded size hint"
+        );
+
+        // Re-selecting starts exactly one fresh attempt (the failed entry
+        // is not replayed). Dispatched synchronously via `update` and
+        // asserted before any poll: the spawned fixture worker may finish
+        // into its entry off-stage afterwards, which is harmless.
+        rt.update(|s, tx| {
+            let _ = s.apply_copy_action(CopyAction::VideoFile, tx);
+        });
+        let job = rt.state.pending_copy.as_ref().expect("retry armed");
+        assert!(!std::sync::Arc::ptr_eq(&job.download, &entry));
+        assert_eq!(model.detail_download_starts(id), 2);
+    }
+
+    #[test]
+    fn download_then_copy_image_original_joins_and_copies_on_finish() {
+        let env = TestEnv::new("dlcopy-image-finish");
+        let mut shell = env.shell_with_posts(20);
+        let id = shell
+            .model()
+            .expect("fixture model")
+            .post_at(0)
+            .expect("image post")
+            .id;
+        let (model, entry) = pinned_download(&shell, id);
+        model.note_detail_progress(id, 10_000, Some(20_000));
+        shell.open_detail(0);
+        let mut rt = runtime(shell);
+
+        rt.key(copy_shift_key());
+        frame(&mut rt, 2);
+        assert!(rt.find("copy-menu").is_some(), "the menu opens");
+        let items = rt.state.current_copy_items().expect("items");
+        assert_eq!(items[0].action, CopyAction::ImagePng);
+        assert!(!items[0].enabled, "still loading");
+        assert_eq!(items[1].action, CopyAction::OriginalFile);
+        assert!(items[1].enabled);
+        assert_eq!(
+            items[1].hint.as_deref(),
+            Some(
+                format!(
+                    "Downloading… 50% · {}",
+                    crate::util::format::format_bytes(20_000)
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(rt.state.detail.copy_menu.expect("menu").selected, 1);
+
+        rt.key(enter_key());
+        frame(&mut rt, 2);
+        assert!(rt.state.detail.copy_menu.is_some(), "arming keeps the menu open");
+        let job = rt.state.pending_copy.as_ref().expect("pending copy armed");
+        assert_eq!(job.action, CopyAction::OriginalFile);
+        assert!(std::sync::Arc::ptr_eq(&job.download, &entry), "joined, not restarted");
+        assert_eq!(model.detail_download_starts(id), 1);
+        assert!(rt.take_copy_request().is_none());
+
+        let mut bytes = vec![0xff, 0xd8, 0xff, 0xe0];
+        bytes.extend(std::iter::repeat_n(7u8, 500));
+        let path = std::env::temp_dir().join(format!(
+            "leafbooru-dlcopy-image-{}.jpg",
+            std::process::id()
+        ));
+        std::fs::write(&path, &bytes).expect("write fixture");
+        entry.finish(Ok(path.clone()));
+        let (payload, copy_id) = await_file_copy(&mut rt, "image/jpeg");
+        assert_eq!(payload, bytes, "the original bytes are copied untouched");
+        assert!(rt.state.pending_copy.is_none());
+        assert!(rt.complete_copy(copy_id, Ok(())));
+        frame(&mut rt, 2);
+        assert_eq!(
+            toast_text(&rt).as_deref(),
+            Some(format!("File copied · {}", leaf_pasteboard::format_bytes(bytes.len())).as_str())
+        );
+        assert_eq!(rt.state.detail.paths.get(&id), Some(&Ok(path.clone())));
+        let _ = std::fs::remove_file(&path);
     }
 }
