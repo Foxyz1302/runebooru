@@ -29,6 +29,7 @@ use leafbooru_core::models::PostId;
 use leafbooru_core::state::SearchSnapshot;
 use rune::{TextEdit, Transition};
 
+use crate::grid::layout::{self, ScrollAnchor};
 use crate::model::SourceChoice;
 
 use super::{Page, Shell};
@@ -89,6 +90,14 @@ pub(crate) struct SearchFrame {
     pub(crate) core: SearchSnapshot,
     pub(crate) choice: SourceChoice,
     pub(crate) scroll_offset: f32,
+    /// Post-based anchor for the same position; takes precedence over
+    /// `scroll_offset` at pop when its post is in the restored list,
+    /// so a rotation between push and pop restores the same post
+    /// instead of the same pixels. The frame is app-side (core's
+    /// `SearchSnapshot` knows nothing about scroll geometry), and the
+    /// pixel offset stays as the fallback for an anchorless capture
+    /// or a post that left the list.
+    pub(crate) scroll_anchor: Option<ScrollAnchor>,
     pub(crate) active: Option<usize>,
     pub(crate) keyboard_focus: bool,
     pub(crate) guest_capped: bool,
@@ -108,6 +117,13 @@ impl Shell {
         } else {
             self.grid.offset.get()
         };
+        // Same source offset, current rects: in detail the tile rects
+        // are still the grid's last layout, the pair `saved_grid_offset`
+        // was captured against.
+        let scroll_anchor = {
+            let tiles = self.grid.tiles.borrow();
+            layout::scroll_anchor(&tiles, scroll_offset)
+        };
         let return_to = (self.page == Page::Detail)
             .then(|| {
                 let index = self.detail.index;
@@ -122,6 +138,7 @@ impl Shell {
             core: model.search_snapshot(),
             choice: model.choice(),
             scroll_offset,
+            scroll_anchor,
             active: self.grid.active.get(),
             keyboard_focus: self.grid.keyboard_focus.get(),
             guest_capped: self.grid.guest_capped,
@@ -212,6 +229,7 @@ impl Shell {
         let SearchFrame {
             core,
             scroll_offset,
+            scroll_anchor,
             active,
             keyboard_focus,
             guest_capped,
@@ -236,11 +254,24 @@ impl Shell {
         let len = self.grid.tiles.borrow().len();
         self.grid.active.set(active.filter(|index| *index < len));
         self.grid.keyboard_focus.set(keyboard_focus);
-        self.grid.saved_grid_offset = scroll_offset;
-        self.grid.restore_scroll_frames = 3;
+        // Anchor-first: the frame was captured at the width the grid
+        // had at push; resolving its post against the restored
+        // layout lands on the same post after a rotation, where the
+        // raw pixel offset would land mid-list elsewhere. The pixel
+        // offset is the fallback when the anchor is missing or its
+        // post is not in the restored list. The poll restore
+        // re-resolves the same anchor, so a further resize between
+        // the pop and those frames cannot drift it either.
+        let resolved = scroll_anchor
+            .and_then(|anchor| self.anchor_offset(&anchor))
+            .unwrap_or(scroll_offset);
         let max_offset =
             (self.grid.content_height.get() - self.grid.viewport_height.get()).max(0.0);
-        self.grid.offset.set(scroll_offset.clamp(0.0, max_offset));
+        let target = resolved.clamp(0.0, max_offset);
+        self.grid.saved_grid_offset = target;
+        self.grid.saved_grid_anchor = scroll_anchor;
+        self.grid.restore_scroll_frames = 3;
+        self.grid.offset.set(target);
         self.rearm_near_end();
         self.set_status();
         let reopen = return_to

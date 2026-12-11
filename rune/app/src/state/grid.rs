@@ -83,6 +83,10 @@ pub(crate) struct GridState {
     pub(crate) guest_capped: bool,
     pub(crate) last_query: String,
     pub(crate) saved_grid_offset: f32,
+    /// Post anchor for the saved offset; takes precedence over the
+    /// pixel value whenever its post is still in the list, so a
+    /// restore after a width change lands on the same post.
+    pub(crate) saved_grid_anchor: Option<layout::ScrollAnchor>,
     pub(crate) restore_scroll_frames: u8,
     /// Search-content animation epoch/direction: the grid content
     /// element keys on these, so a bump remounts it under its presence
@@ -148,6 +152,7 @@ impl GridState {
             guest_capped: false,
             last_query,
             saved_grid_offset: 0.0,
+            saved_grid_anchor: None,
             restore_scroll_frames: 0,
             content_epoch: 0,
             content_dir: ContentAnim::Forward,
@@ -402,6 +407,7 @@ impl Shell {
                 .borrow_mut()
                 .retain(|id| live.contains(id));
             self.grid.saved_grid_offset = 0.0;
+            self.grid.saved_grid_anchor = None;
             self.grid.restore_scroll_frames = 0;
             *self.grid.tiles.borrow_mut() = tiles;
             self.grid.tile_index = index;
@@ -437,11 +443,50 @@ impl Shell {
         (tiles.get(position).is_some_and(|tile| tile.id == id)).then_some(position)
     }
 
+    /// Pixel offset for `anchor` under the current rects.
+    pub(crate) fn anchor_offset(&self, anchor: &layout::ScrollAnchor) -> Option<f32> {
+        let tiles = self.grid.tiles.borrow();
+        layout::offset_for_anchor(&tiles, anchor)
+    }
+
+    /// The offset a pending restore should land on: the saved anchor
+    /// resolved against the current layout, falling back to the raw
+    /// pixel offset when there is no anchor or its post left the list
+    /// (a search change between capture and restore).
+    pub(crate) fn saved_scroll_target(&self) -> f32 {
+        self.grid
+            .saved_grid_anchor
+            .and_then(|anchor| self.anchor_offset(&anchor))
+            .unwrap_or(self.grid.saved_grid_offset)
+    }
+
     /// Re-run placement after a width change or a page append.
+    ///
+    /// The scroll anchor (post + in-tile fraction, see
+    /// `layout::ScrollAnchor`) is captured from the settled offset
+    /// cell and the pre-relayout rects — or reused from
+    /// `saved_grid_anchor` while a restore is still pending, so a
+    /// resize drag's successive widths re-resolve the original post
+    /// instead of re-capturing each intermediate one — and the offset
+    /// cell is moved to the anchor's new pixel position afterwards.
+    /// A move of more than the layout epsilon also arms the poll
+    /// restore (`restore_scroll_frames`), which is what commands
+    /// Rune's viewport; `on_layout` has no `Tx`. Same-geometry
+    /// relayouts (an append) resolve to the current offset and arm
+    /// nothing.
     pub(crate) fn relayout(&mut self) {
         if self.grid.viewport_width <= 0.0 {
             return;
         }
+        let pending = if self.grid.restore_scroll_frames > 0 {
+            self.grid.saved_grid_anchor
+        } else {
+            None
+        };
+        let anchor = pending.or_else(|| {
+            let tiles = self.grid.tiles.borrow();
+            layout::scroll_anchor(&tiles, self.grid.offset.get())
+        });
         let spec = self.grid.spec;
         let mode = self.grid.mode;
         let width = spec.content_width(self.grid.viewport_width);
@@ -464,6 +509,19 @@ impl Shell {
         self.grid
             .content_height
             .set(content_height + self.ui.safe_bottom.get() + bottom_bar);
+        if let Some(anchor) = anchor
+            && let Some(resolved) = self.anchor_offset(&anchor)
+        {
+            let max_offset =
+                (self.grid.content_height.get() - self.grid.viewport_height.get()).max(0.0);
+            let target = resolved.clamp(0.0, max_offset);
+            if (target - self.grid.offset.get()).abs() > 0.5 {
+                self.grid.offset.set(target);
+                self.grid.saved_grid_anchor = Some(anchor);
+                self.grid.saved_grid_offset = target;
+                self.grid.restore_scroll_frames = 3;
+            }
+        }
     }
 
     pub(crate) fn request_band(&self) {
@@ -897,14 +955,132 @@ mod tests {
         );
     }
 
+    /// Scroll so the viewport top cuts tile `index` at `fraction` of
+    /// its height; returns that tile's post id.
+    fn scroll_into_tile(shell: &mut Shell, index: usize, fraction: f32) -> PostId {
+        let tile = shell.grid.tiles.borrow()[index].clone();
+        shell
+            .grid
+            .offset
+            .set(tile.rect.y + tile.rect.height * fraction);
+        tile.id
+    }
+
+    /// The viewport top still cuts post `id`'s tile.
+    fn offset_cuts_tile(shell: &Shell, id: PostId) -> bool {
+        let tiles = shell.grid.tiles.borrow();
+        let offset = shell.grid.offset.get();
+        tiles
+            .iter()
+            .find(|tile| tile.id == id)
+            .is_some_and(|tile| tile.rect.y <= offset && offset < tile.rect.bottom())
+    }
+
+    #[test]
+    fn width_change_preserves_the_anchor_post() {
+        let (_env, mut shell) = laid_out_shell("grid-resize-anchor", 120);
+        shell.grid.viewport_height.set(800.0);
+        let _ = scroll_into_tile(&mut shell, 30, 0.4);
+        let before = shell.grid.offset.get();
+        // The anchor is the first tile crossing the top edge, which
+        // in a staggered packing may be an earlier tall tile than
+        // the one the offset was aimed into.
+        let captured =
+            layout::scroll_anchor(&shell.grid.tiles.borrow(), before).expect("laid-out anchor");
+        let id = captured.id;
+        let fraction = captured.fraction;
+
+        // Desktop resize 1280 -> 800: columns and tile heights change.
+        shell.grid.viewport_width = 800.0;
+        shell.relayout();
+        assert!(
+            offset_cuts_tile(&shell, id),
+            "after 1280 -> 800 the top still cuts post {id} (offset {})",
+            shell.grid.offset.get()
+        );
+        assert!(
+            (shell.grid.offset.get() - before).abs() > 1.0,
+            "the pixel offset moved with the geometry: {before} -> {}",
+            shell.grid.offset.get()
+        );
+        assert_eq!(
+            shell.grid.saved_grid_anchor.map(|anchor| anchor.id),
+            Some(id),
+            "the restore the viewport needs is armed on the anchor"
+        );
+        assert!(shell.grid.restore_scroll_frames > 0);
+
+        // Consecutive resizes with the poll restore consumed between
+        // them (frames back to 0, offset cell settled at each width):
+        // the anchor must not drift to a neighbouring post.
+        for (width, height) in [(390.0, 844.0), (844.0, 390.0), (1280.0, 800.0)] {
+            shell.grid.restore_scroll_frames = 0;
+            shell.grid.viewport_height.set(height);
+            shell.grid.viewport_width = width;
+            shell.relayout();
+            assert!(
+                offset_cuts_tile(&shell, id),
+                "after resizing to {width}x{height} the top still cuts post {id}"
+            );
+        }
+        let tiles = shell.grid.tiles.borrow();
+        let tile = tiles
+            .iter()
+            .find(|tile| tile.id == id)
+            .expect("anchor tile");
+        let now = (shell.grid.offset.get() - tile.rect.y) / tile.rect.height;
+        assert!(
+            (now - fraction).abs() < 0.02,
+            "the in-tile fraction survives consecutive resizes: {now} vs {fraction}"
+        );
+    }
+
+    #[test]
+    fn height_only_change_keeps_the_offset() {
+        let (_env, mut shell) = laid_out_shell("grid-height-only", 120);
+        shell.grid.viewport_height.set(800.0);
+        let id = scroll_into_tile(&mut shell, 30, 0.4);
+        let before = shell.grid.offset.get();
+
+        // Same width: a height-only drag never re-packs tiles, so the
+        // anchor resolves to the offset already there and arms nothing.
+        shell.grid.viewport_height.set(400.0);
+        shell.relayout();
+        assert_eq!(shell.grid.offset.get(), before);
+        assert_eq!(shell.grid.restore_scroll_frames, 0);
+        assert!(offset_cuts_tile(&shell, id));
+    }
+
+    #[test]
+    fn saved_scroll_target_falls_back_to_pixels_without_its_post() {
+        let (_env, mut shell) = laid_out_shell("grid-anchor-fallback", 20);
+        shell.grid.saved_grid_offset = 480.0;
+        assert_eq!(shell.saved_scroll_target(), 480.0, "no anchor: pixels");
+
+        shell.grid.saved_grid_anchor = Some(layout::ScrollAnchor {
+            id: 9999,
+            fraction: 0.5,
+            delta_px: 10.0,
+            tile_height: 100.0,
+        });
+        assert_eq!(
+            shell.saved_scroll_target(),
+            480.0,
+            "anchor post gone (search changed): clamped pixels are the fallback"
+        );
+    }
+
     #[test]
     fn scroll_restore_is_reset_for_a_new_search() {
         let (_env, mut shell) = laid_out_shell("grid-scroll-reset", 20);
         shell.grid.saved_grid_offset = 480.0;
+        let anchor = layout::scroll_anchor(&shell.grid.tiles.borrow(), 480.0);
+        shell.grid.saved_grid_anchor = anchor;
         shell.grid.restore_scroll_frames = 3;
 
         append_page(&mut shell, 1, 21..=40);
         assert_eq!(shell.grid.saved_grid_offset, 480.0);
+        assert_eq!(shell.grid.saved_grid_anchor, anchor);
         assert_eq!(shell.grid.restore_scroll_frames, 3);
 
         shell.start_search("new".to_owned());
@@ -917,6 +1093,7 @@ mod tests {
         shell.adopt_posts();
 
         assert_eq!(shell.grid.saved_grid_offset, 0.0);
+        assert_eq!(shell.grid.saved_grid_anchor, None);
         assert_eq!(shell.grid.restore_scroll_frames, 0);
     }
 }

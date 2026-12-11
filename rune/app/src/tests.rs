@@ -1413,6 +1413,56 @@ fn scroll_with_unchanged_band_does_not_wake() {
 }
 
 #[test]
+fn window_resize_preserves_the_anchor_post() {
+    let env = TestEnv::new("resize-anchor");
+    let mut shell = env.shell_with_posts(120);
+    shell.grid.viewport_width = 1280.0;
+    shell.relayout();
+    let mut rt = rune::Runtime::new(shell, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+    rt.poll = Some(crate::app::poll);
+    frame(&mut rt, 3);
+
+    let (_, _, _, tiles) = rt.state.test_grid_state();
+    let target = tiles[30].rect.y + tiles[30].rect.height * 0.4;
+    rt.update(|_, tx| tx.scroll_to_instant("grid-scroll", 0.0, target));
+    frame(&mut rt, 3);
+    let (_, offset, _, tiles) = rt.state.test_grid_state();
+    assert!(
+        (offset - target).abs() < 0.5,
+        "the scroll landed: {offset} vs {target}"
+    );
+    let anchor = layout::scroll_anchor(&tiles, offset).expect("laid-out anchor");
+
+    // Desktop resize, then a phone rotation swap, through the real
+    // on_layout -> relayout -> poll-restore path.
+    for (width, height) in [(800.0, 800.0), (390.0, 844.0), (844.0, 390.0)] {
+        rt.set_viewport((width, height), 1.0);
+        frame(&mut rt, 6);
+        let (_, offset, _, tiles) = rt.state.test_grid_state();
+        let tile = tiles
+            .iter()
+            .find(|tile| tile.id == anchor.id)
+            .expect("anchor tile still mounted in state");
+        assert!(
+            tile.rect.y <= offset && offset < tile.rect.bottom(),
+            "{width}x{height}: top cuts post {} (offset {offset} in {:?})",
+            anchor.id,
+            tile.rect
+        );
+    }
+
+    // Height-only: same width, no re-pack, offset untouched.
+    let (_, before, _, _) = rt.state.test_grid_state();
+    rt.set_viewport((844.0, 600.0), 1.0);
+    frame(&mut rt, 4);
+    let (_, offset, _, _) = rt.state.test_grid_state();
+    assert!(
+        (offset - before).abs() < 0.5,
+        "height-only resize kept the offset: {before} -> {offset}"
+    );
+}
+
+#[test]
 fn near_end_wakes_only_on_an_allowed_trip() {
     use std::sync::atomic::Ordering;
 
@@ -2079,6 +2129,94 @@ fn search_stack_tag_push_and_back_restores_frame() {
 }
 
 #[test]
+fn search_stack_pop_after_resize_restores_the_anchor_post() {
+    let env = TestEnv::new("stack-resize-pop");
+    let mut shell = shell_with_cats(&env);
+    shell.grid.viewport_height.set(800.0);
+    let captured = layout::scroll_anchor(&shell.grid.tiles.borrow(), 480.0)
+        .expect("the cats grid is laid out at 1280");
+
+    shell.push_search("synthetic".to_owned());
+    assert_eq!(shell.search_stack.len(), 1);
+    assert_eq!(
+        shell.search_stack[0].scroll_anchor.map(|anchor| anchor.id),
+        Some(captured.id),
+        "the frame captures the anchor post, not just pixels"
+    );
+    assert_eq!(shell.search_stack[0].scroll_offset, 480.0);
+    land_top_page(&mut shell, "synthetic", 101..=120, 0, false, None);
+
+    // Rotate the top frame's grid to a phone portrait width; the
+    // pushed frame below still describes the old 1280 layout.
+    shell.grid.viewport_width = 390.0;
+    shell.grid.viewport_height.set(844.0);
+    shell.relayout();
+    shell.grid.restore_scroll_frames = 0;
+
+    assert!(shell.pop_search_frame(), "back pops to cats");
+    assert_eq!(shell.page, Page::Grid);
+    assert_eq!(shell.query.text, "cats");
+    let tiles = shell.grid.tiles.borrow();
+    let tile = tiles
+        .iter()
+        .find(|tile| tile.id == captured.id)
+        .expect("the anchor post is back");
+    let offset = shell.grid.offset.get();
+    assert!(
+        tile.rect.y <= offset && offset < tile.rect.bottom(),
+        "pop after rotation lands on post {} (offset {offset} in {:?}), not pixel 480",
+        captured.id,
+        tile.rect
+    );
+    let fraction = (offset - tile.rect.y) / tile.rect.height;
+    assert!(
+        (fraction - captured.fraction).abs() < 0.02,
+        "the in-tile fraction survives push -> resize -> pop: {fraction} vs {}",
+        captured.fraction
+    );
+    assert_eq!(
+        shell.grid.saved_grid_anchor.map(|anchor| anchor.id),
+        Some(captured.id),
+        "the pending poll restore re-resolves the same anchor"
+    );
+}
+
+#[test]
+fn detail_close_after_resize_restores_the_anchor_post() {
+    let env = TestEnv::new("detail-resize-close");
+    let mut shell = shell_with_cats(&env);
+    shell.grid.viewport_height.set(800.0);
+    let captured = layout::scroll_anchor(&shell.grid.tiles.borrow(), 480.0).expect("the cats grid");
+    shell.open_detail(5);
+    assert_eq!(
+        shell.grid.saved_grid_anchor.map(|anchor| anchor.id),
+        Some(captured.id),
+        "opening detail saves the anchor post"
+    );
+
+    // Rotation while detail is open: the grid remounts at the new
+    // width on close and relayouts there (simulated by the width
+    // setter + relayout the remount's on_layout would run).
+    shell.grid.viewport_width = 390.0;
+    shell.grid.viewport_height.set(844.0);
+    shell.relayout();
+    shell.close_detail();
+
+    let target = shell.saved_scroll_target();
+    let tiles = shell.grid.tiles.borrow();
+    let tile = tiles
+        .iter()
+        .find(|tile| tile.id == captured.id)
+        .expect("anchor back");
+    assert!(
+        tile.rect.y <= target && target < tile.rect.bottom(),
+        "close-detail restore lands on post {} (target {target} in {:?})",
+        captured.id,
+        tile.rect
+    );
+}
+
+#[test]
 fn search_stack_push_from_detail_back_reopens_origin() {
     let env = TestEnv::new("stack-origin");
     let mut shell = shell_with_cats(&env);
@@ -2089,12 +2227,19 @@ fn search_stack_push_from_detail_back_reopens_origin() {
     // captures that origin; back reopens it instead of landing on A.
     shell.open_detail(5);
     shell.detail.sheet = true;
+    let expected_anchor = layout::scroll_anchor(&shell.grid.tiles.borrow(), 480.0)
+        .expect("the cats grid is laid out");
     shell.push_search("synthetic".to_owned());
     assert_eq!(shell.page, Page::Grid, "the push closes detail");
     let origin = shell.search_stack[0]
         .return_to
         .map(|origin| (origin.index, origin.id, origin.sheet));
     assert_eq!(origin, Some((5, 6, true)), "the origin is captured at push");
+    assert_eq!(
+        shell.search_stack[0].scroll_anchor,
+        Some(expected_anchor),
+        "a detail push captures the anchor from the saved grid offset"
+    );
     land_top_page(&mut shell, "synthetic", 101..=120, 0, false, None);
 
     assert!(shell.pop_search_frame(), "back pops to A");
