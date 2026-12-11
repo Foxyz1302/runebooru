@@ -58,6 +58,7 @@ pub(crate) fn detail_view(shell: &Shell, cx: &mut Cx<Shell>, theme: &tok::Theme)
             // page boundary, never paint over the neighbouring slot.
             let mut slot_el = col()
                 .key(format!("detail-slot-{}", slot.index))
+                .frame_motion(rune::Anim::INSTANT)
                 .absolute(left_offset, 0.0)
                 .w(shell.detail.width.max(1.0))
                 .h_full()

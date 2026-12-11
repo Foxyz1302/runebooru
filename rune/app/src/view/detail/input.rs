@@ -1516,6 +1516,76 @@ mod tests {
     }
 
     #[test]
+    fn reopen_during_dismiss_exit_does_not_slide_the_old_post() {
+        let env = TestEnv::new("reopen-during-exit");
+        let mut rt = detail_runtime(&env);
+        frame(&mut rt, 40);
+        let old_id = rt
+            .state
+            .model()
+            .and_then(|model| model.post_at(0))
+            .expect("post")
+            .id;
+
+        swipe(&mut rt, (640.0, 300.0), (640.0, 440.0));
+        assert_eq!(rt.state.detail.dismiss.phase(), DismissPhase::Out);
+        let mut frames = 0;
+        while rt.state.page != crate::state::Page::Grid && frames < 40 {
+            rt.frame(1.0 / 60.0);
+            frames += 1;
+        }
+        assert_eq!(
+            rt.state.page,
+            crate::state::Page::Grid,
+            "the slide-out closes the post"
+        );
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("detail-root") && e.exiting),
+            "the detail exit is still playing when the neighbour is opened"
+        );
+
+        rt.update(|shell: &mut Shell, _| shell.open_grid_index(1));
+        rt.frame(0.0);
+        assert_eq!(rt.state.page, crate::state::Page::Detail);
+        assert_eq!(rt.state.detail.index, 1);
+        assert_eq!(rt.state.detail.pager.page(), 1.0, "the new post starts at rest");
+        assert!(!rt.state.detail.pager.is_animating());
+        assert_eq!(rt.state.detail.dismiss.offset(), 0.0);
+        assert_eq!(rt.state.detail.dismiss.phase(), DismissPhase::Idle);
+        assert!(!rt.state.detail.dismiss.is_animating());
+
+        let old_media_key = format!("detail-media-{old_id}");
+        for _ in 0..6 {
+            if let Some((slot0, _)) = rt.presented("detail-slot-0") {
+                assert!(
+                    slot0[0] <= -1279.0,
+                    "the neighbour slot lands off-screen at once instead of \
+                     sliding in from the old post's place: {slot0:?}"
+                );
+            }
+            if let Some((old_media, _)) = rt.presented(&old_media_key) {
+                assert!(
+                    old_media[0] <= -1279.0,
+                    "the old post must not slide alongside the new enter: {old_media:?}"
+                );
+            }
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            rt.presented(&format!("detail-media-{}",
+                rt.state
+                    .model()
+                    .and_then(|model| model.post_at(1))
+                    .expect("post")
+                    .id))
+            .is_some(),
+            "the new post's media is mounted"
+        );
+    }
+
+    #[test]
     fn swipe_up_closes_the_detail() {
         let env = TestEnv::new("dismiss-up");
         let mut rt = detail_runtime(&env);
