@@ -277,7 +277,6 @@ impl Shell {
         self.grid.restore_scroll_frames = 3;
         self.grid.offset.set(target);
         self.rearm_near_end();
-        self.set_status();
         let reopen = return_to
             .and_then(|origin| self.origin_index(origin).map(|index| (index, origin.sheet)));
         match reopen {

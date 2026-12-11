@@ -78,7 +78,7 @@ Source-only repo for now; no releases yet.
 
 ## Commands
 
-<- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (343; +9 `leaf-pasteboard`, +4 `leaf-ui`).
+- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (350; +9 `leaf-pasteboard`, +4 `leaf-ui`).
 - Compiler cache: `kache` via `rustc-wrapper` in `~/.cargo/config.toml`
   (machine-global, wrapper line only — do not run `kache init`: no fish
   shims, daemon, or auto-delete wanted). Content-addressed store with
@@ -284,6 +284,7 @@ Source-only repo for now; no releases yet.
   gone) use the same anchor. It guarantees the top edge still cuts
   the anchored tile at the same fraction; another column's tile may
   also cross the edge after a re-pack.
+- Search capsule (`view/top_bar.rs`): one layout at every width — [back chip when the stack is non-empty] leading search/submit chip, flexible field, clear chip only while the query is non-empty (clears the draft, keeps field focus, never submits), settings gear; width is available − 40 pt (20 pt a side inside the safe + titlebar-trailing reserve) capped at 720 pt and centred, <360 pt available slims padding/gaps and makes back icon-only, Android chips are 44 pt. Display name is `runebooru` (window title, launcher label, `--version`); `leafbooru` stays only in internal identifiers (crate/package/config+cache dir/env names) that must not change.
 - Animated detail images decode the Native tier on every platform
   (`ImageCache::file` keeps motion; `file_scaled` decodes frame 0 only — that
   was the Android GIF freeze). Stills stay Display on Android even zoomed.

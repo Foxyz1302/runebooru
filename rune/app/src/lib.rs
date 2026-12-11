@@ -1,4 +1,4 @@
-//! Rune shell for leafbooru: core-linked model, search, virtualized waterfall/justified grid,
+//! Rune shell for runebooru: core-linked model, search, virtualized waterfall/justified grid,
 //! detail pager/zoom/media/video, settings and HUD.
 //!
 //! Modules: `app` (Rune wiring), `state` (Shell + grid/detail/settings/tasks/hud), `view` (El
@@ -37,7 +37,7 @@ pub fn run_desktop() {
     // sandbox. A malformed hook aborts the launch instead of falling back
     // to the live profile. `--version` returns in `main` before this.
     if let Err(error) = util::cli::install_from_env() {
-        eprintln!("rune-leafbooru: {error}");
+        eprintln!("runebooru: {error}");
         std::process::exit(2);
     }
     app().run();
