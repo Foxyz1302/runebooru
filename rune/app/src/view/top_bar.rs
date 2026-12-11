@@ -1,14 +1,16 @@
 //! Floating search capsule above (or, with `bottom_ui`, below) the grid:
 //! back chip when the search stack is non-empty, the search/submit chip,
-//! the flexible text field, a clear chip while the query is non-empty and
-//! the settings gear — one layout at every width.
+//! the flexible text field (a grouped container holding the text input
+//! and, while the query is non-empty, its clear chip inside the field's
+//! own rounded rect at its right edge) and the settings gear — one layout
+//! at every width.
 
 use rune::tok::{self, type_};
 use rune::{El, TextEdit, Tx, el, row, text, text_input};
 
 use crate::state::Shell;
 
-use super::controls::{icon_text, icons};
+use super::controls::{frost_blur, icon_text, icons};
 
 /// Widest the capsule ever gets: past ~720 pt of available width the
 /// capsule stays centred at this width instead of stretching with the
@@ -40,21 +42,53 @@ const CAPSULE_CHIP_PX: f32 = if cfg!(target_os = "android") {
     10.0
 };
 /// Frosted glass on the capsule itself: the grid tiles behind it blur
-/// through, tinted by the translucent card fill. Under reduced
-/// transparency (or a target Rune cannot copy) the blur is skipped and
-/// the same translucent fill draws alone.
-const CAPSULE_BLUR_SIGMA: f32 = 10.0;
+/// through, tinted by the translucent card fill. At desktop scale 1 the
+/// old σ10 (9.62-pt pyramid level) left photo-scale shapes and full
+/// saturation readable through the tint — the owner's "just
+/// transparency" report — so the capsule runs σ16 with the shared
+/// vibrancy chain (`controls::frost_blur`): still the same pyramid level
+/// (7 passes desktop, 9 at phone scale 2.4), but the desaturated,
+/// darkened backdrop recedes. Under reduced transparency (or a target
+/// Rune cannot copy) the blur is skipped and the same translucent fill
+/// draws alone.
+const CAPSULE_BLUR_SIGMA: f32 = 16.0;
 const CAPSULE_FILL_ALPHA: f32 = 0.62;
+/// The text field segment: a grouped pill container (concentric inside
+/// the capsule pill — field radius = capsule radius − 4) whose fill and
+/// clip the clear chip shares from inside its right edge. Android matches
+/// the 44 pt chip height; desktop grows the old 32 pt field to 36 so the
+/// in-field clear keeps a 28 pt circular target (4 pt inset all round).
+const FIELD_H: f32 = if cfg!(target_os = "android") {
+    44.0
+} else {
+    36.0
+};
+/// Vertical padding inside the field's text input: leaves an 18 pt
+/// content box for the BODY line at both field heights.
+const FIELD_PY: f32 = if cfg!(target_os = "android") {
+    13.0
+} else {
+    9.0
+};
+/// The in-field clear chip: circular, 4 pt inset (top/bottom/right) from
+/// the field pill it sits inside.
+const CLEAR_H: f32 = FIELD_H - 8.0;
+const CLEAR_INSET: f32 = 4.0;
 
 /// One capsule chip: the `icon_chip` look at capsule sizing, with an
 /// optional visible text tail (the back chip's "back"). `label` is the
-/// accessibility name.
+/// accessibility name. Buttons follow the rounded-parent rule: radius is
+/// always half the chip height, so an icon-only chip (no tail) is a full
+/// circle (width == height, centred glyph) and the labelled back chip is
+/// a concentric pill whose icon end is a semicircle. Hover/press washes
+/// inherit the same shape from the element radius.
 #[allow(clippy::too_many_arguments)]
 fn capsule_chip(
     key: &str,
     glyph: &str,
     label: &str,
     tail: Option<&str>,
+    height: f32,
     active: bool,
     focus_on_press: bool,
     theme: &tok::Theme,
@@ -69,10 +103,9 @@ fn capsule_chip(
         .checked(active)
         .focusable(true)
         .keyboard_focus_only()
-        .h(CAPSULE_CHIP_H)
-        .px(CAPSULE_CHIP_PX)
+        .h(height)
         .center()
-        .radius(7.0)
+        .radius(height / 2.0)
         .fill(if active {
             tok::accent(0, true)
         } else {
@@ -80,6 +113,11 @@ fn capsule_chip(
         })
         .on_press(on)
         .hover(theme.text.alpha(0.10));
+    if tail.is_none() {
+        chip = chip.w(height);
+    } else {
+        chip = chip.px(CAPSULE_CHIP_PX);
+    }
     if focus_on_press {
         chip = chip.focus_on_press();
     }
@@ -110,6 +148,7 @@ fn search_back_chip(theme: &tok::Theme, narrow: bool) -> El {
         icons::CHEVRON_LEFT,
         "back",
         if narrow { None } else { Some("back") },
+        CAPSULE_CHIP_H,
         false,
         true,
         theme,
@@ -130,6 +169,7 @@ fn query_clear_chip(theme: &tok::Theme) -> El {
         icons::CLOSE,
         "Clear search",
         None,
+        CLEAR_H,
         false,
         false,
         theme,
@@ -168,7 +208,7 @@ pub(crate) fn top_bar(
         .gap(if narrow { 6.0 } else { 8.0 })
         .items_center()
         .radius(CAPSULE_H / 2.0)
-        .backdrop_blur(CAPSULE_BLUR_SIGMA)
+        .backdrop_blur(frost_blur(CAPSULE_BLUR_SIGMA))
         .fill(theme.card.alpha(CAPSULE_FILL_ALPHA))
         .shadow(2.0, 14.0, rune::Color::BLACK.alpha(0.35))
         .window_drag();
@@ -178,30 +218,47 @@ pub(crate) fn top_bar(
     // The one search affordance: the leading magnifier submits. It fills
     // with the accent while a search or page load is in flight; Enter in
     // the field submits too.
-    capsule = capsule
-        .child(capsule_chip(
-            "search",
-            icons::SEARCH,
-            "Search",
-            None,
-            busy,
-            false,
-            theme,
-            |s: &mut Shell, _tx: &mut Tx| s.submit(),
-        ))
+    capsule = capsule.child(capsule_chip(
+        "search",
+        icons::SEARCH,
+        "Search",
+        None,
+        CAPSULE_CHIP_H,
+        busy,
+        false,
+        theme,
+        |s: &mut Shell, _tx: &mut Tx| s.submit(),
+    ));
+    // The field segment is one grouped pill: the container carries the
+    // rounded fill/clip the text input used to paint itself, and the
+    // clear chip lives inside that same rect at its right edge (only
+    // while the query is non-empty), so text never runs under it — the
+    // input flexes instead. The input keeps its pill radius for its own
+    // focus ring; with the clear chip gone it spans the container save
+    // the 4 pt right padding.
+    let mut field = row()
+        .key("query-field")
+        .h(FIELD_H)
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(CLEAR_INSET)
+        .pr(CLEAR_INSET)
+        .items_center()
+        .radius(FIELD_H / 2.0)
+        .clip_rounded(FIELD_H / 2.0)
+        .fill(theme.control_track)
         .child(
             text_input(&shell.query, type_::BODY)
                 .key("query")
                 .label("Search")
                 .placeholder("Search posts or tags…", theme.text_secondary)
                 .color(theme.text)
-                .h(32.0)
-                .py(7.0)
+                .h(FIELD_H)
+                .py(FIELD_PY)
                 .grow(1.0)
                 .min_w(0.0)
                 .px(10.0)
-                .radius(16.0)
-                .fill(theme.control_track)
+                .radius(FIELD_H / 2.0)
                 .single_line()
                 .on_edit(|s: &mut Shell| &mut s.query)
                 .on_submit(|s: &mut Shell, tx: &mut Tx| {
@@ -210,13 +267,14 @@ pub(crate) fn top_bar(
                 }),
         );
     if !shell.query.text.is_empty() {
-        capsule = capsule.child(query_clear_chip(theme));
+        field = field.child(query_clear_chip(theme));
     }
-    capsule = capsule.child(capsule_chip(
+    capsule = capsule.child(field).child(capsule_chip(
         "settings",
         icons::SETTINGS,
         "Settings",
         None,
+        CAPSULE_CHIP_H,
         false,
         true,
         theme,
@@ -290,6 +348,7 @@ mod tests {
         frame(&mut rt, 2);
         let els = rt.elements();
         let capsule = frost_info(&els, "topbar-capsule");
+        assert_eq!(CAPSULE_BLUR_SIGMA, 16.0, "pinned capsule sigma");
         assert_eq!(capsule.backdrop_blur, CAPSULE_BLUR_SIGMA);
         assert!(
             (fill_alpha(capsule) - CAPSULE_FILL_ALPHA).abs() < 1e-4,
@@ -368,5 +427,140 @@ mod tests {
             "the toast adds no blur record: {:?}",
             frosted_keys(&els)
         );
+    }
+
+    fn rect_of(rt: &Runtime<Shell>, key: &str) -> [f32; 4] {
+        rt.presented(key)
+            .unwrap_or_else(|| panic!("{key} is mounted"))
+            .0
+    }
+
+    fn assert_circle(rt: &Runtime<Shell>, key: &str) {
+        let rect = rect_of(rt, key);
+        let els = rt.elements();
+        let info = frost_info(&els, key);
+        assert!(
+            (rect[2] - rect[3]).abs() <= 0.6,
+            "{key} is square (a circle's box): {rect:?}"
+        );
+        assert!(
+            (info.radius - rect[3] / 2.0).abs() <= 0.6,
+            "{key} radius {} is half its height {}",
+            info.radius,
+            rect[3]
+        );
+    }
+
+    #[test]
+    fn clear_chip_sits_inside_the_field_at_every_width() {
+        for (name, width) in [
+            ("clear-inside-wide", 1280.0),
+            ("clear-inside-phone", 390.0),
+            ("clear-inside-narrow", 320.0),
+        ] {
+            let env = TestEnv::new(name);
+            let mut shell = env.shell_with_posts(20);
+            shell.query.text = "cats".to_owned();
+            let mut rt = Runtime::new(shell, view, (width, 800.0), Env::new(true, 1.0));
+            frame(&mut rt, 5);
+
+            let field = rect_of(&rt, "query-field");
+            let clear = rect_of(&rt, "query-clear");
+            let query = rect_of(&rt, "query");
+            assert!(
+                clear[0] >= field[0] - 0.5
+                    && clear[0] + clear[2] <= field[0] + field[2] + 0.5
+                    && clear[1] >= field[1] - 0.5
+                    && clear[1] + clear[3] <= field[1] + field[3] + 0.5,
+                "at {width} pt the clear chip is inside the field rect: {clear:?} in {field:?}"
+            );
+            let right_inset = (field[0] + field[2]) - (clear[0] + clear[2]);
+            assert!(
+                (-0.5..=8.5).contains(&right_inset),
+                "at {width} pt the clear chip hugs the field's right edge: inset {right_inset}"
+            );
+            assert!(
+                ((clear[1] + clear[3] / 2.0) - (field[1] + field[3] / 2.0)).abs() <= 1.0,
+                "at {width} pt the clear chip is vertically centred in the field"
+            );
+            assert!(
+                query[0] >= field[0] - 0.5
+                    && query[0] + query[2] <= clear[0] + 0.5
+                    && query[1] >= field[1] - 0.5
+                    && query[1] + query[3] <= field[1] + field[3] + 0.5,
+                "at {width} pt the text flexes before the clear chip, inside the field: {query:?}"
+            );
+            assert_circle(&rt, "query-clear");
+        }
+    }
+
+    #[test]
+    fn capsule_icon_buttons_are_circular_back_chip_stays_a_pill() {
+        use leafbooru_core::state::SearchSnapshot;
+
+        use crate::model::SourceChoice;
+        use crate::state::SearchFrame;
+
+        fn shell_with_stack(name: &str) -> Shell {
+            let env = TestEnv::new(name);
+            let mut shell = env.shell_with_posts(20);
+            shell.search_stack.push(SearchFrame {
+                core: SearchSnapshot {
+                    query: String::new(),
+                    page: 1,
+                    posts: Vec::new(),
+                    has_more: false,
+                    next_cursor: None,
+                    selected: None,
+                },
+                choice: SourceChoice::Fixture,
+                scroll_offset: 0.0,
+                scroll_anchor: None,
+                active: None,
+                keyboard_focus: false,
+                guest_capped: false,
+                return_to: None,
+            });
+            shell
+        }
+
+        // Wide: icon buttons are circles; the labelled back chip keeps a
+        // pill body (radius = height/2, wider than tall) whose icon end
+        // is a semicircle.
+        let mut rt = Runtime::new(
+            shell_with_stack("capsule-circular-wide"),
+            view,
+            (1280.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        frame(&mut rt, 5);
+        for key in ["search", "settings"] {
+            assert_circle(&rt, key);
+        }
+        let back = rect_of(&rt, "search-back");
+        let els = rt.elements();
+        let back_info = frost_info(&els, "search-back");
+        assert!(
+            back[2] > back[3] + 10.0,
+            "the labelled back chip is wider than tall: {back:?}"
+        );
+        assert!(
+            (back_info.radius - back[3] / 2.0).abs() <= 0.6,
+            "the back pill radius {} matches half its height {}",
+            back_info.radius,
+            back[3]
+        );
+
+        // Narrow: the back chip drops its label and becomes a circle too.
+        let mut rt = Runtime::new(
+            shell_with_stack("capsule-circular-narrow"),
+            view,
+            (320.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        frame(&mut rt, 5);
+        for key in ["search-back", "search", "settings"] {
+            assert_circle(&rt, key);
+        }
     }
 }
