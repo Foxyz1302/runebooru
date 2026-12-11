@@ -147,6 +147,17 @@ Source-only repo for now; no releases yet.
   edges; only the top counter respects the titlebar trailing reserve.
   Desktop mouse movement reveals chrome over a playing video
   (movement-gated so the synthetic post-release hover refresh cannot).
+  While that chrome is hidden over playing (non-buffering) video with the
+  pointer inside the detail area, poll hides the desktop OS cursor via
+  `Tx::set_pointer_mode(PointerMode::hidden())` (grab `None`: hit-testing
+  and the hover reveal keep working; Android cfg'd out). The seek
+  fill/knob and time label render an extrapolated shown position
+  (last sample + elapsed × speed, 50 ms poll ticks while playing with
+  chrome visible; off while hidden/buffering/paused/scrubbing, samples
+  re-anchor every 0.5 s). Time digits are per-place mono columns ticked
+  manually in poll: ones/higher roll ±1 steps (9→0 carry through a
+  duplicate row), tenths and every snap case (scrub, jumps, load,
+  hidden, reduced motion) land instantly.
 - Loading UI in detail is unobtrusive: poster preview at the contained rect, a
   small bottom-left status chip (`bytes · %` for downloads) and a hairline
   progress bar on the image's bottom edge — no centred dialog. The spinner
