@@ -76,7 +76,7 @@ Source-only repo for now; no releases yet.
 
 ## Commands
 
-- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (209).
+- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (220).
 - Compiler cache: `kache` via `rustc-wrapper` in `~/.cargo/config.toml`
   (machine-global, wrapper line only — do not run `kache init`: no fish
   shims, daemon, or auto-delete wanted). Content-addressed store with
@@ -92,6 +92,22 @@ Source-only repo for now; no releases yet.
   APK lands in `rune/android/build/arm64-v8a/`.
 - Headless: `cargo run --manifest-path rune/Cargo.toml -p rune-leafbooru -- --snap <png> --tree <json> --realtime`
   (debug build, or release with `--features tooling`).
+- Automation MUST launch with a profile sandbox and never against the live
+  profile (`~/.config/leafbooru`): `--profile-dir <path>` (or env
+  `LEAFBOORU_PROFILE_DIR`; CLI > env > live XDG) puts config at
+  `<path>/config/leafbooru/config.json` and the media cache at
+  `<path>/cache/leafbooru/media` — a sandbox with no config has no stored
+  account and never reads the owner's credentials. Open-at-spot startup
+  hooks (permanent interface, windowed and headless, no synthetic input):
+  `--fixtures` (synthetic source for this launch; `LEAFBOORU_FIXTURES` is
+  only the clip dir, not a mode), `--search "<query>"` (runs on ready
+  instead of the restored query; after sign-in when a stored account holds
+  the first search), `--open <n>` (0-based index into the first loaded
+  page, clamped to the last loaded post, opened once that page lands),
+  `--settings` (panel open on launch). Canonical automation launch:
+  `--profile-dir /tmp/<scratch> --fixtures --search "<query>" --open <n>`
+  plus Rune's `--snap/--tree/... --realtime` flags. Malformed hooks abort
+  the launch (exit 2) instead of falling back to the live profile.
 - Upstream watch — prefix shell commands with `gh-watch` wherever
   applicable (every work block's commands, after long builds, before
   upstream decisions): repo `scripts/gh-watch`, also on PATH, state in

@@ -197,8 +197,10 @@ pub struct AppModel {
 
 impl AppModel {
     pub fn new() -> Result<Self, String> {
+        let mut settings = load_settings();
+        apply_fixtures_override(&mut settings, crate::util::cli::fixtures_requested());
         Self::with_paths(
-            load_settings(),
+            settings,
             config::config_path(),
             config::media_cache_dir(),
         )
@@ -764,6 +766,15 @@ impl AppModel {
     }
 }
 
+/// `--fixtures`: this launch runs the synthetic source whatever the stored
+/// source says. Pure so the override is testable without the process-wide
+/// CLI install; `AppModel::new` feeds it the parsed flag.
+fn apply_fixtures_override(settings: &mut StoredSettings, fixtures: bool) {
+    if fixtures {
+        settings.source = leafbooru_core::config::SOURCE_FIXTURE.to_owned();
+    }
+}
+
 fn build_source(
     choice: SourceChoice,
     credentials: &Arc<Mutex<SourceCredentials>>,
@@ -785,6 +796,20 @@ fn build_source(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixtures_override_replaces_the_stored_source_for_this_launch() {
+        let mut settings = StoredSettings::default();
+        settings.source = leafbooru_core::config::SOURCE_SANKAKU.to_owned();
+        apply_fixtures_override(&mut settings, false);
+        assert_eq!(
+            settings.source,
+            leafbooru_core::config::SOURCE_SANKAKU,
+            "without the flag the stored source stands"
+        );
+        apply_fixtures_override(&mut settings, true);
+        assert_eq!(settings.source, leafbooru_core::config::SOURCE_FIXTURE);
+    }
 
     #[test]
     fn the_fixture_source_serves_a_full_page() {

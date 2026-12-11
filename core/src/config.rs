@@ -7,9 +7,11 @@
 //! as the Flutter app's Hive `booru_auth` box); the login state itself is not
 //! persisted.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -117,7 +119,85 @@ impl StoredSettings {
     }
 }
 
+/// Environment fallback for the profile sandbox; the `--profile-dir`
+/// command-line flag wins over it. See [`profile_dir`].
+pub const PROFILE_DIR_ENV: &str = "LEAFBOORU_PROFILE_DIR";
+
+static PROFILE_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// Install the explicit profile directory (the CLI's `--profile-dir`).
+/// The first call wins; later calls are ignored so a relaunch or a second
+/// caller cannot silently move the sandbox mid-process. Relative paths are
+/// resolved against the current directory: an explicit sandbox must never
+/// silently degrade to the live profile. Returns `true` when this call
+/// installed the directory.
+pub fn set_profile_dir(path: impl Into<PathBuf>) -> bool {
+    PROFILE_DIR.set(absolutize(path.into())).is_ok()
+}
+
+/// The active profile sandbox, if any. Precedence: the directory installed
+/// by [`set_profile_dir`] (CLI `--profile-dir`), then
+/// `$LEAFBOORU_PROFILE_DIR`, then `None` (the live XDG profile).
+///
+/// Layout mirrors the XDG structure minus the host dirs, so a sandbox at
+/// `<profile>` is exactly `XDG_CONFIG_HOME=<profile>/config` plus
+/// `XDG_CACHE_HOME=<profile>/cache`:
+/// - config: `<profile>/config/leafbooru/config.json`
+/// - media cache: `<profile>/cache/leafbooru/media`
+///   (the tag-type cache sits next to it in `<profile>/cache/leafbooru/`)
+pub fn profile_dir() -> Option<PathBuf> {
+    if let Some(dir) = PROFILE_DIR.get() {
+        return Some(dir.clone());
+    }
+    let cwd = std::env::current_dir().unwrap_or_default();
+    resolve_profile_dir(None, std::env::var_os(PROFILE_DIR_ENV).as_deref(), &cwd)
+}
+
+/// Pure precedence/layout resolution behind [`profile_dir`], testable
+/// without mutating the process environment (unsafe in edition 2024).
+/// Empty candidates count as unset; the first non-empty of CLI then env
+/// wins and is absolutized against `cwd`.
+pub fn resolve_profile_dir(cli: Option<&Path>, env: Option<&OsStr>, cwd: &Path) -> Option<PathBuf> {
+    let raw = cli
+        .filter(|path| !path.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            env.filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        })?;
+    Some(if raw.is_absolute() {
+        raw
+    } else {
+        cwd.join(raw)
+    })
+}
+
+fn absolutize(path: PathBuf) -> PathBuf {
+    if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(&path))
+            .unwrap_or(path)
+    }
+}
+
+/// Config file inside a profile sandbox; see [`profile_dir`] for the layout.
+pub fn profile_config_path(profile: &Path) -> PathBuf {
+    profile.join("config").join("leafbooru").join("config.json")
+}
+
+/// Media cache directory inside a profile sandbox; see [`profile_dir`].
+pub fn profile_media_cache_dir(profile: &Path) -> PathBuf {
+    profile.join("cache").join("leafbooru").join("media")
+}
+
 pub fn config_path() -> PathBuf {
+    // A profile sandbox (CLI or env) wins over every other override so an
+    // automated run can never read or write the live profile.
+    if let Some(profile) = profile_dir() {
+        return profile_config_path(&profile);
+    }
     // Android has no XDG dirs and HOME may be unset; the host passes its
     // app-private files directory through this variable before first use.
     if let Some(dir) = std::env::var_os("LEAFBOORU_CONFIG_DIR")
@@ -138,13 +218,19 @@ pub fn config_path() -> PathBuf {
 
 /// Directory for downloadable media and thumbnails.
 ///
-/// `LEAFBOORU_CACHE_DIR` overrides it (the Android host points this at the
+/// A profile sandbox overrides it; next, `LEAFBOORU_CACHE_DIR` overrides it
+/// (the Android host points this at the
 /// app's private cache directory). Desktop defaults to
 /// `$XDG_CACHE_HOME/leafbooru/media` and **must not** fall back to
 /// `temp_dir()`: on most Linux desktops `/tmp` is a tmpfs whose pages the
 /// kernel swaps into zram, so a multi-gigabyte video cache silently becomes
 /// resident RAM. See `docs/22-MEMORY-AND-CACHE.md`.
 pub fn media_cache_dir() -> PathBuf {
+    // A profile sandbox wins here too (see `config_path`): downloads, the
+    // LRU eviction and the tag-type cache all stay under the sandbox.
+    if let Some(profile) = profile_dir() {
+        return profile_media_cache_dir(&profile);
+    }
     if let Some(dir) = std::env::var_os("LEAFBOORU_CACHE_DIR")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
@@ -342,6 +428,87 @@ mod tests {
         let loaded = load_settings_from(&path);
         assert_eq!(loaded, settings);
         assert!(!loaded.edge_paging);
+    }
+
+    #[test]
+    fn profile_dir_precedence_is_cli_then_env_then_none() {
+        let cwd = Path::new("/work");
+        let cli = Path::new("/tmp/cli-profile");
+        let env = std::ffi::OsStr::new("/tmp/env-profile");
+        assert_eq!(
+            resolve_profile_dir(Some(cli), Some(env), cwd),
+            Some(PathBuf::from("/tmp/cli-profile")),
+            "CLI wins over env"
+        );
+        assert_eq!(
+            resolve_profile_dir(None, Some(env), cwd),
+            Some(PathBuf::from("/tmp/env-profile")),
+            "env wins over the live profile"
+        );
+        assert_eq!(resolve_profile_dir(None, None, cwd), None);
+        assert_eq!(
+            resolve_profile_dir(None, Some(std::ffi::OsStr::new("")), cwd),
+            None,
+            "an empty env value counts as unset"
+        );
+        assert_eq!(
+            resolve_profile_dir(Some(Path::new("")), Some(env), cwd),
+            Some(PathBuf::from("/tmp/env-profile")),
+            "an empty CLI value does not mask the env"
+        );
+    }
+
+    #[test]
+    fn profile_dir_relative_paths_are_absolutized() {
+        let cwd = Path::new("/work");
+        assert_eq!(
+            resolve_profile_dir(Some(Path::new("sandbox")), None, cwd),
+            Some(PathBuf::from("/work/sandbox")),
+            "a relative sandbox must stay a sandbox, never the live profile"
+        );
+        assert_eq!(
+            resolve_profile_dir(
+                None,
+                Some(std::ffi::OsStr::new("nested/sandbox")),
+                cwd
+            ),
+            Some(PathBuf::from("/work/nested/sandbox"))
+        );
+    }
+
+    #[test]
+    fn profile_layout_mirrors_xdg_minus_host_dirs() {
+        let profile = Path::new("/tmp/test-profile");
+        assert_eq!(
+            profile_config_path(profile),
+            PathBuf::from("/tmp/test-profile/config/leafbooru/config.json")
+        );
+        let media = profile_media_cache_dir(profile);
+        assert_eq!(
+            media,
+            PathBuf::from("/tmp/test-profile/cache/leafbooru/media")
+        );
+        // The tag-type cache derives from the media dir's parent, so it
+        // stays inside the sandbox too.
+        assert_eq!(
+            media.parent().unwrap().join("gelbooru-tag-types.json"),
+            PathBuf::from("/tmp/test-profile/cache/leafbooru/gelbooru-tag-types.json")
+        );
+    }
+
+    #[test]
+    fn sandbox_settings_round_trip_never_touches_live_paths() {
+        let profile = temp_path().parent().unwrap().to_path_buf();
+        let path = profile_config_path(&profile);
+        let mut settings = StoredSettings::default();
+        settings.query = "fixture".to_owned();
+        save_settings_to(&path, &settings).unwrap();
+        assert_eq!(load_settings_from(&path).query, "fixture");
+        assert!(
+            path.starts_with(&profile),
+            "sandbox config stays under the profile: {}",
+            path.display()
+        );
     }
 
     #[cfg(unix)]

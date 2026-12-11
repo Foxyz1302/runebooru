@@ -42,6 +42,13 @@ impl Shell {
             return;
         }
         self.ui.started = true;
+        // `--search` replaces the restored query before auth is kicked off,
+        // so a held restored search (stored account) runs the intent query
+        // once sign-in answers, and an unheld one runs it right below.
+        if let Some(query) = self.startup.search.take() {
+            self.query = rune::TextEdit::new(&query);
+            self.grid.last_query = query;
+        }
         if let Some(model) = self.model().cloned()
             && model.has_stored_account()
             && self.settings.auth_request == 0
@@ -61,6 +68,10 @@ impl Shell {
         {
             let query = self.grid.last_query.clone();
             self.start_search(query);
+        }
+        if self.startup.settings {
+            self.startup.settings = false;
+            self.open_settings();
         }
         self.scan_cache();
         tx.instant();
@@ -104,6 +115,16 @@ pub fn poll(shell: &mut Shell, now: f64, tx: &mut Tx) -> bool {
                     tx.scroll_to("grid-scroll", 0.0, 0.0);
                     tx.instant();
                     changed = true;
+                    // `--open n`: land directly on detail once the first
+                    // successful page is in. Stale generations and failed
+                    // searches never reach here, so the intent survives
+                    // until a grid actually loads.
+                    if shell.post_count() > 0
+                        && let Some(index) = shell.startup.open.take()
+                    {
+                        shell.open_detail(index);
+                        tx.animated();
+                    }
                 }
                 Err(error) => {
                     shell.grid.error = Some(error);
