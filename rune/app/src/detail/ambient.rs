@@ -123,6 +123,37 @@ pub(crate) fn render(
     true
 }
 
+/// Raw crossfade of two prepared ambients at `t` (0..=255), without the
+/// scrim: baking the *currently displayed* blend into a fresh
+/// [`AmbientImage`] when a live-blend is retargeted or folded into a pager
+/// drag. Applying [`render`] here instead would bake the wash in twice.
+/// Returns `None` when either side is not a well-formed 64x64 ambient.
+pub(crate) fn blend_raw(base: &AmbientImage, next: &AmbientImage, t: u8) -> Option<AmbientImage> {
+    let len = (AMBIENT_SIZE * AMBIENT_SIZE * 4) as usize;
+    let valid = |image: &AmbientImage| {
+        image.width == AMBIENT_SIZE && image.height == AMBIENT_SIZE && image.rgba.len() == len
+    };
+    if !valid(base) || !valid(next) {
+        return None;
+    }
+    let t = u32::from(t);
+    let (keep_base, keep_next) = (255 - t, t);
+    let mut rgba = vec![0u8; len];
+    for (pixel, at) in rgba.chunks_exact_mut(4).zip((0..len).step_by(4)) {
+        for channel in 0..4 {
+            pixel[channel] = ((u32::from(base.rgba[at + channel]) * keep_base
+                + u32::from(next.rgba[at + channel]) * keep_next
+                + 127)
+                / 255) as u8;
+        }
+    }
+    Some(AmbientImage {
+        width: AMBIENT_SIZE,
+        height: AMBIENT_SIZE,
+        rgba,
+    })
+}
+
 /// Area-average cover crop to a `size` square: the source is scaled so it
 /// covers the square and the surplus is cropped from both sides. Matches
 /// `SurfaceFit::Fill` semantics at a tiny size, so nothing is stretched.
@@ -337,6 +368,35 @@ mod tests {
     fn render_without_sources_is_false() {
         let mut out = Vec::new();
         assert!(!render(None, None, 128, &mut out));
+    }
+
+    #[test]
+    fn blend_raw_hits_the_endpoints_and_the_midpoint_without_the_wash() {
+        let red = AmbientImage::prepare(64, 64, &solid(64, [255, 0, 0, 255])).expect("red");
+        let blue = AmbientImage::prepare(64, 64, &solid(64, [0, 0, 255, 255])).expect("blue");
+        let at_zero = blend_raw(&red, &blue, 0).expect("blends");
+        assert_eq!(
+            &at_zero.rgba[..4],
+            &[255, 0, 0, 255],
+            "t=0 is the base, unwashed"
+        );
+        let at_full = blend_raw(&red, &blue, 255).expect("blends");
+        assert_eq!(&at_full.rgba[..4], &[0, 0, 255, 255], "t=255 is the next");
+        let mid = blend_raw(&red, &blue, 128).expect("blends");
+        assert!(
+            (i32::from(mid.rgba[0]) - 127).abs() <= 1 && (i32::from(mid.rgba[2]) - 128).abs() <= 1,
+            "the midpoint mixes before any wash: {:?}",
+            &mid.rgba[..4]
+        );
+        let bad = AmbientImage {
+            width: 8,
+            height: 8,
+            rgba: vec![0; 8 * 8 * 4],
+        };
+        assert!(
+            blend_raw(&bad, &blue, 128).is_none(),
+            "a malformed side rejects"
+        );
     }
 
     #[test]
