@@ -15,7 +15,6 @@ use crate::model::SourceChoice;
 use crate::util::env::{no_overlays, thumb_log};
 use crate::view::grid::items::GridItems;
 
-use super::AuthPhase;
 use super::ContentAnim;
 use super::Page;
 use super::Shell;
@@ -158,24 +157,6 @@ impl GridState {
 }
 
 impl Shell {
-    pub(crate) fn set_status(&mut self) {
-        let Some(model) = self.model() else {
-            return;
-        };
-        self.ui.status = if self.grid.searching {
-            format!("Searching · {}", model.source_id())
-        } else {
-            let query = model.query();
-            format!(
-                "{} posts · {} · page {} · “{}”",
-                model.post_count(),
-                model.source_id(),
-                model.page() + 1,
-                if query.is_empty() { "all" } else { &query }
-            )
-        };
-    }
-
     /// Drop visible results and their in-flight work for a new generation.
     /// `start_search` and the auth-before-search source switch share this.
     pub(crate) fn reset_visible_grid(&mut self, generation: u64) {
@@ -195,7 +176,6 @@ impl Shell {
         self.grid.tiles.borrow_mut().clear();
         self.grid.tile_index.clear();
         self.grid.content_height.set(0.0);
-        self.set_status();
         if let Some(thumbs) = &self.grid.thumbs {
             thumbs.cancel_before(generation);
         }
@@ -420,7 +400,6 @@ impl Shell {
             self.bump_grid();
         }
         self.grid.band_dirty.set(true);
-        self.set_status();
     }
 
     pub(crate) fn bump_grid(&self) {
@@ -671,18 +650,6 @@ impl Shell {
         )
     }
 
-    pub(crate) fn status_text(&self) -> String {
-        if let Some(error) = &self.grid.error {
-            return error.clone();
-        }
-        if self.settings.auth_phase.is_in_flight() {
-            return "signing in…".to_owned();
-        }
-        if matches!(&self.settings.auth_phase, AuthPhase::Failed { .. }) {
-            return "sign-in failed".to_owned();
-        }
-        self.ui.status.clone()
-    }
 }
 
 #[cfg(test)]

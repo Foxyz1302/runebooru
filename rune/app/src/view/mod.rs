@@ -222,24 +222,6 @@ pub fn view(shell: &Shell, cx: &mut Cx<Shell>) -> El {
         (top, bottom)
     };
     let window_width = cx.window_size().0;
-    let status = shell.status_text();
-    let hud_lines: Option<(String, String)> = if perf_hud {
-        shell.model().map(|model| {
-            let stats = model.thumb_stats();
-            (
-                shell.ui.frame_stats.line(),
-                format!(
-                    "thumbs {} ready · {} pending · {} · {:.0} ms",
-                    stats.completed,
-                    stats.pending,
-                    format_bytes(stats.bytes),
-                    stats.avg_ms
-                ),
-            )
-        })
-    } else {
-        None
-    };
     let body = if let Err(error) = &shell.model {
         col()
             .key("model-error")
@@ -382,10 +364,6 @@ pub fn view(shell: &Shell, cx: &mut Cx<Shell>) -> El {
     root = root.child(top_bar(
         shell,
         &theme,
-        &status,
-        hud_lines
-            .as_ref()
-            .map(|(frame, thumbs)| (frame.as_str(), thumbs.as_str())),
         window_width,
         [top, right, bottom, left],
         cx.chrome_insets().trailing,

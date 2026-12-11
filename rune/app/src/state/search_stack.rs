@@ -242,7 +242,6 @@ impl Shell {
             (self.grid.content_height.get() - self.grid.viewport_height.get()).max(0.0);
         self.grid.offset.set(scroll_offset.clamp(0.0, max_offset));
         self.rearm_near_end();
-        self.set_status();
         let reopen = return_to
             .and_then(|origin| self.origin_index(origin).map(|index| (index, origin.sheet)));
         match reopen {

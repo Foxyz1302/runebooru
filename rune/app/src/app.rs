@@ -144,7 +144,6 @@ pub fn poll(shell: &mut Shell, now: f64, tx: &mut Tx) -> bool {
                     // No content landed, so no content animation.
                     shell.grid.pending_content_anim = None;
                     shell.grid.error = Some(error);
-                    shell.set_status();
                     changed = true;
                 }
             }
@@ -514,7 +513,7 @@ pub fn spec() -> AppSpec<Shell> {
         setup: Some(setup),
         poll: Some(poll),
         on_key: Some(on_key),
-        ..AppSpec::new("leafbooru", (1280.0, 800.0), Shell::new, view)
+        ..AppSpec::new("runebooru", (1280.0, 800.0), Shell::new, view)
     }
 }
 

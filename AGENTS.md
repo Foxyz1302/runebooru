@@ -247,6 +247,7 @@ Source-only repo for now; no releases yet.
   survives Loading→Ready); the seen set is claimed in `drain_thumbs`,
   consumed by the builder, and cleared on every visible-grid reset —
   toggling fade off keeps the plain card image and claims no state.
+- Search capsule (`view/top_bar.rs`): one layout at every width — [back chip when the stack is non-empty] leading search/submit chip, flexible field, clear chip only while the query is non-empty (clears the draft, keeps field focus, never submits), settings gear; width is available − 40 pt (20 pt a side inside the safe + titlebar-trailing reserve) capped at 720 pt and centred, <360 pt available slims padding/gaps and makes back icon-only, Android chips are 44 pt. Display name is `runebooru` (window title, launcher label, `--version`); `leafbooru` stays only in internal identifiers (crate/package/config+cache dir/env names) that must not change.
 - Animated detail images decode the Native tier on every platform
   (`ImageCache::file` keeps motion; `file_scaled` decodes frame 0 only — that
   was the Android GIF freeze). Stills stay Display on Android even zoomed.

@@ -1785,6 +1785,364 @@ fn top_bar_fits_the_window_before_layout_and_without_a_model() {
     );
 }
 
+fn capsule_trailing_stage(shell: &Shell, cx: &mut rune::Cx<Shell>) -> rune::El {
+    let theme = rune::tok::theme(true);
+    let (w, h) = cx.window_size();
+    rune::col()
+        .key("capsule-stage")
+        .size(w, h)
+        .child(crate::view::top_bar::top_bar(
+            shell, &theme, w, [0.0; 4], 138.0,
+        ))
+}
+
+#[test]
+fn spec_title_is_the_runebooru_display_name() {
+    assert_eq!(
+        crate::app::spec().title,
+        "runebooru",
+        "the window title uses the current display name (the app id and package stay internal `leafbooru` identifiers)"
+    );
+}
+
+#[test]
+fn search_capsule_centres_and_caps_on_wide_desktop() {
+    let env = TestEnv::new("capsule-wide");
+    let mut rt = rune::Runtime::new(
+        env.shell_with_posts(20),
+        view,
+        (1600.0, 900.0),
+        rune::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    frame(&mut rt, 3);
+
+    let (capsule, _) = rt.presented("topbar-capsule").expect("the capsule");
+    assert!(
+        (capsule[2] - 720.0).abs() <= 0.5,
+        "a wide capsule caps at 720 pt instead of stretching: {capsule:?}"
+    );
+    assert!(
+        (capsule[0] - (1600.0 - 720.0) / 2.0).abs() <= 0.5,
+        "a wide capsule is centred: {capsule:?}"
+    );
+    let (search, _) = rt.presented("search").expect("the search chip");
+    let (query, _) = rt.presented("query").expect("the search field");
+    let (settings, _) = rt.presented("settings").expect("the settings gear");
+    assert!(
+        search[0] < query[0] && query[0] + query[2] <= settings[0] + 0.5,
+        "order is search chip, field, gear: {search:?} {query:?} {settings:?}"
+    );
+    assert!(
+        settings[0] + settings[2] <= capsule[0] + capsule[2] + 0.5,
+        "the gear stays inside the capsule: {settings:?} in {capsule:?}"
+    );
+    assert!(
+        rt.presented("query-clear").is_none(),
+        "an empty query shows no clear chip"
+    );
+    assert!(
+        rt.find("topbar-status").is_none(),
+        "the capsule carries no status segment"
+    );
+
+    fn walk(v: &serde_json::Value, names: &mut Vec<String>, placeholder: &mut Option<String>) {
+        if let Some(name) = v["name"].as_str() {
+            names.push(name.to_owned());
+        }
+        if v["key"] == "query" {
+            *placeholder = v["placeholder"].as_str().map(str::to_owned);
+        }
+        if let Some(children) = v["children"].as_array() {
+            for child in children {
+                walk(child, names, placeholder);
+            }
+        }
+    }
+    let (mut names, mut placeholder) = (Vec::new(), None);
+    walk(&rt.accessibility_json(), &mut names, &mut placeholder);
+    assert!(
+        !names
+            .iter()
+            .any(|name| name == "leafbooru" || name == "runebooru"),
+        "no wordmark text remains in the capsule: {names:?}"
+    );
+    assert_eq!(
+        placeholder.as_deref(),
+        Some("Search posts or tags…"),
+        "the empty-query placeholder is the booru wording at every width"
+    );
+}
+
+#[test]
+fn search_capsule_phone_width_minus_margins() {
+    let env = TestEnv::new("capsule-phone");
+    for (width, capsule_w) in [(390.0, 350.0), (320.0, 280.0)] {
+        let mut rt = rune::Runtime::new(
+            env.shell_with_posts(20),
+            view,
+            (width, 844.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        frame(&mut rt, 3);
+        let (capsule, _) = rt.presented("topbar-capsule").expect("the capsule");
+        assert!(
+            (capsule[0] - 20.0).abs() <= 0.5 && (capsule[2] - capsule_w).abs() <= 0.5,
+            "at {width} pt the capsule is full width minus 20 pt margins: {capsule:?}"
+        );
+        let (query, _) = rt.presented("query").expect("the search field");
+        let (settings, _) = rt.presented("settings").expect("the settings gear");
+        assert!(
+            query[0] >= capsule[0] && query[0] + query[2] <= capsule[0] + capsule[2] + 0.5,
+            "the field fits inside the capsule at {width} pt: {query:?} in {capsule:?}"
+        );
+        assert!(
+            query[2] > 100.0,
+            "the field stays wide at {width} pt: {query:?}"
+        );
+        assert!(
+            settings[0] + settings[2] <= capsule[0] + capsule[2] + 0.5,
+            "the gear fits inside the capsule at {width} pt: {settings:?}"
+        );
+    }
+}
+
+#[test]
+fn search_capsule_clear_button_clears_without_submitting() {
+    let env = TestEnv::new("capsule-clear");
+    let mut rt = rune::Runtime::new(
+        env.shell_with_posts(20),
+        view,
+        (1280.0, 800.0),
+        rune::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    frame(&mut rt, 3);
+    assert!(
+        rt.presented("query-clear").is_none(),
+        "no clear chip while empty"
+    );
+
+    rt.update(|shell, _| shell.query.text = "cats".to_owned());
+    frame(&mut rt, 5);
+    assert!(
+        rt.presented("query-clear").is_some(),
+        "the clear chip shows with a non-empty query"
+    );
+    let last_before = rt.state.grid.last_query.clone();
+
+    let (x, y) = rt.find("query").expect("the search field");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    frame(&mut rt, 2);
+    assert_eq!(
+        rt.presented_focus_key(),
+        Some("query"),
+        "the field owns focus"
+    );
+
+    let (clear, _) = rt.presented("query-clear").expect("the clear chip");
+    let cx = clear[0] + clear[2] / 2.0;
+    let cy = clear[1] + clear[3] / 2.0;
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    frame(&mut rt, 5);
+
+    assert!(rt.state.query.text.is_empty(), "clear empties the draft");
+    assert_eq!(
+        rt.presented_focus_key(),
+        Some("query"),
+        "clear keeps focus in the field"
+    );
+    assert_eq!(
+        rt.state.grid.last_query, last_before,
+        "clear does not submit a search"
+    );
+    assert!(!rt.state.grid.searching, "clear starts no search");
+    // The exiting chip's presented rect lingers through its exit morph;
+    // settle before reading the unmounted state.
+    rt.settle_all();
+    frame(&mut rt, 3);
+    assert!(
+        rt.presented("query-clear").is_none(),
+        "the clear chip goes away once the query is empty"
+    );
+}
+
+#[test]
+fn search_capsule_submit_chip_enter_and_focus_shortcut() {
+    let env = TestEnv::new("capsule-submit");
+    let mut shell = env.shell_with_posts(60);
+    crate::app::setup(&mut shell, noop_waker());
+    let mut rt = rune::Runtime::new(shell, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+    rt.poll = Some(crate::app::poll);
+    rt.on_key = Some(crate::app::on_key);
+    rt.frame(0.0);
+    frame(&mut rt, 3);
+
+    rt.update(|shell, _| shell.query.text = "synthetic".to_owned());
+    frame(&mut rt, 3);
+    let (x, y) = rt.find("query").expect("the search field");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    frame(&mut rt, 2);
+    assert_eq!(rt.presented_focus_key(), Some("query"));
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Enter,
+        mods: rune::Mods::default(),
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while rt.state.grid.searching && Instant::now() < deadline {
+        rt.frame(1.0 / 60.0);
+    }
+    frame(&mut rt, 3);
+    assert_eq!(rt.state.grid.last_query, "synthetic", "Enter submits");
+    assert_ne!(
+        rt.presented_focus_key(),
+        Some("query"),
+        "Enter submit blurs the field"
+    );
+
+    rt.update(|shell, _| shell.query.text = "fixture".to_owned());
+    frame(&mut rt, 3);
+    let (chip, _) = rt.presented("search").expect("the search chip");
+    let cx = chip[0] + chip[2] / 2.0;
+    let cy = chip[1] + chip[3] / 2.0;
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while rt.state.grid.searching && Instant::now() < deadline {
+        rt.frame(1.0 / 60.0);
+    }
+    frame(&mut rt, 3);
+    assert_eq!(
+        rt.state.grid.last_query, "fixture",
+        "the search chip submits"
+    );
+
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Command('f'),
+        mods: rune::Mods {
+            cmd: true,
+            ctrl: true,
+            ..Default::default()
+        },
+    });
+    frame(&mut rt, 3);
+    assert_eq!(
+        rt.presented_focus_key(),
+        Some("query"),
+        "Ctrl+F focuses the capsule field"
+    );
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Escape,
+        mods: rune::Mods::default(),
+    });
+    frame(&mut rt, 3);
+    assert_ne!(
+        rt.presented_focus_key(),
+        Some("query"),
+        "Esc in the field blurs it"
+    );
+}
+
+#[test]
+fn search_capsule_narrow_back_chip_is_icon_only_and_fits() {
+    let env = TestEnv::new("capsule-narrow-back");
+    let mut shell = env.shell_with_posts(60);
+    crate::app::setup(&mut shell, noop_waker());
+    let mut rt = rune::Runtime::new(shell, view, (320.0, 844.0), rune::Env::new(true, 1.0));
+    rt.poll = Some(crate::app::poll);
+    rt.on_key = Some(crate::app::on_key);
+    rt.frame(0.0);
+    frame(&mut rt, 3);
+    assert!(
+        rt.find("search-back").is_none(),
+        "no back chip without a stack"
+    );
+
+    rt.update(|shell, _| {
+        shell.open_detail(0);
+        shell.push_search("synthetic".to_owned());
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while (rt.state.grid.searching || rt.state.post_count() == 0) && Instant::now() < deadline {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.search_stack.len(), 1);
+    frame(&mut rt, 30);
+
+    let (back, _) = rt
+        .presented("search-back")
+        .expect("the back chip shows when narrow");
+    assert!(
+        back[2] < 50.0,
+        "the narrow back chip is icon-only: {back:?}"
+    );
+    let (capsule, _) = rt.presented("topbar-capsule").expect("the capsule");
+    let (query, _) = rt.presented("query").expect("the search field");
+    let (settings, _) = rt.presented("settings").expect("the settings gear");
+    assert!(
+        query[0] >= capsule[0] && query[0] + query[2] <= capsule[0] + capsule[2] + 0.5,
+        "the field fits beside the back chip: {query:?} in {capsule:?}"
+    );
+    assert!(query[2] >= 40.0, "the field stays usable: {query:?}");
+    assert!(
+        settings[0] + settings[2] <= capsule[0] + capsule[2] + 0.5,
+        "the gear fits inside the capsule: {settings:?}"
+    );
+
+    let cx = back[0] + back[2] / 2.0;
+    let cy = back[1] + back[3] / 2.0;
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    frame(&mut rt, 5);
+    assert_eq!(rt.state.search_stack.len(), 0, "the narrow back chip pops");
+}
+
+#[test]
+fn search_capsule_avoids_the_titlebar_trailing_reserve() {
+    let env = TestEnv::new("capsule-trailing");
+    let mut rt = rune::Runtime::new(
+        env.shell_with_posts(20),
+        capsule_trailing_stage,
+        (1600.0, 900.0),
+        rune::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    frame(&mut rt, 3);
+
+    let (capsule, _) = rt.presented("topbar-capsule").expect("the capsule");
+    assert!(
+        capsule[0] + capsule[2] <= 1600.0 - 138.0 + 0.5,
+        "the top-docked capsule clears the caption reserve: {capsule:?}"
+    );
+    assert!(
+        (capsule[2] - 720.0).abs() <= 0.5,
+        "the capsule still caps at 720 pt: {capsule:?}"
+    );
+    let (settings, _) = rt.presented("settings").expect("the settings gear");
+    assert!(
+        settings[0] + settings[2] <= capsule[0] + capsule[2] + 0.5,
+        "the gear stays inside the capsule: {settings:?}"
+    );
+
+    rt.update(|shell, _| shell.toggle_bottom_ui());
+    // The pin change morphs over frames; settle before measuring.
+    rt.settle_all();
+    frame(&mut rt, 3);
+    let (capsule, _) = rt.presented("topbar-capsule").expect("the docked capsule");
+    assert!(
+        capsule[0] + capsule[2] <= 1600.0 - 138.0 + 0.5,
+        "the bottom-docked capsule clears the caption reserve: {capsule:?}"
+    );
+    assert!(
+        capsule[1] >= 900.0 - 68.0 - 0.5 && capsule[1] + capsule[3] <= 900.5,
+        "the capsule docks to the bottom: {capsule:?}"
+    );
+}
+
 #[test]
 fn top_bar_and_detail_chrome_respect_the_safe_area() {
     let env = TestEnv::new("safe-area");

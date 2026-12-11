@@ -56,7 +56,6 @@ pub(crate) struct UiState {
     /// Bottom system inset kept as scrollable content padding while the grid
     /// draws under the navigation bar.
     pub(crate) safe_bottom: Cell<f32>,
-    pub(crate) status: String,
     /// The one transient toast (leaf-ui `ToastState`, adapted in
     /// `toast.rs`): text toasts for copy feedback, kind-coded toasts for
     /// video double-tap feedback. The sequence counter lives in the
@@ -81,7 +80,6 @@ impl Default for UiState {
             chrome_height: Cell::new(0.0),
             safe_top: Cell::new(0.0),
             safe_bottom: Cell::new(0.0),
-            status: String::new(),
             toast: ToastState::new(),
             frame_stats: FrameStats::default(),
             now: 0.0,

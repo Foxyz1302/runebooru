@@ -441,8 +441,6 @@ impl Shell {
             || !self.grid.last_query.is_empty();
         if has_content {
             self.start_search(self.grid.last_query.clone());
-        } else {
-            self.set_status();
         }
     }
 
