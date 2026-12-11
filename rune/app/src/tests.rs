@@ -1286,6 +1286,60 @@ fn drag_fling_coasts_after_release() {
 }
 
 #[test]
+fn wheel_cancels_drag_momentum() {
+    let env = TestEnv::new("wheel-vs-fling");
+    let mut shell = env.shell_with_posts(60);
+    shell.grid.viewport_width = 1280.0;
+    shell.relayout();
+    shell.grid.drag.enabled.set(true);
+    let mut rt = rune::Runtime::new(shell, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+    rt.poll = Some(crate::app::poll);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    let key = rt
+        .state
+        .test_item_keys()
+        .into_iter()
+        .next()
+        .expect("a mounted tile key");
+    let (x, y) = rt.find(&key).expect("mounted tile centre");
+
+    rt.pointer_down(x, y);
+    for i in 1..=6 {
+        rt.pointer_move(x, y - i as f32 * 40.0);
+        rt.frame(1.0 / 60.0);
+    }
+    rt.pointer_up(x, y - 240.0);
+    frame(&mut rt, 2);
+    let at_wheel = rt.state.grid.offset.get();
+    assert!(at_wheel > 200.0, "the fling travelled: {at_wheel}");
+
+    // A real mouse notch against the coast: it must take over at once.
+    rt.wheel_event(rune::WheelEvent::new(0.0, 240.0).at(640.0, 400.0).notch(true));
+    frame(&mut rt, 30);
+    let after_wheel = rt.state.grid.offset.get();
+    frame(&mut rt, 40);
+    let settled = rt.state.grid.offset.get();
+    assert!(
+        settled <= at_wheel - 80.0,
+        "the wheel scrolls back against the momentum: {at_wheel} -> {settled}"
+    );
+    assert!(
+        (settled - after_wheel).abs() < 2.0,
+        "the momentum is gone once the wheel lands: {after_wheel} -> {settled}"
+    );
+
+    // With no momentum left, a notch takes the viewport's own ease again.
+    rt.wheel_event(rune::WheelEvent::new(0.0, -240.0).at(640.0, 400.0).notch(true));
+    frame(&mut rt, 40);
+    let eased = rt.state.grid.offset.get();
+    assert!(
+        eased > settled + 150.0,
+        "a plain notch still scrolls by its delta: {settled} -> {eased}"
+    );
+}
+
+#[test]
 fn hud_is_idle_when_disabled() {
     let env = TestEnv::new("hud-disabled");
     let mut shell = env.shell();

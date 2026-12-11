@@ -122,6 +122,15 @@ impl DragScroll {
         }
     }
 
+    pub fn cancel_momentum(&self) {
+        self.momentum.set(0.0);
+        self.velocity.set(0.0);
+    }
+
+    pub fn momentum_active(&self) -> bool {
+        self.momentum.get().abs() >= 30.0
+    }
+
     /// Advance momentum; returns a new scroll offset while coasting.
     pub fn tick(&self, now: f64, max_offset: f32) -> Option<f32> {
         let mut momentum = self.momentum.get();
