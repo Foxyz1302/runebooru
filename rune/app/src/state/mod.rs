@@ -32,8 +32,8 @@ use hud::FrameStats;
 
 use detail::DetailState;
 pub(crate) use detail::{
-    CopyMenuState, DetailFeedback, DigitRoll, SHEET_FROST_SETTLE_SECS, TagMenuState,
-    TimeLabelFormat, VideoState, format_time_pair, time_label_format,
+    CopyMenuState, DetailFeedback, DigitRoll, TagMenuState, TimeLabelFormat, VideoState,
+    format_time_pair, time_label_format,
 };
 use grid::GridState;
 pub(crate) use settings::AuthPhase;

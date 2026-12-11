@@ -2,7 +2,7 @@
 
 use leafbooru_core::models::{Post, Tag, TagKind};
 use rune::tok::{self, type_};
-use rune::{Curve, Easing, El, ScrollPos, ScrollSpec, Transition, Tx, col, el, row, text};
+use rune::{Curve, Drag, Easing, El, Phase, ScrollPos, ScrollSpec, Transition, Tx, col, el, row, text};
 
 use crate::state::Shell;
 use crate::util::format::{compact_duration, format_bytes};
@@ -16,10 +16,20 @@ use crate::view::controls::frost_blur;
 /// scale 2.4 instead of 7 / 9), but the added passes run at the deepest
 /// mip (region/16+ texels), i.e. fixed overhead over negligible texel
 /// work. Under reduced transparency the blur is skipped and the
-/// translucent fill draws alone. While the sheet's own scroll is moving
-/// the panel drops to σ0 (see `detail_sheet` and `Shell.detail.sheet_moving`):
-/// re-blurring per scroll frame measured +6-8 ms on the phone GPU.
+/// translucent fill draws alone. The σ20 blur applies whenever the
+/// global frosted-glass toggle is on, including while the sheet scrolls
+/// (owner preference, 2026-12-11): re-blurring per scroll frame measured
+/// ~34 ms plain vs 40-42 ms frosted on sheet scroll, and a σ→0-while-
+/// moving gate saved that ~6 ms at the cost of the frost visibly
+/// popping out and back on every scroll — the owner accepts the delta
+/// for consistent frost. The gate that did this is gone; the toggle
+/// (σ→0 everywhere) is the only off switch.
 const SHEET_BLUR_SIGMA: f32 = 20.0;
+
+/// Release speed (finger, pt/s) above which a sheet drag flings: the
+/// panel handler glides to `offset - velocity × SHEET_DRAG_FLING_SECS`.
+const SHEET_DRAG_MIN_FLING_VY: f32 = 60.0;
+const SHEET_DRAG_FLING_SECS: f32 = 0.22;
 const SHEET_FILL_ALPHA: f32 = 0.72;
 
 /// Presence travel for the sheet: it enters from this far below its rest
@@ -61,6 +71,65 @@ pub(crate) fn sheet_fact_columns(inner_width: f32) -> usize {
     }
 }
 
+/// Panel drag-to-scroll, the mouse/claimed half of sheet scrolling.
+///
+/// Why the panel needs this at all: Rune picks a press's target as the
+/// topmost element under the point that takes primary input. The panel
+/// itself took none, so a press on a gap, a text row or padding fell
+/// through the handlerless panel to the full-window scrim sibling below
+/// it — whose empty `on_drag` claimed the gesture (a swipe there did
+/// nothing, and even a tap closed the sheet). Only presses landing on
+/// chips (which carry `on_press`) scrolled, via Rune's native touch pan.
+/// Giving the panel an `on_drag` makes it a primary target everywhere
+/// inside the sheet, so no press starting in the panel can reach the
+/// scrim (or the pager behind it) again.
+///
+/// The two axis hints split the remaining cases by modality:
+/// - `.touch_drag_axis(true)` (panel drags horizontally on touch only):
+///   a vertical finger leaving touch slop on a gap/text start does NOT
+///   enter this handler — Rune pans the sheet's own scroll viewport
+///   natively instead (momentum, rubber-band and all), and this handler
+///   only hears the resulting cancelled `Up`, which it ignores below.
+///   A horizontal finger enters `Mode::Drag` here and scrolls nothing
+///   vertical, exactly as the scrim's empty drag behaved before.
+/// - `.claims_drag_axis(false)`: a primary press that began on a
+///   descendant (chip, source link) is claimed by the panel once travel
+///   leads vertically — past the claim threshold under mouse, at touch
+///   slop under a finger — cancelling the descendant press (no tap-push,
+///   no link activation) and handing the rest of the gesture here.
+///   Mouse drags never pan a Rune scroll viewport on their own, so
+///   claimed mouse drags (from chips and gaps alike) live or die by
+///   this handler; touch drags from chips also land here (the claiming
+///   element is the scroll viewport itself, so it wins over the pan),
+///   hence the release glide below approximating the native fling.
+///
+/// `Down` stashes the sheet offset in the drag scratch; `Move` tracks
+/// the finger 1:1 via instant scroll (an animated request would lag the
+/// drag, as in the grid's drag-to-scroll); a clean `Up` released at
+/// speed glides on by `velocity × SHEET_DRAG_FLING_SECS` (clamped by
+/// Rune). Taps never reach a `Move`, so a tap on a chip still pushes
+/// its search and a touch hold still opens the tag menu — claiming
+/// needs travel, and long-press needs stillness.
+fn sheet_drag_scroll(offset: &std::rc::Rc<std::cell::Cell<f32>>, drag: &mut Drag, tx: &mut Tx) {
+    match drag.phase {
+        Phase::Down => drag.data = offset.get(),
+        Phase::Move => {
+            let target = drag.data - drag.dy;
+            tx.scroll_to_instant("detail-sheet", 0.0, target);
+        }
+        Phase::Up => {
+            if drag.cancelled() {
+                return;
+            }
+            let vy = drag.velocity()[1];
+            if vy.abs() > SHEET_DRAG_MIN_FLING_VY {
+                let target = offset.get() - vy * SHEET_DRAG_FLING_SECS;
+                tx.scroll_to("detail-sheet", 0.0, target);
+            }
+        }
+    }
+}
+
 pub(crate) fn detail_sheet(
     shell: &Shell,
     theme: &tok::Theme,
@@ -74,16 +143,11 @@ pub(crate) fn detail_sheet(
     let height = sheet_height(content_height);
     let inner_width = (width - 32.0).max(1.0);
     let fact_cols = sheet_fact_columns(inner_width);
-    // Frost gate: while the sheet's own scroll is moving, the panel drops
-    // to σ0 (fill unchanged) — re-blurring the backdrop every scroll
-    // frame measured +6-8 ms on the phone GPU (owner, 2026-12-11), and
-    // the pyramid is cheap again once poll restores it at rest. The flag
-    // is set by the scroll callback below and cleared by poll's settle
-    // timer (`SHEET_FROST_SETTLE_SECS`).
-    let frost_on = shell.frosted_glass() && !shell.detail.sheet_moving.get();
+    // No scroll frost gate: σ20 applies whenever the frosted-glass
+    // toggle is on, even mid-scroll (see `SHEET_BLUR_SIGMA`).
+    let frost_on = shell.frosted_glass();
     let sheet_offset = std::rc::Rc::clone(&shell.detail.sheet_offset);
-    let sheet_moving = std::rc::Rc::clone(&shell.detail.sheet_moving);
-    let sheet_wake = shell.ui.waker.clone();
+    let sheet_drag_offset = std::rc::Rc::clone(&shell.detail.sheet_offset);
     let mut sheet = col()
         .key("detail-sheet")
         .absolute(safe_left + 12.0, safe_top + content_height - height - 12.0)
@@ -106,16 +170,17 @@ pub(crate) fn detail_sheet(
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
+        // Drag-to-scroll from ANY point in the panel (see below).
+        .on_drag(move |_s: &mut Shell, drag: &mut Drag, tx: &mut Tx| {
+            sheet_drag_scroll(&sheet_drag_offset, drag, tx)
+        })
+        .claims_drag_axis(false)
+        .touch_drag_axis(true)
         .on_scroll_offset(move |pos: ScrollPos| {
-            // No `&mut Shell`/`Tx` here: record the offset, raise the
-            // frost gate, and wake poll (which rebuilds at σ0 and owns
-            // the settle restore), mirroring the grid scroll callback.
+            // No `&mut Shell`/`Tx` here: record the offset for the drag
+            // handler's next `Down`, mirroring the grid scroll callback.
             if (pos.offset[1] - sheet_offset.get()).abs() > 0.01 {
                 sheet_offset.set(pos.offset[1]);
-                sheet_moving.set(true);
-                if let Some(wake) = &sheet_wake {
-                    wake();
-                }
             }
         })
         .child(
@@ -1196,13 +1261,14 @@ mod tests {
     }
 
     #[test]
-    fn sheet_frost_gates_while_sheet_scrolls_and_restores_at_rest() {
-        // Phone measurement (owner, 2026-12-11): sheet scroll costs
-        // +6-8 ms/frame frosted (σ20 pyramid re-blur per scroll frame).
-        // The panel drops to σ0 while its own scroll is moving and poll
-        // restores the blur after the settle window; the fill is unchanged
-        // either way.
-        let env = TestEnv::new("sheet-frost-gate");
+    fn sheet_frost_stays_on_while_sheet_scrolls() {
+        // Owner preference (2026-12-11): consistent frost over the
+        // ~6 ms a σ→0-while-moving gate saved (sheet scroll measured
+        // ~34 ms plain vs 40-42 ms frosted on the phone). The gate is
+        // gone: the panel keeps σ20 at every scroll offset while the
+        // frosted-glass toggle is on; the toggle-off σ0 path stays
+        // covered by `sheet_panel_is_frosted_sheet_scrim_stays_plain`.
+        let env = TestEnv::new("sheet-frost-scroll");
         let mut shell = env.shell_with_posts(20);
         shell.open_detail(0);
         shell.detail.sheet = true;
@@ -1219,8 +1285,6 @@ mod tests {
             super::SHEET_BLUR_SIGMA,
             "at rest the panel is frosted"
         );
-        assert!(!rt.state.detail.sheet_moving.get(), "not moving at rest");
-
         let sheet = presented(&rt, "detail-sheet");
         rt.wheel(
             sheet[0] + sheet[2] * 0.5,
@@ -1229,13 +1293,14 @@ mod tests {
         );
         frame(&mut rt, 3);
         assert!(
-            rt.state.detail.sheet_moving.get(),
-            "the wheel scroll sets the moving flag"
+            rt.state.detail.sheet_offset.get() > 1.0,
+            "the wheel scroll moved the sheet (offset {})",
+            rt.state.detail.sheet_offset.get()
         );
         assert_eq!(
             frost_info(&rt.elements(), "detail-sheet").backdrop_blur,
-            0.0,
-            "while the sheet scrolls the panel drops its backdrop blur"
+            super::SHEET_BLUR_SIGMA,
+            "while the sheet scrolls the panel keeps its backdrop blur"
         );
         let sheet_alpha = {
             let els = rt.elements();
@@ -1244,24 +1309,165 @@ mod tests {
         };
         assert!(
             (sheet_alpha - super::SHEET_FILL_ALPHA).abs() < 1e-4,
-            "the translucent fill is unchanged while gated: alpha {sheet_alpha}"
+            "the translucent fill is unchanged while scrolling: alpha {sheet_alpha}"
         );
 
-        // Poll's settle timer restores σ once the offset sits still.
-        for _ in 0..30 {
-            rt.frame(0.05);
-            if !rt.state.detail.sheet_moving.get() {
-                break;
-            }
-        }
-        assert!(
-            !rt.state.detail.sheet_moving.get(),
-            "the gate clears after the settle window"
-        );
+        // And it is still there once the scroll settles.
+        frame(&mut rt, 30);
         assert_eq!(
             frost_info(&rt.elements(), "detail-sheet").backdrop_blur,
             super::SHEET_BLUR_SIGMA,
-            "at rest the frosted panel is back"
+            "at rest the frosted panel is still frosted"
+        );
+    }
+
+
+    // ── Sheet scroll-from-anywhere (owner regression, 2026-12-11) ───────────
+    //
+    // A press on a handlerless part of the panel (gap, text, padding) used
+    // to fall through to the scrim sibling below: its empty `on_drag`
+    // claimed every swipe (nothing scrolled) and its `on_press` closed the
+    // sheet on a tap. Only chip starts scrolled. The panel now carries
+    // the drag handler (see `sheet_drag_scroll`); these pin every start.
+
+    fn sheet_gap_point(rt: &Runtime<Shell>) -> (f32, f32) {
+        // Inside the panel on no child: the right padding band.
+        let s = presented(rt, "detail-sheet");
+        (s[0] + s[2] - 6.0, s[1] + s[3] * 0.5)
+    }
+
+    fn sheet_text_point(rt: &Runtime<Shell>) -> (f32, f32) {
+        let f = presented(rt, "fact-score");
+        (f[0] + f[2] / 2.0, f[1] + f[3] / 2.0)
+    }
+
+    fn sheet_chip_point(rt: &Runtime<Shell>) -> (f32, f32) {
+        let c = presented(rt, "tag-chip-0");
+        (c[0] + c[2] / 2.0, c[1] + c[3] / 2.0)
+    }
+
+    fn touch_drag_sheet(
+        name: &str,
+        pick: &dyn Fn(&Runtime<Shell>) -> (f32, f32),
+    ) -> (TestEnv, Runtime<Shell>) {
+        let (env, mut rt) = sheet_runtime(name, 1280.0, 800.0);
+        rt.poll = Some(crate::app::poll);
+        let (x, y) = pick(&rt);
+        rt.touch(1, rune::TouchPhase::Started, x, y, 0.0);
+        rt.touch(1, rune::TouchPhase::Moved, x, y - 25.0, 0.05);
+        frame(&mut rt, 2);
+        rt.touch(1, rune::TouchPhase::Moved, x, y - 55.0, 0.10);
+        frame(&mut rt, 2);
+        (env, rt)
+    }
+
+    fn assert_sheet_drag_side_effects_free(rt: &Runtime<Shell>) {
+        assert_eq!(rt.state.query.text, "foo", "a sheet drag never searches");
+        assert_eq!(rt.state.search_stack.len(), 0, "a sheet drag never pushes");
+        assert!(rt.state.detail.sheet, "a sheet drag never closes the sheet");
+        assert_eq!(rt.state.detail.pager.page(), 0.0, "a sheet drag never pages");
+        assert_eq!(rt.state.detail.index, 0, "a sheet drag never changes the post");
+    }
+
+    #[test]
+    fn touch_drag_from_sheet_gap_and_text_scrolls_sheet() {
+        for (name, pick) in [
+            ("sheet-touch-gap", &sheet_gap_point as &dyn Fn(&Runtime<Shell>) -> (f32, f32)),
+            ("sheet-touch-text", &sheet_text_point),
+        ] {
+            let (_env, mut rt) = touch_drag_sheet(name, pick);
+            assert!(
+                rt.state.detail.sheet_offset.get() > 20.0,
+                "{name}: a finger drag from a handlerless start scrolls the sheet (offset {})",
+                rt.state.detail.sheet_offset.get()
+            );
+            assert_sheet_drag_side_effects_free(&rt);
+            let (x, y) = pick(&rt);
+            rt.touch(1, rune::TouchPhase::Ended, x, y - 55.0, 0.15);
+            frame(&mut rt, 10);
+            assert_sheet_drag_side_effects_free(&rt);
+        }
+    }
+
+    #[test]
+    fn touch_drag_from_chip_scrolls_sheet_without_tapping() {
+        let (_env, mut rt) = touch_drag_sheet("sheet-touch-chip", &sheet_chip_point);
+        assert!(
+            rt.state.detail.sheet_offset.get() > 20.0,
+            "a finger drag from a chip scrolls the sheet (offset {})",
+            rt.state.detail.sheet_offset.get()
+        );
+        assert_sheet_drag_side_effects_free(&rt);
+
+        let (x, y) = sheet_chip_point(&rt);
+        rt.touch(1, rune::TouchPhase::Ended, x, y - 55.0, 0.15);
+        frame(&mut rt, 10);
+        assert_sheet_drag_side_effects_free(&rt);
+    }
+
+    #[test]
+    fn mouse_drag_from_sheet_gap_and_chip_scrolls_without_tapping() {
+        for (name, pick) in [
+            ("sheet-mouse-gap", &sheet_gap_point as &dyn Fn(&Runtime<Shell>) -> (f32, f32)),
+            ("sheet-mouse-chip", &sheet_chip_point),
+        ] {
+            let (_env, mut rt) = sheet_runtime(name, 1280.0, 800.0);
+            rt.poll = Some(crate::app::poll);
+            let (x, y) = pick(&rt);
+            rt.pointer_down(x, y);
+            rt.pointer_move(x, y - 25.0);
+            frame(&mut rt, 2);
+            rt.pointer_move(x, y - 55.0);
+            frame(&mut rt, 2);
+            assert!(
+                rt.state.detail.sheet_offset.get() > 20.0,
+                "{name}: a mouse drag scrolls the sheet (offset {})",
+                rt.state.detail.sheet_offset.get()
+            );
+            assert_sheet_drag_side_effects_free(&rt);
+            rt.pointer_up(x, y - 55.0);
+            frame(&mut rt, 10);
+            assert_sheet_drag_side_effects_free(&rt);
+        }
+    }
+
+    #[test]
+    fn tap_inside_sheet_stays_open_tap_on_scrim_closes() {
+        // Handlerless starts inside the panel belong to the panel now:
+        // neither a touch tap nor a mouse tap there reaches the scrim.
+        for (name, touch) in [("sheet-tap-gap-touch", true), ("sheet-tap-text-mouse", false)] {
+            let (_env, mut rt) = sheet_runtime(name, 1280.0, 800.0);
+            rt.poll = Some(crate::app::poll);
+            let (x, y) = if touch {
+                sheet_gap_point(&rt)
+            } else {
+                sheet_text_point(&rt)
+            };
+            if touch {
+                rt.touch(1, rune::TouchPhase::Started, x, y, 0.0);
+                rt.touch(1, rune::TouchPhase::Ended, x, y, 0.05);
+            } else {
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+            }
+            frame(&mut rt, 5);
+            assert!(
+                rt.state.detail.sheet,
+                "{name}: a tap inside the panel must not close the sheet"
+            );
+            assert_eq!(rt.state.query.text, "foo", "{name}: no search from a gap tap");
+            assert_eq!(rt.state.search_stack.len(), 0);
+        }
+
+        // The scrim outside the panel still closes on tap.
+        let (_env, mut rt) = sheet_runtime("sheet-tap-scrim", 1280.0, 800.0);
+        rt.poll = Some(crate::app::poll);
+        rt.touch(1, rune::TouchPhase::Started, 640.0, 150.0, 0.0);
+        rt.touch(1, rune::TouchPhase::Ended, 640.0, 150.0, 0.05);
+        frame(&mut rt, 5);
+        assert!(
+            !rt.state.detail.sheet,
+            "a tap on the scrim outside the panel closes the sheet"
         );
     }
 }

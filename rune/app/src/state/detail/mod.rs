@@ -27,10 +27,6 @@ pub(crate) use video::VideoState;
 /// 1 is ones, then tens/hundreds/... — 8 places cover any real runtime.
 pub(crate) const TIME_ROLL_PLACES: usize = 8;
 
-/// How long the sheet's scroll offset must sit still (poll clock) before
-/// the frosted panel gets its backdrop blur back after a scroll.
-pub(crate) const SHEET_FROST_SETTLE_SECS: f64 = 0.15;
-
 /// One odometer digit cell of the video time label. `pos` is the column's
 /// continuous digit position (resting values are whole digits; a roll
 /// animates `from → target`, which may be -1 or 10 across a 9↔0 wrap —
@@ -268,22 +264,14 @@ pub(crate) struct DetailState {
     /// fullscreen). Reset with the video session.
     pub(crate) video_fullscreen: bool,
     pub(crate) sheet: bool,
-    /// The sheet's scroll viewport moved recently: the panel drops its
-    /// backdrop-blur (σ→0, fill unchanged) while this is set, because
-    /// re-blurring the dimmed media behind a scrolling sheet costs
-    /// several ms per frame on the phone GPU (owner measurement
-    /// 2026-12-11: sheet scroll 34 ms plain vs 40-42 frosted). Set from
-    /// the sheet's `on_scroll_offset`, cleared by poll after
-    /// [`SHEET_FROST_SETTLE_SECS`] of stillness. Shared cell: the scroll
-    /// callback has no `&mut Shell`.
-    pub(crate) sheet_moving: Rc<Cell<bool>>,
-    /// Last sheet scroll offset from `on_scroll_offset`, shared with poll's
-    /// settle tracking (the callback has no `&mut Shell`).
+    /// Last sheet scroll offset from `on_scroll_offset`, shared with the
+    /// panel's drag-to-scroll handler (its `Down` origin; the callback
+    /// has no `&mut Shell`). Updated on every offset change regardless
+    /// of what moved the viewport (wheel, native touch pan, drag).
+    /// There is no scroll frost gate: the panel keeps its σ20 blur at
+    /// every offset while the frosted-glass toggle is on (owner,
+    /// 2026-12-11 — consistent frost beats the ~6 ms scroll saving).
     pub(crate) sheet_offset: Rc<Cell<f32>>,
-    /// Poll-side settle tracking for the frost gate: the last sheet
-    /// offset poll saw and the poll time it last changed at.
-    pub(crate) sheet_last_offset: f32,
-    pub(crate) sheet_last_move_at: f64,
     /// The open copy menu, if any (see [`CopyMenuState`]).
     pub(crate) copy_menu: Option<CopyMenuState>,
     /// The open tag-chip menu, if any (see [`TagMenuState`]).
@@ -355,10 +343,7 @@ impl Default for DetailState {
             video_backgrounded: false,
             video_fullscreen: false,
             sheet: false,
-            sheet_moving: Rc::new(Cell::new(false)),
             sheet_offset: Rc::new(Cell::new(0.0)),
-            sheet_last_offset: 0.0,
-            sheet_last_move_at: 0.0,
             copy_menu: None,
             tag_menu: None,
             pager_handoff: false,

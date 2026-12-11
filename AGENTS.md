@@ -78,7 +78,7 @@ Source-only repo for now; no releases yet.
 
 ## Commands
 
-- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (431; +9 `leaf-pasteboard`, +4 `leaf-ui`; +1 core config test. Net −9 vs 440: sampled-ambiency tests deleted with the path, clone tests added. Core's `avif_media_decodes_for_ui_shells` fails pre-existing under the rune workspace's `default-features = false` core build, unrelated).
+- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (435; +9 `leaf-pasteboard`, +4 `leaf-ui`; clone merge netted −9 vs 440 before this batch. Core via `core/Cargo.toml`, its `avif_media_decodes_for_ui_shells` fails pre-existing under the rune workspace's `default-features = false` core build, unrelated).
 - Compiler cache: `kache` via `rustc-wrapper` in `~/.cargo/config.toml`
   (machine-global, wrapper line only — do not run `kache init`: no fish
   shims, daemon, or auto-delete wanted). Content-addressed store with
@@ -219,7 +219,22 @@ Source-only repo for now; no releases yet.
   `bottom_ui` (Settings: controls at bottom) the search capsule docks to the
   bottom and detail back/tags mirror to bottom-left/bottom-right. The tags
   sheet is a bottom sheet over a dim scrim: tap scrim closes it and sheet
-  drags never page/dismiss behind it. It slides up from 32 pt below with a
+  drags never page/dismiss behind it. The panel scrolls from ANY start
+  point inside it (gaps, text, chips): the panel itself carries
+  `.on_drag(sheet_drag_scroll).claims_drag_axis(false).touch_drag_axis(true)`
+  so it is the press target everywhere in the sheet — before that, a
+  press on handlerless panel area fell through to the scrim sibling
+  (whose empty drag claimed the swipe and whose tap closed the sheet;
+  only chip starts scrolled). Vertical touch from a gap/text start
+  keeps Rune's native viewport pan (the `touch_drag_axis(true)` other-
+  axis rule; the handler only hears the cancelled `Up` and ignores it);
+  mouse drags and claimed chip/link drags scroll through the handler
+  (instant tracking + release glide). Tap inside the panel never
+  closes; tap on the scrim outside it still does. Tests:
+  `touch_drag_from_sheet_gap_and_text_scrolls_sheet`,
+  `touch_drag_from_chip_scrolls_sheet_without_tapping`,
+  `mouse_drag_from_sheet_gap_and_chip_scrolls_without_tapping`,
+  `tap_inside_sheet_stays_open_tap_on_scrim_closes`. It slides up from 32 pt below with a
   fade on open and reverses on close (200/180 ms ease-out/in, presence-only —
   drag-to-close physics unchanged; reduced motion is fade-only). Scrim and
   panel mount as direct siblings under `detail-root` — never wrap them in an
@@ -433,11 +448,15 @@ Source-only repo for now; no releases yet.
   poll's `BAND_ANIM_SETTLE_SECS` (0.15 s) timer, and the frame pump
   stays off while paused. Test:
   `band_animation_pauses_on_fast_scroll_and_resumes_at_rest`. The tags
-  sheet drops its σ20 backdrop blur to σ0 while its own scroll moves
-  (`sheet_moving` cell + `on_scroll_offset` wake; poll restores it after
-  `SHEET_FROST_SETTLE_SECS`) — owner-measured frost delta on sheet
-  scroll was +6-8 ms/frame. Test:
-  `sheet_frost_gates_while_sheet_scrolls_and_restores_at_rest`.
+  sheet keeps its σ20 backdrop blur at every scroll offset — there is
+  NO scroll frost gate (removed 2026-12-11): a σ→0-while-moving gate
+  saved the owner-measured +6-8 ms/frame frost delta on sheet scroll
+  (~34 ms plain vs 40-42 ms frosted) at the cost of the frost visibly
+  popping out and back on every scroll, and the owner prefers
+  consistent frost over that saving. The frosted-glass toggle (σ→0
+  everywhere) is the only off switch. Test:
+  `sheet_frost_stays_on_while_sheet_scrolls` (toggle-off σ0 stays
+  covered by `sheet_panel_is_frosted_sheet_scrim_stays_plain`).
   Harness evidence (debug build, CPU only — not Adreno): 200-tag sheet
   (60 chips mounted, the existing cap) scroll frame ≈13.3 ms vs 5.9 ms
   with no tags, i.e. the chip tree's retained paint walk dominates;
@@ -791,9 +810,11 @@ Pending on-device checks, accumulated 2026-12-11:
   idle). Desktop/harness frame times are NOT Adreno evidence — the
   harness numbers below are debug-build CPU ratios only.
 - **Re-measure after the phone-perf gates (same scenarios)**: sheet
-  scroll fps (frost gate drops σ→0 while the sheet scrolls; expect the
-  frosted number to approach the plain one; the plain ~34 ms itself is
-  still unexplained — see the sheet bullet); grid fling with animated
+  scroll fps (the σ→0-while-scrolling frost gate was REMOVED
+  2026-12-11 — owner accepts consistent σ20 frost at the measured
+  40-42 ms over the plain ~34 ms rather than frost popping out during
+  scroll; the plain ~34 ms itself is still unexplained — see the
+  sheet bullet); grid fling with animated
   GIF/WebP tiles in the band (band transport pauses during fast scroll,
   resumes at rest); idle 10 s then first-swipe spike size (expect
   unchanged — no warmup shipped, see idle verdict below).
@@ -812,7 +833,8 @@ Pending on-device checks, accumulated 2026-12-11:
   confirm ADPF sessions opened at 120 Hz.
 - Frosted glass: capsule fps during grid fling (σ16 + vibrancy moving
   backdrop); detail chips first-gesture/swipe cost; sheet scroll cost at
-  σ20 (now gated during scroll — see re-measure above); video bar over
+  σ20 (ungated during scroll by owner preference — see re-measure
+  above); video bar over
   1080p60 portrait vs σ0; legibility over white/black art;
   reduced-transparency OS setting (fill-only look).
 - Search stack: Android system back pops (incl. origin-detail reopen for
