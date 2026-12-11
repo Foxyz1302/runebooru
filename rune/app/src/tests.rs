@@ -293,8 +293,11 @@ fn page_size_slider_index_and_model_setter_normalize() {
 
 #[test]
 fn the_shell_lays_out_a_grid_and_reports_the_fixture_source() {
+    // Isolated fixture shell: `Shell::new()` would read the developer's
+    // live config (whose page size need not be the default).
+    let env = TestEnv::new("shell-layout");
     let mut rt = rune::Runtime::new(
-        Shell::new(),
+        env.shell(),
         view,
         (1280.0, 800.0),
         rune::Env::new(true, 1.0),
@@ -421,6 +424,12 @@ fn wheel_over_sheet_scrolls_sheet() {
     let mut shell = env.shell_with_posts(20);
     shell.open_detail(0);
     shell.detail.sheet = true;
+    // Preset the detail size so the first frame already builds the wide
+    // sheet layout; a zero-size first frame would build the narrow
+    // single-column list and leave the scroll offset clamped to its
+    // taller content when the width lands a frame later.
+    shell.detail.width = 1280.0;
+    shell.detail.height = 400.0;
     let mut rt = rune::Runtime::new(shell, view, (1280.0, 400.0), rune::Env::new(true, 1.0));
     rt.poll = Some(crate::app::poll);
     frame(&mut rt, 3);

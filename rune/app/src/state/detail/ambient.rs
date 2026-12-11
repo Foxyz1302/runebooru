@@ -250,13 +250,15 @@ impl Shell {
             .detail
             .full_image
             .as_ref()
-            .filter(|(post, image)| *post == id && image.is_ready())
+            .filter(|(post, image)| {
+                *post == id && crate::detail::media::image_decoded_ok(image)
+            })
             .map(|(_, image)| image.clone())
             .or_else(|| {
                 self.detail
                     .images
                     .get(&id)
-                    .filter(|image| image.is_ready())
+                    .filter(|image| crate::detail::media::image_decoded_ok(image))
                     .cloned()
             });
         let image = ready?;
@@ -268,7 +270,13 @@ impl Shell {
         if let Some(Ok(path)) = self.detail.paths.get(&id)
             && let Some(cache) = self.grid.cache.clone()
         {
-            return Some(cache.file_scaled(path, AMBIENT_SIZE as f32 / scale, scale));
+            return Some(cache.file_scaled_with_limits(
+                path,
+                AMBIENT_SIZE as f32 / scale,
+                scale,
+                rune::ImageLimits::new()
+                    .with_max_source_side(crate::detail::media::DETAIL_SOURCE_SIDE_PX),
+            ));
         }
         None
     }

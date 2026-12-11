@@ -159,7 +159,10 @@ Source-only repo for now; no releases yet.
   `bottom_ui` (Settings: controls at bottom) the search capsule docks to the
   bottom and detail back/tags mirror to bottom-left/bottom-right. The tags
   sheet is a bottom sheet over a dim scrim: tap scrim closes it and sheet
-  drags never page/dismiss behind it. Mid/bottom chrome hugs the screen
+  drags never page/dismiss behind it. Sheet columns follow the sheet's
+  inner width (`sheet_column_counts`): facts 2/3/4 across and tags
+  single-list/2/3 column chunks at <640 / 640+ / 980+ pt (phone layout
+  unchanged). Mid/bottom chrome hugs the screen
   edges; only the top counter respects the titlebar trailing reserve.
   Desktop mouse movement reveals chrome over a playing video
   (movement-gated so the synthetic post-release hover refresh cannot).
@@ -176,7 +179,19 @@ Source-only repo for now; no releases yet.
   hidden, reduced motion) land instantly.
 - Loading UI in detail is unobtrusive: poster preview at the contained rect, a
   small bottom-left status chip (`bytes · %` for downloads) and a hairline
-  progress bar on the image's bottom edge — no centred dialog. The spinner
+  progress bar on the image's bottom edge — no centred dialog for loading.
+  States that need a tap get a centred affordance card instead, mounted
+  after the sheet in `detail_view` (`detail_media_overlay`) so it paints
+  and takes presses above the sheet/scrim, centred on the media bounds
+  intersected with the uncovered area: size-gated images (size + dimensions,
+  tap approves) and download/decode failures (error + retry through
+  `retry_detail_media`, which forgets the registry entry). While the sheet
+  covers the chip, loading duplicates as a small pill there. Decoded-ok
+  means `is_ready() && error().is_none()` (`image_decoded_ok`): Rune
+  settles decode errors as ready, and painting one is a blank quad. The
+  Display tier decodes with a 16384 px source-side budget
+  (`DETAIL_SOURCE_SIDE_PX`, output still capped by the scaled target) so
+  >8192 px panoramas downscale instead of failing. The spinner
   must be an *icon* leaf (ring + rotating arc, rune-kit pattern): Rune applies
   `LoopSpec` rotation only to icon leaves; text glyphs never turn. Detail
   downloads live in a model-side per-post registry (`DetailDownload`): Rune's

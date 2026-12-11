@@ -5,9 +5,11 @@ use leafbooru_core::models::PostId;
 use rune::tok::{self, type_};
 use rune::{El, Icon, Image, SurfaceFit, Tx, col, el, icon, row, text};
 
+use crate::detail::media::image_decoded_ok;
 use crate::detail::zoom::{Rect, Size};
 use crate::model::DownloadProgress;
 use crate::state::{Page, Shell, VideoState};
+use crate::view::controls::{icon_text, icons};
 
 static LOADER_RING: Icon = Icon {
     name: "detail-loader-ring",
@@ -19,6 +21,18 @@ static LOADER_ARC: Icon = Icon {
     name: "detail-loader-arc",
     view: 16.0,
     body: r#"<path d="M8 2A6 6 0 0 1 13.258 10.89" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none"/>"#,
+};
+
+static FAILED_ICON: Icon = Icon {
+    name: "detail-media-failed",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.8" fill="none"/><path d="M8 5v3.6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none"/><circle cx="8" cy="11.3" r="1" fill="currentColor"/>"#,
+};
+
+static DOWNLOAD_ICON: Icon = Icon {
+    name: "detail-media-download",
+    view: 16.0,
+    body: r#"<path d="M8 2v7M5 6.2 8 9.2l3-3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M2.8 11.4v2.4h10.4v-2.4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none"/>"#,
 };
 
 fn loading_spinner(color: rune::Color) -> El {
@@ -75,9 +89,20 @@ pub(crate) fn detail_spinner_visible(shell: &Shell) -> bool {
     if shell.large_image_gated(&post) {
         return false;
     }
+    // A settled decode error (`is_ready` is true, `error()` is set) is a
+    // terminal state the affordance explains; spinning on it would pump
+    // frames forever over a blank quad.
+    if shell
+        .detail
+        .images
+        .get(&post.id)
+        .is_some_and(|image| image.error().is_some())
+    {
+        return false;
+    }
     if let Some((id, image)) = &shell.detail.full_image
         && *id == post.id
-        && image.is_ready()
+        && image_decoded_ok(image)
     {
         return false;
     }
@@ -85,7 +110,7 @@ pub(crate) fn detail_spinner_visible(shell: &Shell) -> bool {
         .detail
         .images
         .get(&post.id)
-        .is_some_and(|image| image.is_ready())
+        .is_some_and(image_decoded_ok)
 }
 
 pub(crate) fn animated_image_visible(shell: &Shell) -> bool {
@@ -160,17 +185,11 @@ pub(crate) fn detail_media(shell: &Shell, theme: &tok::Theme, post: &Post) -> El
 }
 
 fn detail_media_content(shell: &Shell, theme: &tok::Theme, post: &Post) -> El {
-    if let Some(Err(error)) = shell.detail.paths.get(&post.id) {
-        return col()
-            .size(420.0, 160.0)
-            .center()
-            .gap(8.0)
-            .child(text("media failed").font(type_::TITLE).color(theme.text))
-            .child(
-                text(error.clone())
-                    .font(type_::BODY)
-                    .color(theme.text_secondary),
-            );
+    if let Some(Err(_)) = shell.detail.paths.get(&post.id) {
+        // The failure explanation + retry live in the above-sheet
+        // affordance (`detail_media_overlay`); the media slot itself only
+        // keeps the poster preview behind it.
+        return poster_slot(shell, post);
     }
     if post.is_video() {
         if let Some((id, session)) = &shell.detail.video
@@ -215,14 +234,25 @@ fn detail_media_content(shell: &Shell, theme: &tok::Theme, post: &Post) -> El {
     let bounds = shell.detail.zoom.image_bounds();
     if let Some((id, image)) = &shell.detail.full_image
         && *id == post.id
-        && image.is_ready()
+        && image_decoded_ok(image)
     {
         return detail_image_el(shell, post.id, bounds, image);
     }
     if let Some(image) = shell.detail.images.get(&post.id)
-        && image.is_ready()
+        && image_decoded_ok(image)
     {
         return detail_image_el(shell, post.id, bounds, image);
+    }
+    if shell
+        .detail
+        .images
+        .get(&post.id)
+        .is_some_and(|image| image.error().is_some())
+    {
+        // Primary decode settled with an error: painting the failed handle
+        // would be an empty quad (the old silent-blank bug). Poster only;
+        // the affordance carries the message and retry.
+        return poster_slot(shell, post);
     }
     let progress = shell
         .model()
@@ -280,6 +310,31 @@ pub(crate) fn detail_preview(shell: &Shell, post: &Post) -> Option<Image> {
     Some(cache.file_scaled(path, shell.grid.spec.tile_width, shell.ui.scale.get()))
 }
 
+fn preview_el(shell: &Shell, post: &Post, bounds: Rect) -> Option<El> {
+    let preview = detail_preview(shell, post)?;
+    Some(
+        el().absolute(bounds.x, bounds.y)
+            .size(bounds.width, bounds.height)
+            .transition(rune::Transition::none())
+            .pixels_fit(preview.pixels(), SurfaceFit::Fill),
+    )
+}
+
+/// Poster-only slot for failed states: whatever preview exists behind the
+/// affordance card, nothing else (no chip duplicating its message).
+fn poster_slot(shell: &Shell, post: &Post) -> El {
+    let bounds = shell.detail.zoom.image_bounds();
+    let mut slot = col()
+        .key(format!("detail-poster-{}", post.id))
+        .w_full()
+        .h_full()
+        .center();
+    if let Some(preview) = preview_el(shell, post, bounds) {
+        slot = slot.child(preview);
+    }
+    slot
+}
+
 pub(crate) fn loading_slot(
     shell: &Shell,
     theme: &tok::Theme,
@@ -294,13 +349,8 @@ pub(crate) fn loading_slot(
         .h_full()
         .justify_center()
         .items_center();
-    if let Some(preview) = detail_preview(shell, post) {
-        view = view.child(
-            el().absolute(bounds.x, bounds.y)
-                .size(bounds.width, bounds.height)
-                .transition(rune::Transition::none())
-                .pixels_fit(preview.pixels(), SurfaceFit::Fill),
-        );
+    if let Some(preview) = preview_el(shell, post, bounds) {
+        view = view.child(preview);
     }
     let fraction = progress
         .and_then(|progress| progress.total)
@@ -316,55 +366,36 @@ pub(crate) fn loading_slot(
     // Unobtrusive loading UI: a small status chip at the image's bottom-left
     // and (for downloads) a hairline progress bar along the image's bottom
     // edge, instead of a centered dialog over the poster. A size-gated
-    // large image replaces the spinner with a tap-to-load chip.
-    let chip_text = if gated {
-        match post.file_size {
-            Some(size) => format!(
-                "large · {} — tap to load",
-                crate::util::format::format_bytes(size)
-            ),
-            None => "large image — tap to load".to_owned(),
-        }
-    } else {
-        match (fraction, progress) {
+    // large image is not "loading": it gets the centred affordance card
+    // (`detail_media_overlay`), so this slot paints the poster only.
+    if !gated {
+        let chip_text = match (fraction, progress) {
             (Some(fraction), Some(progress)) => format!(
                 "{} · {:.0}%",
                 crate::util::format::format_bytes(progress.done),
                 fraction * 100.0
             ),
             _ => label.to_owned(),
+        };
+        let mut chip = row()
+            .gap(8.0)
+            .items_center()
+            .px(10.0)
+            .py(6.0)
+            .radius(8.0)
+            .fill(theme.card.alpha(0.88));
+        if show_loader {
+            chip = chip.child(loading_spinner(theme.text_secondary));
         }
-    };
-    let mut chip = row()
-        .gap(8.0)
-        .items_center()
-        .px(10.0)
-        .py(6.0)
-        .radius(8.0)
-        .fill(theme.card.alpha(0.88));
-    if gated {
-        let post_id = post.id;
-        chip = chip
-            .key("detail-large-load")
-            .role("button")
-            .label("Load large image")
-            .on_press(move |s: &mut Shell, tx: &mut Tx| {
-                s.approve_large_image(post_id);
-                s.ensure_detail_media();
-                tx.request_poll();
-            });
+        chip = chip.child(
+            text(chip_text)
+                .font(type_::LABEL)
+                .color(theme.text_secondary),
+        );
+        view = view.child(
+            chip.absolute(bounds.x + 12.0, bounds.y + bounds.height - 44.0),
+        );
     }
-    if show_loader {
-        chip = chip.child(loading_spinner(theme.text_secondary));
-    }
-    chip = chip.child(
-        text(chip_text)
-            .font(type_::LABEL)
-            .color(theme.text_secondary),
-    );
-    view = view.child(
-        chip.absolute(bounds.x + 12.0, bounds.y + bounds.height - 44.0),
-    );
     if let Some(fraction) = fraction {
         view = view.child(
             el().absolute(bounds.x, bounds.y + bounds.height - 4.0)
@@ -382,6 +413,309 @@ pub(crate) fn loading_slot(
         );
     }
     view
+}
+
+/// What the centred media affordance (if any) must offer for `post`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MediaAffordanceKind {
+    /// Over the size gate: tap to approve the download.
+    Gated,
+    /// Download or decode failed: tap to retry through the registry path
+    /// (video retries reopen the session instead).
+    Failed,
+    /// Still loading, but the sheet covers the bottom-left chip: duplicate
+    /// a small pill above the sheet so progress stays discoverable.
+    Loading,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct MediaAffordance {
+    pub(crate) kind: MediaAffordanceKind,
+    pub(crate) title: String,
+    pub(crate) body: String,
+    /// Button caption, `None` for the passive loading pill.
+    pub(crate) action: Option<String>,
+}
+
+fn loading_label(shell: &Shell, post: &Post) -> String {
+    if let Some(progress) = shell.model().and_then(|model| model.detail_progress(post.id)) {
+        return match progress.total {
+            Some(total) if total > 0 => {
+                format!("loading · {}%", progress.done.saturating_mul(100) / total)
+            }
+            _ => format!("loading · {} KiB", progress.done / 1024),
+        };
+    }
+    if shell
+        .detail
+        .paths
+        .get(&post.id)
+        .is_some_and(|path| path.is_ok())
+    {
+        "decoding…".to_owned()
+    } else {
+        "loading…".to_owned()
+    }
+}
+
+/// Classify the current post's media state into the affordance it needs.
+/// `None` means the media slot itself is sufficient (ready, or the normal
+/// loading poster + chip with no sheet covering it). This is content
+/// state, not chrome: it renders regardless of chrome visibility and
+/// above the sheet, so a state that needs a tap is never stranded under
+/// the scrim or hidden with auto-hidden chrome.
+pub(crate) fn media_affordance(shell: &Shell, post: &Post) -> Option<MediaAffordance> {
+    if shell.page != Page::Detail {
+        return None;
+    }
+    if post.is_video() {
+        // The chrome retry chip owns this state while it is visible; the
+        // centred card only steps in when the sheet covers it or the
+        // user hid the chrome.
+        if let VideoState::Failed { message } = &shell.detail.video_state
+            && shell
+                .detail
+                .video_request
+                .is_none_or(|(id, _)| id == post.id)
+            && (shell.detail.sheet || !shell.detail.chrome_visible)
+        {
+            return Some(MediaAffordance {
+                kind: MediaAffordanceKind::Failed,
+                title: "video failed to load".to_owned(),
+                body: shell
+                    .detail
+                    .video_error
+                    .clone()
+                    .unwrap_or_else(|| message.clone()),
+                action: Some("retry".to_owned()),
+            });
+        }
+        if shell.detail.sheet && detail_spinner_visible(shell) {
+            let body = match &shell.detail.video_state {
+                VideoState::Playing if shell.detail.buffering => "buffering…".to_owned(),
+                _ if shell.detail.video.is_some() => "buffering…".to_owned(),
+                _ => "loading video…".to_owned(),
+            };
+            return Some(MediaAffordance {
+                kind: MediaAffordanceKind::Loading,
+                title: body.clone(),
+                body,
+                action: None,
+            });
+        }
+        return None;
+    }
+    let primary = shell.detail.images.get(&post.id);
+    let decoded = primary.is_some_and(image_decoded_ok)
+        || matches!(&shell.detail.full_image, Some((id, image)) if *id == post.id && image_decoded_ok(image));
+    if decoded {
+        return None;
+    }
+    if let Some(Err(error)) = shell.detail.paths.get(&post.id) {
+        return Some(MediaAffordance {
+            kind: MediaAffordanceKind::Failed,
+            title: "failed to load".to_owned(),
+            body: error.clone(),
+            action: Some("retry".to_owned()),
+        });
+    }
+    if let Some(error) = primary.and_then(|image| image.error()) {
+        return Some(MediaAffordance {
+            kind: MediaAffordanceKind::Failed,
+            title: "couldn't decode this image".to_owned(),
+            body: error.to_string(),
+            action: Some("retry".to_owned()),
+        });
+    }
+    if shell.large_image_gated(post) {
+        let size = post
+            .file_size
+            .map(|size| crate::util::format::format_bytes(size));
+        return Some(MediaAffordance {
+            kind: MediaAffordanceKind::Gated,
+            title: "large image".to_owned(),
+            body: match size {
+                Some(size) => format!("{size} · {} × {}", post.width, post.height),
+                None => format!("{} × {}", post.width, post.height),
+            },
+            action: Some("load image".to_owned()),
+        });
+    }
+    if shell.detail.sheet {
+        let body = loading_label(shell, post);
+        return Some(MediaAffordance {
+            kind: MediaAffordanceKind::Loading,
+            title: body.clone(),
+            body,
+            action: None,
+        });
+    }
+    None
+}
+
+/// Centred affordance card for gated/failed media (and a loading pill
+/// while the sheet covers the chip), rendered in `detail_view` *after*
+/// the sheet so it paints and takes presses above the sheet and its
+/// scrim. Centred on the media bounds intersected with the area the
+/// sheet does not cover.
+pub(crate) fn detail_media_overlay(
+    shell: &Shell,
+    theme: &tok::Theme,
+    safe: [f32; 4],
+) -> Option<El> {
+    // While a swipe-dismiss is displacing the media, the static card
+    // would float over the sliding-out page; hide it like the
+    // neighbours (it returns if the dismiss springs back).
+    if shell.detail.dismiss.phase() != crate::detail::dismiss::DismissPhase::Idle
+        && shell.detail.dismiss.offset().abs() > 0.5
+    {
+        return None;
+    }
+    let post = shell.model()?.post_at(shell.detail.index)?;
+    let affordance = media_affordance(shell, &post)?;
+    let [safe_top, safe_right, safe_bottom, safe_left] = safe;
+    let content_width = (shell.detail.width - safe_left - safe_right).max(1.0);
+    let content_height = (shell.detail.height - safe_top - safe_bottom).max(1.0);
+    let visible_bottom = if shell.detail.sheet {
+        safe_top + content_height - crate::view::detail::sheet::sheet_height(content_height) - 12.0
+    } else {
+        safe_top + content_height
+    };
+    let (vx, vy, vw, vh) = (
+        safe_left,
+        safe_top,
+        content_width,
+        (visible_bottom - safe_top).max(1.0),
+    );
+    let bounds = shell.detail.zoom.image_bounds();
+    let (ox, oy) = (bounds.x.max(vx), bounds.y.max(vy));
+    let (ox2, oy2) = (
+        (bounds.x + bounds.width).min(vx + vw),
+        (bounds.y + bounds.height).min(vy + vh),
+    );
+    let (cx, cy) = if ox2 - ox >= 120.0 && oy2 - oy >= 48.0 {
+        ((ox + ox2) / 2.0, (oy + oy2) / 2.0)
+    } else {
+        (vx + vw / 2.0, vy + vh / 2.0)
+    };
+    let post_id = post.id;
+    let is_video = post.is_video();
+    let (card_w, card_h) = match affordance.kind {
+        MediaAffordanceKind::Loading => (240.0f32.min(vw - 16.0).max(160.0), 44.0),
+        MediaAffordanceKind::Gated => ((vw - 32.0).clamp(180.0, 340.0), 128.0),
+        MediaAffordanceKind::Failed => ((vw - 32.0).clamp(180.0, 340.0), 152.0),
+    };
+    let x = (cx - card_w / 2.0).clamp(vx + 8.0, (vx + vw - card_w - 8.0).max(vx + 8.0));
+    let y = (cy - card_h / 2.0).clamp(vy + 8.0, (vy + vh - card_h - 8.0).max(vy + 8.0));
+    if affordance.kind == MediaAffordanceKind::Loading {
+        return Some(
+            el().key("detail-media-affordance")
+                .role("group")
+                .label(affordance.body.clone())
+                .absolute(x, y)
+                .size(card_w, card_h)
+                .center()
+                .radius(10.0)
+                .fill(theme.card.alpha(0.92))
+                .shadow(0.0, 8.0, rune::Color::BLACK.alpha(0.3))
+                .child(
+                    row()
+                        .gap(8.0)
+                        .items_center()
+                        .child(loading_spinner(theme.text_secondary))
+                        .child(
+                            text(affordance.body.clone())
+                                .font(type_::LABEL)
+                                .color(theme.text_secondary),
+                        ),
+                ),
+        );
+    }
+    let (icon_el, button_key, button_label) = match affordance.kind {
+        MediaAffordanceKind::Gated => (
+            icon(&DOWNLOAD_ICON, 18.0).color(theme.text_secondary),
+            "detail-large-load",
+            "Load large image",
+        ),
+        _ => (
+            icon(&FAILED_ICON, 18.0).color(theme.text_secondary),
+            "detail-media-retry",
+            "Retry loading media",
+        ),
+    };
+    let action = affordance.action.clone().unwrap_or_default();
+    let gated = affordance.kind == MediaAffordanceKind::Gated;
+    let button_icon = if gated {
+        icon(&DOWNLOAD_ICON, 15.0).color(theme.bg)
+    } else {
+        icon_text(icons::REFRESH_CCW, 15.0, theme.bg)
+    };
+    let button = el().key(button_key)
+        .role("button")
+        .label(button_label)
+        .focusable(true)
+        .h(34.0)
+        .px(14.0)
+        .center()
+        .radius(9.0)
+        .fill(tok::accent(0, true))
+        .cursor(rune::Cursor::Pointer)
+        .on_press(move |s: &mut Shell, tx: &mut Tx| {
+            if is_video {
+                s.retry_video();
+            } else if gated {
+                s.approve_large_image(post_id);
+                s.ensure_detail_media();
+            } else {
+                s.retry_detail_media();
+            }
+            tx.request_poll();
+        })
+        .child(
+            row()
+                .gap(6.0)
+                .items_center()
+                .child(button_icon)
+                .child(
+                    text(action)
+                        .font(type_::LABEL)
+                        .color(theme.bg)
+                        .a11y_hidden(),
+                ),
+        );
+    Some(
+        col().key("detail-media-affordance")
+            .role("group")
+            .label(format!("{} {}", affordance.title, affordance.body))
+            .absolute(x, y)
+            .size(card_w, card_h)
+            .padding(14.0)
+            .gap(8.0)
+            .items_center()
+            .justify_center()
+            .radius(14.0)
+            .fill(theme.card.alpha(0.95))
+            .border(1.0, theme.card_border)
+            .shadow(0.0, 10.0, rune::Color::BLACK.alpha(0.35))
+            .child(
+                row()
+                    .gap(8.0)
+                    .items_center()
+                    .child(icon_el)
+                    .child(
+                        text(affordance.title.clone())
+                            .font(type_::TITLE)
+                            .color(theme.text),
+                    ),
+            )
+            .child(
+                text(affordance.body.clone())
+                    .font(type_::LABEL)
+                    .color(theme.text_secondary)
+                    .truncate(),
+            )
+            .child(button),
+    )
 }
 
 pub(crate) fn detail_neighbor(shell: &Shell, theme: &tok::Theme, post: &Post) -> El {
@@ -776,6 +1110,249 @@ mod tests {
         assert!(animated_image_visible(&shell), "the detail gif is playing");
         solid_detail_image(&mut shell, 0, [90, 120, 60, 255]);
         assert!(!animated_image_visible(&shell), "a static image needs no pump");
+    }
+
+    fn press_centre(rt: &mut rune::Runtime<Shell>, key: &str) {
+        let (rect, _) = rt.presented(key).unwrap_or_else(|| panic!("{key} is mounted"));
+        let (x, y) = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    fn affordance_above_sheet(rt: &rune::Runtime<Shell>, key: &str) -> [f32; 4] {
+        let (rect, _) = rt.presented(key).unwrap_or_else(|| panic!("{key} is mounted"));
+        let (sheet, _) = rt
+            .presented("detail-sheet")
+            .expect("the sheet is mounted");
+        let cy = rect[1] + rect[3] / 2.0;
+        assert!(
+            cy < sheet[1],
+            "{key} centre {cy} is above the sheet top {}: {rect:?} vs {sheet:?}",
+            sheet[1]
+        );
+        let hit = rt
+            .element_at_with(
+                rect[0] + rect[2] / 2.0,
+                rect[1] + rect[3] / 2.0,
+                rune::Pick::new().interactive(true),
+            )
+            .expect("something interactive is hit at the affordance centre");
+        assert_eq!(
+            hit.key(),
+            Some(key),
+            "the affordance, not the sheet scrim, takes the press at its centre"
+        );
+        rect
+    }
+
+    /// First fixture post restated as the owner's 10000×2813, >20 MiB PNG.
+    fn large_shell(name: &str) -> (TestEnv, Shell) {
+        use leafbooru_core::BooruSource as _;
+        use leafbooru_core::fixtures::FixtureSource;
+        use leafbooru_core::models::SearchQuery;
+
+        let env = TestEnv::new(name);
+        let mut shell = env.shell();
+        let mut page = FixtureSource::new(3)
+            .search(&SearchQuery::new("").with_limit(3))
+            .expect("fixture page");
+        page.posts[0].file_size = Some(30 * 1024 * 1024);
+        page.posts[0].width = 10_000;
+        page.posts[0].height = 2813;
+        let model = shell.model().expect("fixture model").clone();
+        let generation = model.begin_search("");
+        model.apply_page(generation, String::new(), page);
+        shell.adopt_posts();
+        (env, shell)
+    }
+
+    #[test]
+    fn gated_large_image_gets_a_centred_button_above_the_open_sheet() {
+        let (_env, mut shell) = large_shell("affordance-gated");
+        shell.open_detail(0);
+        shell.detail.sheet = true;
+        shell.detail.width = 1280.0;
+        shell.detail.height = 800.0;
+        let post = shell
+            .model()
+            .and_then(|model| model.post_at(0))
+            .expect("post");
+        let affordance = media_affordance(&shell, &post).expect("gated affordance");
+        assert_eq!(affordance.kind, MediaAffordanceKind::Gated);
+        assert_eq!(affordance.action.as_deref(), Some("load image"));
+        assert!(
+            affordance.body.contains("10000 × 2813"),
+            "the gated card names the dimensions: {}",
+            affordance.body
+        );
+
+        let mut rt = run(shell, 1280.0, 800.0);
+        assert!(rt.find("detail-media-affordance").is_some());
+        affordance_above_sheet(&rt, "detail-large-load");
+
+        press_centre(&mut rt, "detail-large-load");
+        let id = rt
+            .state
+            .model()
+            .and_then(|model| model.post_at(0))
+            .expect("post")
+            .id;
+        assert!(
+            rt.state.detail.large_approved.contains(&id),
+            "the centred button approves the gate"
+        );
+        assert!(
+            rt.state.detail.requests.contains_key(&id),
+            "approval starts the download request"
+        );
+    }
+
+    #[test]
+    fn failed_download_gets_a_retry_above_the_open_sheet() {
+        let env = TestEnv::new("affordance-failed-download");
+        let mut shell = env.shell_with_posts(2);
+        shell.open_detail(0);
+        shell.detail.sheet = true;
+        shell.detail.width = 1280.0;
+        shell.detail.height = 800.0;
+        let post = shell
+            .model()
+            .and_then(|model| model.post_at(0))
+            .expect("post");
+        shell.store_detail_path(post.id, Err("network down".to_owned()));
+        let affordance = media_affordance(&shell, &post).expect("failed affordance");
+        assert_eq!(affordance.kind, MediaAffordanceKind::Failed);
+        assert_eq!(affordance.body, "network down");
+
+        let model = shell.model().expect("model").clone();
+        let starts_before = model.detail_download_starts(post.id);
+        let mut rt = run(shell, 1280.0, 800.0);
+        affordance_above_sheet(&rt, "detail-media-retry");
+
+        press_centre(&mut rt, "detail-media-retry");
+        assert!(
+            !matches!(rt.state.detail.paths.get(&post.id), Some(Err(_))),
+            "retry drops the failed path: {:?}",
+            rt.state.detail.paths.get(&post.id)
+        );
+        assert!(
+            rt.state.detail.requests.contains_key(&post.id),
+            "retry re-requests the media"
+        );
+        assert!(
+            model.detail_download_starts(post.id) > starts_before,
+            "retry starts a fresh registry download ({} -> {})",
+            starts_before,
+            model.detail_download_starts(post.id)
+        );
+    }
+
+    #[test]
+    fn failed_decode_is_not_painted_as_a_blank_ready_image() {
+        let env = TestEnv::new("affordance-failed-decode");
+        let mut shell = env.shell_with_posts(2);
+        shell.open_detail(0);
+        shell.detail.sheet = true;
+        shell.detail.width = 1280.0;
+        shell.detail.height = 800.0;
+        let post = shell
+            .model()
+            .and_then(|model| model.post_at(0))
+            .expect("post");
+        let cache = shell.grid.cache.clone().expect("image cache");
+        let broken = cache.load(b"definitely not an image".to_vec());
+        assert!(broken.wait().is_err(), "the fixture bytes cannot decode");
+        assert!(broken.is_ready(), "a decode error still settles the handle");
+        shell.store_detail_image(post.id, broken);
+
+        assert!(
+            !detail_spinner_visible(&shell),
+            "a terminal decode error does not spin"
+        );
+        let affordance = media_affordance(&shell, &post).expect("decode affordance");
+        assert_eq!(affordance.kind, MediaAffordanceKind::Failed);
+        assert_eq!(affordance.title, "couldn't decode this image");
+        assert!(!affordance.body.is_empty(), "the decode error explains itself");
+
+        let rt = run(shell, 1280.0, 800.0);
+        assert!(
+            rt.find(&format!("detail-image-{}", post.id)).is_none(),
+            "the failed handle is not painted as a ready image"
+        );
+        assert!(
+            rt.find(&format!("detail-poster-{}", post.id)).is_some(),
+            "the poster slot stands behind the affordance"
+        );
+        affordance_above_sheet(&rt, "detail-media-retry");
+    }
+
+    #[test]
+    fn loading_only_duplicates_the_pill_when_the_sheet_covers_the_chip() {
+        let env = TestEnv::new("affordance-loading");
+        let mut shell = env.shell_with_posts(2);
+        shell.open_detail(0);
+        let post = shell
+            .model()
+            .and_then(|model| model.post_at(0))
+            .expect("post");
+        assert!(
+            media_affordance(&shell, &post).is_none(),
+            "sheet closed: the normal bottom-left chip suffices"
+        );
+        shell.detail.sheet = true;
+        let affordance = media_affordance(&shell, &post).expect("loading pill over the sheet");
+        assert_eq!(affordance.kind, MediaAffordanceKind::Loading);
+        assert!(affordance.action.is_none());
+
+        solid_detail_image(&mut shell, 0, [90, 120, 60, 255]);
+        assert!(
+            media_affordance(&shell, &post).is_none(),
+            "a ready image needs no affordance even with the sheet open"
+        );
+    }
+
+    #[test]
+    fn video_failure_affordance_only_when_the_chrome_chip_is_covered() {
+        let env = TestEnv::new("affordance-video-failed");
+        let mut shell = env.shell_with_posts(20);
+        let (index, id) = {
+            let tiles = shell.grid.tiles.borrow();
+            tiles
+                .iter()
+                .enumerate()
+                .find(|(_, tile)| tile.video)
+                .map(|(index, tile)| (index, tile.id))
+                .expect("fixture video")
+        };
+        shell.page = Page::Detail;
+        shell.detail.index = index;
+        shell.detail.pager.set_count(shell.post_count());
+        shell.detail.video_state = VideoState::Failed {
+            message: "video playback failed".to_owned(),
+        };
+        shell.detail.video_request = Some((id, 8));
+        let post = shell
+            .model()
+            .and_then(|model| model.post_at(index))
+            .expect("video post");
+
+        shell.detail.chrome_visible = true;
+        assert!(
+            media_affordance(&shell, &post).is_none(),
+            "the visible chrome retry chip owns the failure"
+        );
+        shell.detail.sheet = true;
+        let affordance = media_affordance(&shell, &post).expect("sheet-covered retry");
+        assert_eq!(affordance.kind, MediaAffordanceKind::Failed);
+        shell.detail.sheet = false;
+        shell.detail.chrome_visible = false;
+        assert_eq!(
+            media_affordance(&shell, &post).expect("chrome-hidden retry").kind,
+            MediaAffordanceKind::Failed
+        );
     }
 
     #[test]

@@ -314,6 +314,41 @@ impl Shell {
         self.detail.large_approved.insert(id);
     }
 
+    /// Explicit retry from the failed-media affordance: drop the failed
+    /// path/decode and the registry entry so `ensure_detail_media` starts a
+    /// fresh download (the registry itself replays a finished `Ok` entry,
+    /// which is exactly what a decode retry must not reuse), then request
+    /// again. Tapping retry on a gated-size post also approves it.
+    pub(crate) fn retry_detail_media(&mut self) {
+        let Some(post) = self
+            .model()
+            .and_then(|model| model.post_at(self.detail.index))
+        else {
+            return;
+        };
+        let id = post.id;
+        if post.is_video() {
+            self.retry_video();
+            return;
+        }
+        self.detail.large_approved.insert(id);
+        self.detail.paths.remove(&id);
+        self.detail.path_order.retain(|queued| *queued != id);
+        self.detail.images.remove(&id);
+        self.detail.image_order.retain(|queued| *queued != id);
+        if matches!(&self.detail.full_image, Some((full_id, _)) if *full_id == id) {
+            self.detail.full_image = None;
+            self.detail.full_ready_seen = false;
+        }
+        self.detail.image_ready_seen = false;
+        self.detail.requests.remove(&id);
+        if let Some(model) = self.model().cloned() {
+            model.forget_detail_download(id);
+            model.retain_detail_progress(|keep| keep != id);
+        }
+        self.ensure_detail_media();
+    }
+
     /// Start (or join) the registry download for `id` on its own worker
     /// thread, without a `Latest` waiter. The worker always runs to
     /// completion into the registry entry; a later visit submits a cheap
@@ -430,14 +465,33 @@ impl Shell {
         }
         if let Some(Ok(path)) = self.detail.paths.get(&id).cloned() {
             if !path.as_os_str().is_empty()
-                && !self.detail.images.contains_key(&id)
                 && let Some(cache) = self.grid.cache.clone()
             {
                 let animated = self.detail_post_animated(id);
                 let tier = detail_tier(animated, self.detail.zoom.wants_full_res());
-                let image = detail_image(&cache, &path, self.ui.scale.get(), animated, tier);
-                self.store_detail_image(id, image);
-                self.update_zoom_bounds();
+                // A native-tier decode that settled with an error (source
+                // over Rune's native output caps) falls back to a scaled
+                // first frame instead of a permanently blank quad; the
+                // Display tier already is that decode, so it never swaps.
+                let native_failed = tier == DetailTier::Native
+                    && self
+                        .detail
+                        .images
+                        .get(&id)
+                        .is_some_and(|image| image.error().is_some());
+                if !self.detail.images.contains_key(&id) || native_failed {
+                    let image = if native_failed {
+                        crate::detail::media::detail_scaled_fallback(
+                            &cache,
+                            &path,
+                            self.ui.scale.get(),
+                        )
+                    } else {
+                        detail_image(&cache, &path, self.ui.scale.get(), animated, tier)
+                    };
+                    self.store_detail_image(id, image);
+                    self.update_zoom_bounds();
+                }
             }
             return;
         }
@@ -726,5 +780,86 @@ mod tests {
         let mut big_video = video;
         big_video.file_size = Some(500 * 1024 * 1024);
         assert!(!shell.large_image_gated(&big_video), "videos are never gated");
+    }
+
+    #[test]
+    fn retry_after_download_failure_starts_a_fresh_registry_download() {
+        let env = TestEnv::new("detail-retry-download");
+        let mut shell = env.shell_with_posts(20);
+        let [(index_a, id_a), _] = image_posts(&shell);
+        let model = shell.model().expect("fixture model").clone();
+
+        // A pre-begun entry pins the attempt without spawning its worker.
+        let (entry, started) = model.begin_detail_download(id_a, model.search_gen());
+        assert!(started);
+        shell.open_detail(index_a);
+        assert_eq!(model.detail_download_starts(id_a), 1, "open joins the entry");
+
+        // The poll answer for a failed download, as `app::poll` applies it.
+        entry.finish(Err("network down".to_owned()));
+        shell.detail.requests.remove(&id_a);
+        shell.store_detail_path(id_a, Err("network down".to_owned()));
+        assert!(matches!(shell.detail.paths.get(&id_a), Some(Err(_))));
+
+        shell.retry_detail_media();
+        assert!(
+            !matches!(shell.detail.paths.get(&id_a), Some(Err(_))),
+            "retry drops the failed path so the loading slot can show"
+        );
+        assert!(
+            shell.detail.requests.contains_key(&id_a),
+            "retry submits a fresh waiter"
+        );
+        assert_eq!(
+            model.detail_download_starts(id_a),
+            2,
+            "retry forgets the failed registry entry and starts over"
+        );
+        assert!(
+            !Arc::ptr_eq(&entry, &model.detail_download(id_a).expect("new entry")),
+            "the retry entry is a new registry entry, not the failed one"
+        );
+    }
+
+    #[test]
+    fn retry_after_decode_failure_does_not_reuse_the_finished_download() {
+        let env = TestEnv::new("detail-retry-decode");
+        let mut shell = env.shell_with_posts(20);
+        let [(index_a, id_a), _] = image_posts(&shell);
+        let model = shell.model().expect("fixture model").clone();
+
+        let (entry, started) = model.begin_detail_download(id_a, model.search_gen());
+        assert!(started);
+        entry.finish(Ok(PathBuf::from("/cache/broken.png")));
+        shell.open_detail(index_a);
+        shell.store_detail_path(id_a, Ok(PathBuf::from("/cache/broken.png")));
+        let cache = shell.grid.cache.clone().expect("image cache");
+        let broken = cache.load(b"definitely not an image".to_vec());
+        assert!(broken.wait().is_err());
+        shell.store_detail_image(id_a, broken);
+        assert!(
+            shell
+                .detail
+                .images
+                .get(&id_a)
+                .is_some_and(|image| image.error().is_some()),
+            "the stored decode settled with an error"
+        );
+
+        shell.retry_detail_media();
+        assert!(
+            !shell.detail.images.contains_key(&id_a),
+            "retry drops the failed decode handle"
+        );
+        assert!(
+            !shell.detail.paths.contains_key(&id_a),
+            "retry drops the downloaded path too"
+        );
+        assert_eq!(
+            model.detail_download_starts(id_a),
+            2,
+            "the finished Ok entry is forgotten, not replayed"
+        );
+        assert!(shell.detail.requests.contains_key(&id_a));
     }
 }

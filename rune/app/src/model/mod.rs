@@ -554,6 +554,16 @@ impl AppModel {
             .collect()
     }
 
+    /// Forget one download entry so the next `begin_detail_download` starts
+    /// a fresh attempt (explicit retry after a failure or a decode error).
+    /// A worker still running keeps its entry alive through its own `Arc`.
+    pub(crate) fn forget_detail_download(&self, id: PostId) {
+        self.detail_downloads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
+    }
+
     /// Forget every download entry (the disk cache was cleared, so finished
     /// paths point at deleted files). Workers still running keep their entry
     /// alive through their own `Arc` and finish into it harmlessly.
