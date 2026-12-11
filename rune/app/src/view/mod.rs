@@ -87,6 +87,18 @@ pub(crate) fn window_corners(el: El, cx: &Cx<Shell>) -> El {
     }
 }
 
+/// Overlay width in video mode: the two video lines (codec/hwdec/sizes,
+/// then measured fps/drops/pushes) need more room than the one-line
+/// stats they replaced, which truncated at phone width. The box grows
+/// past the grid-mode 320 pt up to 360 pt, but never past the window
+/// minus the safe insets and the 12 pt leading offset + margin, so at
+/// 390 pt it lands at 360 pt with its right edge inside the window.
+pub(crate) fn hud_video_width(window_width: f32, safe: [f32; 4]) -> f32 {
+    let [_, right, _, left] = safe;
+    let avail = (window_width - left - right - 24.0).max(160.0);
+    avail.min(360.0)
+}
+
 /// Debug HUD overlay (graph + frame/thumb/video lines), shown on both pages
 /// while `settings.perf_hud` is on. Frame samples come from
 /// `on_frame_encoded` on desktop and poll timing on Android.
@@ -95,6 +107,7 @@ pub(crate) fn hud_overlay(
     theme: &tok::Theme,
     safe: [f32; 4],
     top_pad: f32,
+    window_width: f32,
 ) -> Option<El> {
     let perf_hud = shell.model().is_some_and(|model| {
         model
@@ -107,11 +120,19 @@ pub(crate) fn hud_overlay(
         return None;
     }
     let [top, _, _, left] = safe;
+    let video_stats = shell
+        .current_video_id()
+        .filter(|_| !shell.detail.video_stats.is_empty())
+        .map(|_| &shell.detail.video_stats);
     let stats = &shell.ui.frame_stats;
     let mut overlay = col()
         .key("hud-overlay")
         .absolute(left + 12.0, top + top_pad)
-        .w(320.0)
+        .w(if video_stats.is_some() {
+            hud_video_width(window_width, safe)
+        } else {
+            320.0
+        })
         .padding(8.0)
         .gap(4.0)
         .radius(10.0)
@@ -137,11 +158,30 @@ pub(crate) fn hud_overlay(
         );
     }
     overlay = overlay.child(graph);
-    let second = if shell.current_video_id().is_some() && !shell.detail.video_stats.is_empty() {
-        shell.detail.video_stats.clone()
+    if let Some(video) = video_stats {
+        // Two short lines sized to the wider video-mode box (see
+        // `hud_video_width`): stream/engine facts, then the measured
+        // presented rate and mpv's per-session drop counters. The
+        // format budget keeps both inside the box at 390 pt, so the
+        // truncate guard never engages there.
+        overlay = overlay
+            .child(
+                text(video.line1.clone())
+                    .key("hud-video-1")
+                    .font(type_::MONO_CAPTION)
+                    .color(theme.text_secondary)
+                    .truncate(),
+            )
+            .child(
+                text(video.line2.clone())
+                    .key("hud-video-2")
+                    .font(type_::MONO_CAPTION)
+                    .color(theme.text_secondary)
+                    .truncate(),
+            );
     } else {
         let thumbs = shell.model().map(|model| model.thumb_stats());
-        match thumbs {
+        let second = match thumbs {
             Some(stats) => format!(
                 "thumbs {} ready · {} pending · {} · {:.0} ms",
                 stats.completed,
@@ -150,15 +190,15 @@ pub(crate) fn hud_overlay(
                 stats.avg_ms
             ),
             None => String::new(),
+        };
+        if !second.is_empty() {
+            overlay = overlay.child(
+                text(second)
+                    .font(type_::MONO_CAPTION)
+                    .color(theme.text_secondary)
+                    .truncate(),
+            );
         }
-    };
-    if !second.is_empty() {
-        overlay = overlay.child(
-            text(second)
-                .font(type_::MONO_CAPTION)
-                .color(theme.text_secondary)
-                .truncate(),
-        );
     }
     Some(overlay)
 }
@@ -368,7 +408,7 @@ pub fn view(shell: &Shell, cx: &mut Cx<Shell>) -> El {
         [top, right, bottom, left],
         cx.chrome_insets().trailing,
     ));
-    if let Some(hud) = hud_overlay(shell, &theme, [top, right, bottom, left], 84.0) {
+    if let Some(hud) = hud_overlay(shell, &theme, [top, right, bottom, left], 84.0, window_width) {
         root = root.child(hud);
     }
     if let Some(panel) = settings_panel(shell, &theme, [top, right, bottom, left]) {

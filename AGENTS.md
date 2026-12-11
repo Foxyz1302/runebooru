@@ -309,10 +309,34 @@ Source-only repo for now; no releases yet.
   `Latest` slot is single-slot latest-wins, so a download inside it orphans on
   swipe-away and restarts on return; the registry joins the running entry
   (cap 4 concurrent) and running progress survives page changes.
+- Backgrounding pauses detail video (`pause_video_for_background` in
+  `state/detail/video.rs`, wired in `app.rs`): Android fires
+  `App::on_focus(false)` at `Activity.onPause` — the earliest Home/app-switch
+  signal, ahead of `onStop` — and `App::on_visibility(false)` at `onStop`;
+  desktop drives the same pause from visibility only (minimised/hidden/
+  covered whole), never focus (a visible unfocused window keeps playing).
+  Playback pauses at the extrapolated shown position (stall-frozen while
+  buffering); an open still in flight attaches paused via
+  `video_backgrounded`, and its timeout re-anchors on foreground so
+  background time never fails it. Foregrounding never auto-resumes — the
+  user taps play; a user pause/ended/failed state is untouched. Headless
+  tests cover the state machine only; the Activity signal itself is
+  device-verified.
 - Debug HUD (`settings.perf_hud`, `view::hud_overlay` on grid and detail):
-  frame graph + p50/p95 line plus thumb stats, or the video stats line while
-  playing (`VideoSession::stats_line`: codec · hwdec · sizes · fps · vo/dec
-  drops · pushes). Desktop samples come from `App::on_frame_encoded`; the
+  frame graph + p50/p95 line plus thumb stats, or two video lines while
+  playing (`VideoSession::stats_lines`: line 1 codec · hwdec · src→render,
+  line 2 measured fps · vo drops · decoder drops · pushes; the overlay
+  widens to 360 pt in video mode, `hud_video_width`). The fps is the
+  app-measured presented rate (desktop `frame_seq`, Android bridge pushes,
+  over wall time — `PresentedRate`), NOT mpv `estimated-vf-fps`, which reads
+  the source rate straight through stalls; `display-fps` is unavailable
+  under the software renderer and `vo-drop-frame-count`/`frame-count` do
+  not exist in this libmpv build (pinned against the fixture in
+  `worker::tests::hud_stat_properties_exist_with_the_expected_types`): the
+  drop counters are INT64 `frame-drop-count` + `decoder-frame-drop-count`,
+  per session. mpv's codec string is verbose (`H.264 / AVC / …`) and is
+  shortened to its first segment. Desktop samples come from
+  `App::on_frame_encoded`; the
   Android host never fires it, so poll intervals are sampled instead
   (`state::hud::note_poll_frame` from `poll`, accepting 1-100 ms, publishing
   throttled to 100 ms). Like GPUI's `on_frame_encoded`, the HUD samples only

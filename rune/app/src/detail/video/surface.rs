@@ -10,7 +10,7 @@ use std::time::Instant;
 use mpv_engine::Engine;
 use rune::{NativeSurface, Pixels, Waker};
 
-use super::VideoSource;
+use super::{PresentedRate, VideoSource, VideoStats, format_stats_lines};
 use crate::util::env::detail_log;
 
 pub struct VideoSession {
@@ -35,6 +35,11 @@ pub struct VideoSession {
     hwdec: String,
     native_error: Option<String>,
     sampled_at: Instant,
+    /// `pushed_frames()` at open: the bridge counter is process-global,
+    /// so this session's presented/push counts are deltas from here.
+    push_baseline: u64,
+    /// App-measured presented rate for the HUD (see `PresentedRate`).
+    presented_rate: PresentedRate,
 }
 
 impl VideoSession {
@@ -156,6 +161,11 @@ impl VideoSession {
             hwdec: String::new(),
             native_error: None,
             sampled_at: Instant::now(),
+            push_baseline: leafbooru_video_android::pushed_frames(),
+            presented_rate: PresentedRate::new(
+                leafbooru_video_android::pushed_frames(),
+                Instant::now(),
+            ),
         })
     }
 
@@ -252,13 +262,18 @@ impl VideoSession {
         changed
     }
 
-    /// One-line playback stats for the debug HUD (read at poll cadence).
-    pub fn stats_line(&self) -> String {
-        let fps = self
-            .engine
-            .get_property::<f64>("estimated-vf-fps")
-            .unwrap_or(0.0);
-        let drops = self
+    /// Two-line playback stats for the debug HUD (read at poll cadence).
+    /// The fps is the app-measured presented rate (native-surface pushes
+    /// over wall time), not mpv's `estimated-vf-fps`, which describes the
+    /// decoded stream and would keep reading the source rate through a
+    /// stall. Drop counters are mpv's per-session INT64
+    /// `frame-drop-count` (vo) and `decoder-frame-drop-count` (decoder).
+    /// Pushes are this session's delta of the process-global bridge
+    /// counter.
+    pub fn stats_lines(&mut self) -> VideoStats {
+        let presented = leafbooru_video_android::pushed_frames();
+        let presented_fps = self.presented_rate.sample(presented, Instant::now());
+        let vo_drops = self
             .engine
             .get_property::<i64>("frame-drop-count")
             .unwrap_or(0);
@@ -266,27 +281,27 @@ impl VideoSession {
             .engine
             .get_property::<i64>("decoder-frame-drop-count")
             .unwrap_or(0);
-        let codec = if self.codec.is_empty() {
-            "?"
-        } else {
-            self.codec.as_str()
-        };
-        let hwdec = if self.hwdec.is_empty() {
-            "?"
-        } else {
-            self.hwdec.as_str()
-        };
-        let sizes = if self.size == self.surface_size {
-            format!("{}x{}", self.size.0, self.size.1)
-        } else {
-            format!(
-                "{}x{}→{}x{}",
-                self.size.0, self.size.1, self.surface_size.0, self.surface_size.1
-            )
-        };
-        format!(
-            "{codec} {hwdec} {sizes} {fps:.0}fps vo{drops}/dec{decoder_drops} push{}",
-            leafbooru_video_android::pushed_frames()
+        if self.codec.is_empty() {
+            self.codec = self
+                .engine
+                .get_property::<String>("video-codec")
+                .unwrap_or_default();
+        }
+        if self.hwdec.is_empty() {
+            self.hwdec = self
+                .engine
+                .get_property::<String>("hwdec-current")
+                .unwrap_or_default();
+        }
+        format_stats_lines(
+            &self.codec,
+            &self.hwdec,
+            self.size,
+            self.surface_size,
+            presented_fps,
+            vo_drops,
+            decoder_drops,
+            presented.wrapping_sub(self.push_baseline),
         )
     }
 
