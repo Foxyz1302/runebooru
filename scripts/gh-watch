@@ -69,7 +69,7 @@ def load_state():
 
 def save_state(state):
     os.makedirs(os.path.dirname(STATE), exist_ok=True)
-    tmp = STATE + ".tmp"
+    tmp = STATE + f".tmp{os.getpid()}"
     with open(tmp, "w") as f:
         json.dump(state, f)
     os.replace(tmp, STATE)
