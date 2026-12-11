@@ -7,7 +7,7 @@ pub(crate) mod tile;
 use std::rc::Rc;
 
 use rune::tok;
-use rune::{Drag, El, ScrollPos, ScrollSpec, Tx, col, el};
+use rune::{Drag, El, ScrollPos, ScrollSpec, Tx, WheelEvent, col, el};
 
 use crate::grid::layout;
 use crate::state::Shell;
@@ -135,9 +135,26 @@ pub(crate) fn grid_view(shell: &Shell, theme: &tok::Theme) -> El {
             }
         });
     if scroll_drag.enabled.get() {
-        grid = grid.on_drag(move |_: &mut Shell, drag: &mut Drag, tx: &mut Tx| {
-            scroll_drag.step_viewport(drag, tx);
-        });
+        grid = grid
+            .on_drag(move |_: &mut Shell, drag: &mut Drag, tx: &mut Tx| {
+                scroll_drag.step_viewport(drag, tx);
+            })
+            .on_wheel(|s: &mut Shell, ev: WheelEvent, tx: &mut Tx| {
+                if ev.touch || (ev.dx == 0.0 && ev.dy == 0.0) {
+                    return false;
+                }
+                if !s.grid.drag.momentum_active() {
+                    return false;
+                }
+                s.grid.drag.cancel_momentum();
+                if !ev.notch || ev.dy == 0.0 {
+                    return false;
+                }
+                let max_offset = (s.grid.content_height.get() - s.grid.viewport_height.get()).max(0.0);
+                let target = (s.grid.offset.get() - ev.dy).clamp(0.0, max_offset);
+                tx.scroll_to("grid-scroll", 0.0, target);
+                true
+            });
     }
     let mut grid = grid.child(scroll_child);
     if let Some(columns) = columns {

@@ -261,6 +261,8 @@ impl Shell {
         self.detail.chrome_toggle_fired = None;
         self.detail.last_tap_up = None;
         self.detail.dismiss.reset();
+        self.detail.settle_target_at_down = None;
+        self.detail.reset_zoom_on_page_change = false;
         self.detail.ambient.clear();
         self.detail.large_approved.clear();
         self.detail.media_fade_pending.set(true);
