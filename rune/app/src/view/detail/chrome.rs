@@ -12,6 +12,17 @@ use crate::view::controls::{
 
 const EDGE: f32 = 12.0;
 const COUNTER_W: f32 = 92.0;
+/// Frosted glass on the detail chips (back, counter, prev/next, tags):
+/// consecutive siblings, so their blur records batch into one pass under
+/// Rune's compact union copy. The caption pill ahead of them and the
+/// video seek track stay plain. Under reduced transparency the blur is
+/// skipped and the translucent fills draw alone.
+const CHIP_BLUR_SIGMA: f32 = 10.0;
+const CHIP_FILL_ALPHA: f32 = 0.62;
+/// The video scrim-bar only: chips on the bar keep their plain fills, so
+/// no second blur record is forced inside the bar.
+const VIDEO_BAR_BLUR_SIGMA: f32 = 12.0;
+const VIDEO_BAR_FILL_ALPHA: f32 = 0.45;
 
 fn leading_x(leading: f32) -> f32 {
     EDGE + leading
@@ -251,7 +262,8 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
         .px(12.0)
         .center()
         .radius(8.0)
-        .fill(theme.card)
+        .backdrop_blur(CHIP_BLUR_SIGMA)
+        .fill(theme.card.alpha(CHIP_FILL_ALPHA))
         .cursor(rune::Cursor::Pointer)
         .on_press(|s: &mut Shell, tx: &mut Tx| s.close_detail_at(tx.clock()))
         .child(
@@ -277,7 +289,8 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
             .px(8.0)
             .py(4.0)
             .radius(6.0)
-            .fill(theme.card)
+            .backdrop_blur(CHIP_BLUR_SIGMA)
+            .fill(theme.card.alpha(CHIP_FILL_ALPHA))
             .child(counter),
     );
     // Prev/next chevrons are desktop affordances; on mobile the swipe pager
@@ -295,7 +308,8 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
                 .size(40.0, 44.0)
                 .center()
                 .radius(8.0)
-                .fill(theme.card)
+                .backdrop_blur(CHIP_BLUR_SIGMA)
+                .fill(theme.card.alpha(CHIP_FILL_ALPHA))
                 .on_press(|s: &mut Shell| s.step_detail(-1))
                 .child(icon_text(icons::CHEVRON_LEFT, 22.0, theme.text)),
         );
@@ -313,7 +327,8 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
                 .size(40.0, 44.0)
                 .center()
                 .radius(8.0)
-                .fill(theme.card)
+                .backdrop_blur(CHIP_BLUR_SIGMA)
+                .fill(theme.card.alpha(CHIP_FILL_ALPHA))
                 .on_press(|s: &mut Shell| s.step_detail(1))
                 .child(icon_text(icons::CHEVRON_RIGHT, 22.0, theme.text)),
         );
@@ -335,7 +350,8 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
             .px(12.0)
             .center()
             .radius(8.0)
-            .fill(theme.card)
+            .backdrop_blur(CHIP_BLUR_SIGMA)
+            .fill(theme.card.alpha(CHIP_FILL_ALPHA))
             .cursor(rune::Cursor::Pointer)
             .on_press(|s: &mut Shell| {
                 s.detail.sheet = !s.detail.sheet;
@@ -624,7 +640,8 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
                     .absolute(safe_left, safe_top + (content_height - 54.0).max(EDGE))
                     .w(content_width)
                     .h(54.0)
-                    .fill(theme.bg.alpha(0.45))
+                    .backdrop_blur(VIDEO_BAR_BLUR_SIGMA)
+                    .fill(theme.bg.alpha(VIDEO_BAR_FILL_ALPHA))
                     .a11y_hidden(),
             );
             chrome.push(controls);
@@ -1010,5 +1027,142 @@ mod tests {
         assert_eq!(speed_label(1.0), "1×");
         assert_eq!(speed_label(1.5), "1.5×");
         assert_eq!(speed_label(2.0), "2×");
+    }
+
+    fn frost_info<'a>(els: &'a [rune::ElementInfo], key: &str) -> &'a rune::ElementInfo {
+        els.iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            .unwrap_or_else(|| panic!("{key} is mounted"))
+    }
+
+    fn frosted_keys(els: &[rune::ElementInfo]) -> Vec<String> {
+        els.iter()
+            .filter(|e| e.backdrop_blur > 0.0 && !e.exiting)
+            .map(|e| e.key.clone().unwrap_or_default())
+            .collect()
+    }
+
+    fn fill_alpha(info: &rune::ElementInfo) -> f32 {
+        info.effective_fill.unwrap_or(info.fill).a
+    }
+
+    #[test]
+    fn detail_chips_are_frosted_as_consecutive_siblings() {
+        let env = TestEnv::new("chrome-frosted-chips");
+        let mut shell = env.shell_with_posts(20);
+        shell.page = Page::Detail;
+        shell.detail.index = 0;
+        shell.detail.width = 1280.0;
+        shell.detail.height = 800.0;
+        shell.ui.chrome_trailing.set(138.0);
+        shell.ui.chrome_height.set(44.0);
+        let mut rt = Runtime::new(shell, chrome_stage, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        let els = rt.elements();
+        let frosted = [
+            "detail-back",
+            "detail-counter",
+            "detail-prev",
+            "detail-next",
+            "detail-tags",
+        ];
+        let mut previous = 0usize;
+        for key in frosted {
+            let position = els
+                .iter()
+                .position(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                .unwrap_or_else(|| panic!("{key} is mounted"));
+            assert!(
+                position >= previous,
+                "chips keep their sibling paint order at {key}"
+            );
+            previous = position;
+            let info = frost_info(&els, key);
+            assert_eq!(
+                info.backdrop_blur, CHIP_BLUR_SIGMA,
+                "{key} blurs the media behind it"
+            );
+            assert!(
+                (fill_alpha(info) - CHIP_FILL_ALPHA).abs() < 1e-4,
+                "{key} tints the blur with a translucent card: alpha {}",
+                fill_alpha(info)
+            );
+        }
+        assert_eq!(
+            frosted_keys(&els).len(),
+            frosted.len(),
+            "only the five chips are frosted in the chrome stage: {:?}",
+            frosted_keys(&els)
+        );
+        #[cfg(not(any(target_os = "android", target_os = "macos")))]
+        assert_eq!(
+            frost_info(&els, "titlebar-backdrop").backdrop_blur,
+            0.0,
+            "the caption pill ahead of the chips stays plain"
+        );
+    }
+
+    #[test]
+    fn video_scrim_bar_is_frosted_seek_and_controls_stay_plain() {
+        let (rt, _tree) = video_shell("video-chrome-frosted", VideoState::Paused);
+        let els = rt.elements();
+        let scrim = frost_info(&els, "video-scrim");
+        assert_eq!(scrim.backdrop_blur, VIDEO_BAR_BLUR_SIGMA);
+        assert!(
+            (fill_alpha(scrim) - VIDEO_BAR_FILL_ALPHA).abs() < 1e-4,
+            "the bar keeps its existing scrim tint over the blur: alpha {}",
+            fill_alpha(scrim)
+        );
+        assert_eq!(
+            frost_info(&els, "video-seek").backdrop_blur,
+            0.0,
+            "the seek track ahead of the bar is not blurred"
+        );
+        assert_eq!(
+            frost_info(&els, "video-controls").backdrop_blur,
+            0.0,
+            "the controls row on the bar is not blurred"
+        );
+        for key in ["detail-back", "detail-counter", "detail-tags"] {
+            assert_eq!(
+                frost_info(&els, key).backdrop_blur,
+                CHIP_BLUR_SIGMA,
+                "{key} is frosted over the video"
+            );
+        }
+    }
+
+    fn feedback_stage(shell: &Shell, _cx: &mut rune::Cx<Shell>) -> El {
+        let theme = tok::theme(true);
+        detail_feedback(shell, &theme, [0.0; 4])
+            .unwrap_or_else(|| el().key("feedback-none").size(1.0, 1.0))
+    }
+
+    #[test]
+    fn feedback_pill_stays_plain() {
+        use crate::state::DetailFeedback;
+
+        let env = TestEnv::new("chrome-feedback-plain");
+        let mut shell = env.shell_with_posts(20);
+        shell.page = Page::Detail;
+        shell.detail.width = 1280.0;
+        shell.detail.height = 800.0;
+        shell.show_feedback_toast(DetailFeedback::Play, 0.7, 0.0);
+        let key = format!("detail-feedback-{}", shell.toast_seq());
+        let mut rt = Runtime::new(shell, feedback_stage, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        let els = rt.elements();
+        assert_eq!(
+            frost_info(&els, &key).backdrop_blur,
+            0.0,
+            "the transient feedback pill is not frosted"
+        );
+        assert!(
+            frosted_keys(&els).is_empty(),
+            "nothing in the feedback stage is frosted: {:?}",
+            frosted_keys(&els)
+        );
     }
 }

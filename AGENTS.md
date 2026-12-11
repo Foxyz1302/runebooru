@@ -337,8 +337,22 @@ Source-only repo for now; no releases yet.
   (owned static source). Live chrome frost is `El::backdrop_blur`, which
   exists at the pin (batched, compact union copy, CPU-parity); `El::shader`
   never receives backdrop pixels and `system_material` falls back to fill
-  on Android. Frost capsule/chips/sheet/video-bar only after on-phone
-  measurement (moving backdrop re-blurs every frame); scrims stay plain dim.
+  on Android. Frosted in-app (tree-verified σ + translucent fill): search
+  capsule σ10 / card 0.62 (`view/top_bar.rs`), detail chips (back,
+  counter, prev/next, tags) σ10 / card 0.62 as consecutive siblings in
+  `detail_chrome` so their records batch (`view/detail/chrome.rs`), video
+  scrim-bar only σ12 / existing `bg` 0.45 tint (seek track and the chips
+  on the bar stay plain — the scrim record sits between them), tags-sheet
+  panel σ16 / card 0.72 (scrim drawn first stays plain dim, so the panel
+  blurs dimmed media). Still deliberately plain: settings panel, modal
+  and sheet scrims, toast/feedback/caption pills, tiles, ambient. Under
+  reduced transparency or a non-copyable target Rune skips the blur and
+  the translucent fills draw alone — keep them legible standalone.
+  Phone measurement is deferred (desktop headless frame times are not
+  Adreno evidence): grid fling under the capsule, sheet-open cost, video
+  bar over 1080p60 portrait, legibility over white/black art. If the
+  large-surface video bar demands it, gate there first
+  (`VIDEO_BAR_BLUR_SIGMA` → 0 in `chrome.rs`).
 <- Desktop corners: transparent window on desktop only
   (`App::transparent(!cfg!(target_os = "android"))` in `app.rs`; Android
   stays opaque), outermost `app-root` fill alpha-0 (`app_root_fill`),

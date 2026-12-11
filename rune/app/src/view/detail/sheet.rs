@@ -7,6 +7,12 @@ use rune::{El, ScrollSpec, Tx, col, el, row, text};
 use crate::state::Shell;
 use crate::util::format::{compact_duration, format_bytes};
 
+/// Frosted glass on the sheet panel only: it blurs the dimmed media the
+/// scrim (drawn first, plain) already darkened. Under reduced
+/// transparency the blur is skipped and the translucent fill draws alone.
+const SHEET_BLUR_SIGMA: f32 = 16.0;
+const SHEET_FILL_ALPHA: f32 = 0.72;
+
 /// Sheet height for a content height: 62% of the window, clamped so the
 /// card always leaves a strip of media visible above it.
 pub(crate) fn sheet_height(content_height: f32) -> f32 {
@@ -43,7 +49,8 @@ pub(crate) fn detail_sheet(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) ->
         .padding(16.0)
         .gap(8.0)
         .radius(16.0)
-        .fill(theme.card)
+        .backdrop_blur(SHEET_BLUR_SIGMA)
+        .fill(theme.card.alpha(SHEET_FILL_ALPHA))
         .shadow(-2.0, 16.0, rune::Color::BLACK.alpha(0.35))
         .transition(rune::Transition::opacity())
         .scroll(ScrollSpec {
@@ -742,5 +749,71 @@ mod tests {
         post.created_at = None;
         let ids: Vec<&str> = fact_rows(&post).into_iter().map(|row| row.0).collect();
         assert_eq!(ids, ["score", "dimensions"]);
+    }
+
+    fn frost_info<'a>(els: &'a [rune::ElementInfo], key: &str) -> &'a rune::ElementInfo {
+        els.iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            .unwrap_or_else(|| panic!("{key} is mounted"))
+    }
+
+    #[test]
+    fn sheet_panel_is_frosted_sheet_scrim_stays_plain() {
+        let env = TestEnv::new("sheet-frosted");
+        let mut shell = env.shell_with_posts(20);
+        shell.open_detail(0);
+        shell.detail.sheet = true;
+        shell.detail.width = 1280.0;
+        shell.detail.height = 800.0;
+        let mut rt = Runtime::new(shell, view, (1280.0, 800.0), Env::new(true, 1.0));
+        frame(&mut rt, 3);
+
+        let els = rt.elements();
+        let sheet = frost_info(&els, "detail-sheet");
+        assert_eq!(sheet.backdrop_blur, super::SHEET_BLUR_SIGMA);
+        let sheet_alpha = sheet.effective_fill.unwrap_or(sheet.fill).a;
+        assert!(
+            (sheet_alpha - super::SHEET_FILL_ALPHA).abs() < 1e-4,
+            "the panel tints the blurred dimmed media translucently: alpha {sheet_alpha}"
+        );
+        assert_eq!(
+            frost_info(&els, "detail-sheet-scrim").backdrop_blur,
+            0.0,
+            "the sheet scrim stays a plain dim"
+        );
+        let mut expected = vec![
+            "detail-back",
+            "detail-counter",
+            "detail-tags",
+            "detail-sheet",
+        ];
+        if !cfg!(target_os = "android") {
+            expected.push("detail-prev");
+            expected.push("detail-next");
+        }
+        let mut frosted: Vec<String> = els
+            .iter()
+            .filter(|e| e.backdrop_blur > 0.0 && !e.exiting)
+            .map(|e| e.key.clone().unwrap_or_default())
+            .collect();
+        frosted.sort();
+        expected.sort();
+        assert_eq!(
+            frosted, expected,
+            "only the chips and the sheet panel are frosted"
+        );
+
+        // Reduced transparency drops the blur but keeps the translucent
+        // fill, so the panel still reads over the media on its own.
+        rt.set_system_reduced_transparency(true);
+        frame(&mut rt, 2);
+        let els = rt.elements();
+        let sheet = frost_info(&els, "detail-sheet");
+        assert_eq!(sheet.backdrop_blur, 0.0, "blur is skipped");
+        let sheet_alpha = sheet.effective_fill.unwrap_or(sheet.fill).a;
+        assert!(
+            (sheet_alpha - super::SHEET_FILL_ALPHA).abs() < 1e-4,
+            "the fill still draws at its translucent alpha: {sheet_alpha}"
+        );
     }
 }
