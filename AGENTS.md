@@ -155,12 +155,32 @@ Source-only repo for now; no releases yet.
   the platform/post cannot do (Android: no original-file row — its
   pasteboard plan delivers stills only as decoded PNG and video not at
   all — and no frame row; missing URLs/source hide) and disable what is
-  merely not ready (`loading` / `not downloaded` / `no frame yet`), URL
+  merely not ready (`loading` / `no frame yet`), URL
   rows always live. Desktop frame copy reads the session's `Pixels`
   (`VideoSession::pixels` + `Pixels::to_rgba`) and PNG-encodes on the UI
   thread; Android frames have no CPU pixels. While open the menu owns
   the keyboard (arrows/Enter/Space/digits, Esc first — also the Android
   back route); the card anchors bottom-centre above the video controls.
+  File rows (Copy video file / Copy original file) are enabled in every
+  shown state and download-then-copy: selecting before the file lands arms
+  one `PendingCopy` on the shell (post + action + the joined registry
+  entry `Arc`, in `state/shortcuts.rs`), keeps the menu open showing
+  `Downloading… N% · size` in the row's right-aligned mono hint (the
+  metadata size shows in that hint even when nothing is downloading —
+  previously hidden behind `not downloaded`), and `poll_pending_copy`
+  dispatches `copy_file_bytes` when the entry settles — menu closed,
+  paged away or back on the grid included (poll pumps while a copy
+  download runs, `copy_download_visible`: the registry worker has no
+  waker; toast `Video file copied · …`
+  / `File copied · …` on the pasteboard settle; a streaming mpv session
+  is a separate fetch and is never the joined download). There is no
+  cancel-download: a finished cache download is harmless/useful and the
+  registry dedups (re-selecting joins, never parallel-downloads; after a
+  failure it starts one fresh attempt). Failure toasts `Download failed`
+  and the row resets to its size hint. Platform hiding is unchanged
+  (Android: no file rows at all). A future download manager reads the
+  same registry (`detail_downloads` entries + `detail_progress` per post
+  + `detail_download_starts`); it does not need the pending-copy job.
 - Detail chrome is unified for images and videos: tap toggles it (bottom band
   excluded so seek/tags taps don't). It fades via explicit
   `Transition::opacity()` + `transition_opacity_motion`; poll-driven flips must
