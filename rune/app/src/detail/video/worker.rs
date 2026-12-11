@@ -133,6 +133,10 @@ pub struct VideoSession {
     paused: std::sync::atomic::AtomicBool,
     error: Option<String>,
     ended: std::sync::atomic::AtomicBool,
+    /// Frames taken from the render mailbox into `pixels` so far. The
+    /// ambilight sampler keys its change detection on this instead of
+    /// re-reading pixels on every poll.
+    frame_seq: u64,
     /// Streams have a demuxer cache to report; a local `cache=no` file does not
     /// (and the property read can block the core, so don't do it).
     cached: bool,
@@ -242,6 +246,7 @@ impl VideoSession {
             paused: std::sync::atomic::AtomicBool::new(false),
             error: None,
             ended: std::sync::atomic::AtomicBool::new(false),
+            frame_seq: 0,
             cached: is_stream,
         };
         session.set_target(target);
@@ -250,6 +255,14 @@ impl VideoSession {
 
     pub fn pixels(&self) -> &Pixels {
         &self.pixels
+    }
+
+    /// Frames published into [`Self::pixels`] so far (0 before the first).
+    /// Increments only when `poll` takes a new frame from the worker, so an
+    /// unchanged value means the displayed frame is unchanged — paused and
+    /// stalled sessions hold their value.
+    pub fn frame_seq(&self) -> u64 {
+        self.frame_seq
     }
 
     /// Desktop paints frames into `Pixels`; Android uses `NativeSurface`.
@@ -338,6 +351,7 @@ impl VideoSession {
             self.shared.recycle(old);
         }
         self.size = (width, height);
+        self.frame_seq = self.frame_seq.wrapping_add(1);
         true
     }
 

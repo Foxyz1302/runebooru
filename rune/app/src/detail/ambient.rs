@@ -39,6 +39,27 @@ impl AmbientImage {
             rgba: out,
         })
     }
+
+    /// Fast cover-crop for live video frames: centre-samples each destination
+    /// cell instead of area-averaging the full source block (a 1920x1080
+    /// frame averages ~285 source pixels per cell). The three box-blur
+    /// passes that follow hide the sampling aliasing; this feeds a blurred
+    /// glow behind the video, not a thumbnail anyone inspects.
+    #[cfg_attr(target_os = "android", allow(dead_code))]
+    pub(crate) fn prepare_sampled(width: u32, height: u32, rgba: &[u8]) -> Option<Self> {
+        if width == 0 || height == 0 || rgba.len() != width as usize * height as usize * 4 {
+            return None;
+        }
+        let mut out = cover_square_sampled(rgba, width, height, AMBIENT_SIZE);
+        for _ in 0..BLUR_PASSES {
+            box_blur_rgba(&mut out, AMBIENT_SIZE, AMBIENT_SIZE, BLUR_RADIUS);
+        }
+        Some(Self {
+            width: AMBIENT_SIZE,
+            height: AMBIENT_SIZE,
+            rgba: out,
+        })
+    }
 }
 
 /// Blend the available sides by `t` (0..=255) and bake the dark scrim into the
@@ -141,6 +162,30 @@ fn cover_square(src: &[u8], width: u32, height: u32, size: u32) -> Vec<u8> {
             out[at + 1] = (g / n) as u8;
             out[at + 2] = (b / n) as u8;
             out[at + 3] = (a / n) as u8;
+        }
+    }
+    out
+}
+
+/// Centre-sampled variant of [`cover_square`]: one source read per
+/// destination texel at the centre of its cover-crop cell.
+fn cover_square_sampled(src: &[u8], width: u32, height: u32, size: u32) -> Vec<u8> {
+    let (sw, sh) = (width as f32, height as f32);
+    let scale = (size as f32 / sw).max(size as f32 / sh);
+    let crop_w = size as f32 / scale;
+    let crop_h = size as f32 / scale;
+    let ox = (sw - crop_w) * 0.5;
+    let oy = (sh - crop_h) * 0.5;
+    let mut out = vec![0u8; (size * size * 4) as usize];
+    for y in 0..size {
+        let sy = (oy + (y as f32 + 0.5) * crop_h / size as f32).floor() as i32;
+        let sy = sy.clamp(0, height as i32 - 1) as usize;
+        for x in 0..size {
+            let sx = (ox + (x as f32 + 0.5) * crop_w / size as f32).floor() as i32;
+            let sx = sx.clamp(0, width as i32 - 1) as usize;
+            let from = (sy * width as usize + sx) * 4;
+            let at = ((y * size + x) * 4) as usize;
+            out[at..at + 4].copy_from_slice(&src[from..from + 4]);
         }
     }
     out
@@ -292,5 +337,86 @@ mod tests {
     fn render_without_sources_is_false() {
         let mut out = Vec::new();
         assert!(!render(None, None, 128, &mut out));
+    }
+
+    #[test]
+    fn sampled_prepare_produces_a_64_square_and_keeps_solid_colour() {
+        let source = solid(8, [200, 40, 10, 255]);
+        let image = AmbientImage::prepare_sampled(8, 8, &source).expect("prepares");
+        assert_eq!((image.width, image.height), (AMBIENT_SIZE, AMBIENT_SIZE));
+        assert_eq!(image.rgba.len(), (AMBIENT_SIZE * AMBIENT_SIZE * 4) as usize);
+        assert_eq!(&image.rgba[..4], &[200, 40, 10, 255]);
+        assert!(
+            image
+                .rgba
+                .chunks_exact(4)
+                .all(|pixel| pixel == [200, 40, 10, 255])
+        );
+    }
+
+    #[test]
+    fn sampled_prepare_covers_without_stretching() {
+        // Same 2x1 red/blue source as the area-average path: the cover crop
+        // is the centre square, so the left field stays red-dominant and the
+        // right field blue-dominant (blur bleed aside).
+        let source = [
+            255, 0, 0, 255, 255, 0, 0, 255, 0, 0, 255, 255, 0, 0, 255, 255,
+        ];
+        let image = AmbientImage::prepare_sampled(4, 1, &source).expect("prepares");
+        let left = &image.rgba[(32 * 64 + 8) * 4..(32 * 64 + 8) * 4 + 3];
+        let right = &image.rgba[(32 * 64 + 56) * 4..(32 * 64 + 56) * 4 + 3];
+        assert!(
+            left[0] > left[2],
+            "the left field keeps the left colour: {left:?}"
+        );
+        assert!(
+            right[2] > right[0],
+            "the right field keeps the right colour: {right:?}"
+        );
+    }
+
+    #[test]
+    fn sampled_prepare_centre_samples_each_cell() {
+        // 128x64: left half red, right half blue. Cover crop to the centre
+        // 64x64 keeps x 32..96 of the source, so the sampled square is
+        // exactly half red (left) and half blue (right) before blur bleed.
+        let mut source = Vec::with_capacity(128 * 64 * 4);
+        for y in 0..64 {
+            for x in 0..128 {
+                let _ = y;
+                source.extend_from_slice(if x < 64 {
+                    &[255, 0, 0, 255]
+                } else {
+                    &[0, 0, 255, 255]
+                });
+            }
+        }
+        let image = AmbientImage::prepare_sampled(128, 64, &source).expect("prepares");
+        let at = |x: usize, y: usize| {
+            let at = (y * 64 + x) * 4;
+            [image.rgba[at], image.rgba[at + 1], image.rgba[at + 2]]
+        };
+        assert_eq!(at(2, 32), [255, 0, 0], "far left is pure red");
+        assert_eq!(at(61, 32), [0, 0, 255], "far right is pure blue");
+        // A region away from the centre crop (the outer thirds) contributes
+        // nothing: the first and last columns match the centre halves.
+        assert_eq!(at(0, 32)[0], 255);
+        assert_eq!(at(63, 32)[2], 255);
+    }
+
+    #[test]
+    fn sampled_prepare_rejects_bad_input_and_handles_hd_frames() {
+        assert!(AmbientImage::prepare_sampled(0, 8, &[]).is_none());
+        assert!(AmbientImage::prepare_sampled(8, 0, &[]).is_none());
+        assert!(AmbientImage::prepare_sampled(8, 8, &[0u8; 12]).is_none());
+        // A capped 1920x1080 worker frame: solid colour survives sampling.
+        let frame = [30, 90, 200, 255].repeat(1920 * 1080);
+        let image = AmbientImage::prepare_sampled(1920, 1080, &frame).expect("prepares");
+        assert!(
+            image
+                .rgba
+                .chunks_exact(4)
+                .all(|pixel| pixel == [30, 90, 200, 255])
+        );
     }
 }

@@ -48,6 +48,9 @@ pub struct StoredSettings {
     pub video_volume: u8,
     pub video_muted: bool,
     pub video_loop: bool,
+    /// Desktop detail: ambient follows the playing video (Android has no
+    /// CPU frames and always stays on the static poster).
+    pub video_ambience: bool,
     /// Show the diagnostic performance overlay (UI/video frame pacing).
     pub perf_hud: bool,
     /// Grid layout: `waterfall` (masonry) or `justified` (full-width rows).
@@ -100,6 +103,7 @@ impl Default for StoredSettings {
             video_volume: 100,
             video_muted: false,
             video_loop: false,
+            video_ambience: true,
             perf_hud: false,
             grid_layout: "waterfall".to_owned(),
             smooth_scroll: true,
@@ -388,6 +392,7 @@ mod tests {
         assert_eq!(settings.video_volume, 100);
         assert!(!settings.video_muted);
         assert!(!settings.video_loop);
+        assert!(settings.video_ambience, "old files default ambience on");
         assert!(!settings.perf_hud);
         assert!(
             settings.edge_paging,

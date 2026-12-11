@@ -78,7 +78,7 @@ Source-only repo for now; no releases yet.
 
 ## Commands
 
-- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (408; +9 `leaf-pasteboard`, +4 `leaf-ui`; core via `core/Cargo.toml`, its `avif_media_decodes_for_ui_shells` fails pre-existing under the rune workspace's `default-features = false` core build, unrelated).
+- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (417; +9 `leaf-pasteboard`, +4 `leaf-ui`; core via `core/Cargo.toml`, its `avif_media_decodes_for_ui_shells` fails pre-existing under the rune workspace's `default-features = false` core build, unrelated).
 - Compiler cache: `kache` via `rustc-wrapper` in `~/.cargo/config.toml`
   (machine-global, wrapper line only — do not run `kache init`: no fish
   shims, daemon, or auto-delete wanted). Content-addressed store with
@@ -448,7 +448,23 @@ Source-only repo for now; no releases yet.
   continue to the headroom cap); `Zoom::reset` keeps the native
   size/ceiling so an Escape reset doesn't drop the cap.
   Ambient is one 64 px box-blurred `Pixels` texture — keep the baked recipe
-  (owned static source). Live chrome frost is `El::backdrop_blur`, which
+  (owned static source). Desktop video ambience (`video_ambience` setting,
+  default on): while a settled detail page shows a playing/paused/ended video,
+  the ambient source is replaced by a live sample of the latest worker
+  frame (`state/detail/ambient.rs` `poll_video_ambilight` → `Pixels::
+  with_rgba` borrow, centre-sampled `prepare_sampled`, same 3-pass blur +
+  wash) at ~10 fps, gated on the session `frame_seq` + handle id and an
+  identical-image check (no texture swap, no flicker); the pager blend key
+  carries the sample revision. Sampling pauses while the pager drags/
+  settles or a dismiss owns the page, and resumes on the settled page;
+  the poster stays underneath until the first frame lands. Setting
+  `video_ambience` (default on, desktop-only toggle) disables sampling
+  and falls back to the poster. Android keeps the static poster ambient:
+  its frames are `AHardwareBuffer`s in a `NativeSurface` with no CPU
+  pixels, and a GPU readback/blit per sample is not worth it — revisit
+  only with a cheap readback path. Headless proof: `--open 10` fixture
+  video at 2.5 s, ambience on vs off top-band gradient vs uniform poster.
+  Live chrome frost is `El::backdrop_blur`, which
   exists at the pin (batched, compact union copy, CPU-parity); `El::shader`
   never receives backdrop pixels and `system_material` falls back to fill
   on Android. Every frosted surface runs the shared vibrancy chain

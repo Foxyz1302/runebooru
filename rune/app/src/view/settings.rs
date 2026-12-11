@@ -462,6 +462,15 @@ pub(crate) fn settings_panel(
         .child(toggle("hud-toggle", "hud", settings.perf_hud, theme, |s| {
             s.toggle_hud()
         }));
+    if !cfg!(target_os = "android") {
+        panel = panel.child(toggle(
+            "video-ambience-toggle",
+            "video ambience",
+            settings.video_ambience,
+            theme,
+            |s| s.toggle_video_ambience(),
+        ));
+    }
     // Desktop keyboard bindings (state::shortcuts). Listed exactly as
     // implemented; absent on Android, where there is no keyboard.
     if !cfg!(target_os = "android") {

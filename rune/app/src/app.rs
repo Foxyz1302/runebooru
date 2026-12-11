@@ -395,6 +395,12 @@ pub fn poll(shell: &mut Shell, now: f64, tx: &mut Tx) -> bool {
         if shell.refresh_detail_ambient() {
             changed = true;
         }
+        // A live video frame that arrived inside the ambience throttle
+        // window (e.g. a paused seek) gets exactly one wake at its due
+        // time; playing video already wakes per frame.
+        if let Some(due) = shell.detail_ambient_wake_due(now) {
+            tx.wake_after(due);
+        }
     }
 
     if shell.page == Page::Grid {
