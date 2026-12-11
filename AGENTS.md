@@ -76,7 +76,7 @@ Source-only repo for now; no releases yet.
 
 ## Commands
 
-<- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (308).
+<- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (320).
 - Compiler cache: `kache` via `rustc-wrapper` in `~/.cargo/config.toml`
   (machine-global, wrapper line only — do not run `kache init`: no fish
   shims, daemon, or auto-delete wanted). Content-addressed store with
@@ -232,6 +232,19 @@ Source-only repo for now; no releases yet.
   survives Loading→Ready); the seen set is claimed in `drain_thumbs`,
   consumed by the builder, and cleared on every visible-grid reset —
   toggling fade off keeps the plain card image and claims no state.
+- Grid scroll position is post-anchored, not pixel-based
+  (`layout::ScrollAnchor`: first tile crossing the viewport top +
+  in-tile fraction). `relayout()` captures the anchor from the
+  settled offset/rects before re-packing and re-resolves it after,
+  arming the poll restore that commands Rune's viewport, because a
+  width change re-packs columns and tile heights under a stale pixel
+  offset (the owner's lost-place-on-resize/rotation report). Detail
+  close (`saved_grid_anchor` captured in `open_detail`) and
+  search-stack frames (`scroll_anchor`, anchor-over-pixels
+  precedence with the pixel offset as fallback when the post is
+  gone) use the same anchor. It guarantees the top edge still cuts
+  the anchored tile at the same fraction; another column's tile may
+  also cross the edge after a re-pack.
 - Animated detail images decode the Native tier on every platform
   (`ImageCache::file` keeps motion; `file_scaled` decodes frame 0 only — that
   was the Android GIF freeze). Stills stay Display on Android even zoomed.
@@ -388,7 +401,9 @@ evicted) and searches the exact tag as the new top frame; a typed submit
 in the capsule replaces the top frame's query in place, so back still
 pops to the frame below. A frame is a core `SearchSnapshot`
 (query/posts/page/has_more/next_cursor/selection) with its source choice
-checked at pop, plus scroll offset, active tile, the guest-cap flag and
+checked at pop, plus scroll offset and its post anchor (anchor wins
+at pop when its post is present, so a rotation between push and pop
+restores the same post), active tile, the guest-cap flag and
 — when the push came from detail — `return_to`: the origin post
 (index+id) and sheet flag as captured at push. Back pops with
 posts/scroll/paging cursor intact and no new search (one generation

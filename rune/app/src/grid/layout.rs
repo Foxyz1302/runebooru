@@ -230,6 +230,71 @@ fn band_with_margin(tiles: &[Tile], offset: f32, viewport_height: f32, margin: f
     Band { first, last }
 }
 
+/// Post-based scroll anchor: the first tile not entirely above the
+/// viewport top, plus where inside that tile the offset sits. Pixel
+/// offsets do not survive a width change (column count and tile sizes
+/// re-pack every tile), so scroll preservation stores this instead.
+/// `fraction` is the in-tile position scaled by tile height, which
+/// rescales with the tile when the width changes; `delta_px` keeps the
+/// exact same-size restore and the above-tile case (offset in
+/// `top_inset` or in the spacing gap, where it is not inside any tile).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollAnchor {
+    pub id: PostId,
+    /// `(offset - tile_top) / tile_height`, clamped to `0..=1`; 0 when
+    /// the offset is above the tile (see `delta_px`).
+    pub fraction: f32,
+    /// `offset - tile_top` at capture, signed.
+    pub delta_px: f32,
+    /// Tile height at capture; an unchanged height restores by
+    /// `delta_px` exactly, a changed one by `fraction`.
+    pub tile_height: f32,
+}
+
+/// Anchor for `offset` over the current rects, or `None` when there is
+/// no laid-out tile to anchor to (empty list, or every rect still at
+/// its pre-layout zero size).
+pub fn scroll_anchor(tiles: &[Tile], offset: f32) -> Option<ScrollAnchor> {
+    if tiles.is_empty() || !offset.is_finite() {
+        return None;
+    }
+    let offset = offset.max(0.0);
+    let tile = tiles
+        .iter()
+        .find(|tile| tile.rect.bottom() > offset)
+        .or_else(|| tiles.iter().rev().find(|tile| tile.rect.height > 0.0))?;
+    if !(tile.rect.height > 0.0) {
+        return None;
+    }
+    let delta_px = offset - tile.rect.y;
+    let fraction = if delta_px >= 0.0 {
+        (delta_px / tile.rect.height).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    Some(ScrollAnchor {
+        id: tile.id,
+        fraction,
+        delta_px,
+        tile_height: tile.rect.height,
+    })
+}
+
+/// Pixel offset inside `anchor`'s tile under the current rects, or
+/// `None` when the anchored post is no longer in the list. For an
+/// in-tile anchor the result cuts the tile at the captured fraction,
+/// so the anchored post is still at the viewport top after a
+/// re-pack (another column's tile may cross the top edge too; no
+/// single post owns the edge in both layouts).
+pub fn offset_for_anchor(tiles: &[Tile], anchor: &ScrollAnchor) -> Option<f32> {
+    let tile = tiles.iter().find(|tile| tile.id == anchor.id)?;
+    if anchor.delta_px < 0.0 || tile.rect.height == anchor.tile_height {
+        Some(tile.rect.y + anchor.delta_px)
+    } else {
+        Some(tile.rect.y + anchor.fraction * tile.rect.height)
+    }
+}
+
 /// Ids inside `band`, for thumbnail LRU protection.
 pub fn band_ids(tiles: &[Tile], band: Band) -> Vec<PostId> {
     let first = band.first.min(tiles.len());
@@ -710,6 +775,109 @@ mod tests {
             assert_eq!(band(&remounted, offset, 800.0), before);
             assert_eq!(band_ids(&remounted, before), band_ids(&tiles, before));
         }
+    }
+
+    #[test]
+    fn scroll_anchor_round_trips_at_the_same_size() {
+        let spec = GridSpec::default();
+        let tiles = grid_tiles(120, &spec);
+        let offset = tiles[30].rect.y + tiles[30].rect.height * 0.4;
+        let anchor = scroll_anchor(&tiles, offset).expect("laid-out anchor");
+        assert_eq!(anchor.id, tiles[30].id);
+        assert!(
+            (anchor.fraction - 0.4).abs() < 0.01,
+            "fraction {}",
+            anchor.fraction
+        );
+        let restored = offset_for_anchor(&tiles, &anchor).expect("anchor tile present");
+        assert!(
+            (restored - offset).abs() < 0.01,
+            "same-size restore is exact: {restored} vs {offset}"
+        );
+        assert_eq!(
+            scroll_anchor(&tiles, restored).expect("re-anchor").id,
+            anchor.id
+        );
+    }
+
+    #[test]
+    fn scroll_anchor_fraction_rescales_to_a_new_width() {
+        let spec = GridSpec::default();
+        let mut tiles = grid_tiles(120, &spec);
+        let offset = tiles[30].rect.y + tiles[30].rect.height * 0.4;
+        let anchor = scroll_anchor(&tiles, offset).expect("laid-out anchor");
+
+        // 1280 -> 800 viewport: tile width, heights and tops all move.
+        layout_tiles(
+            &mut tiles,
+            GridMode::Waterfall,
+            spec.content_width(800.0),
+            &spec,
+        );
+        let restored = offset_for_anchor(&tiles, &anchor).expect("anchor tile present");
+        let tile = tiles
+            .iter()
+            .find(|tile| tile.id == anchor.id)
+            .expect("tile");
+        assert!(
+            tile.rect.y <= restored && restored < tile.rect.bottom(),
+            "restore lands inside the anchor tile: {restored} in {:?}",
+            tile.rect
+        );
+        // The invariant a single-post anchor can promise in a
+        // staggered packing: the viewport top still cuts the anchor
+        // tile at the same in-tile fraction. (Another column's tile
+        // may also cross the top edge after a re-pack; no single post
+        // owns the edge in both layouts.)
+        let fraction = (restored - tile.rect.y) / tile.rect.height;
+        assert!(
+            (fraction - anchor.fraction).abs() < 0.01,
+            "in-tile fraction preserved: {fraction} vs {}",
+            anchor.fraction
+        );
+    }
+
+    #[test]
+    fn scroll_anchor_above_the_first_tile_keeps_its_pixel_delta() {
+        let spec = GridSpec::default();
+        let mut tiles = grid_tiles(20, &spec);
+        let anchor = scroll_anchor(&tiles, 0.0).expect("top anchor");
+        assert_eq!(anchor.id, tiles[0].id);
+        assert!(
+            anchor.delta_px < 0.0,
+            "at the top the offset sits in the inset above tile 0: {anchor:?}"
+        );
+        assert_eq!(offset_for_anchor(&tiles, &anchor), Some(0.0));
+
+        layout_tiles(
+            &mut tiles,
+            GridMode::Waterfall,
+            spec.content_width(390.0),
+            &spec,
+        );
+        let restored = offset_for_anchor(&tiles, &anchor).expect("anchor tile present");
+        assert!(
+            (restored - 0.0).abs() < 0.01,
+            "the inset distance survives a width change: {restored}"
+        );
+    }
+
+    #[test]
+    fn scroll_anchor_missing_empty_and_unlaid_tiles_have_no_anchor() {
+        let spec = GridSpec::default();
+        let mut tiles = grid_tiles(20, &spec);
+        let anchor = scroll_anchor(&tiles, tiles[15].rect.y + 1.0).expect("anchor");
+        let rest = tiles.split_off(10);
+        assert_eq!(
+            offset_for_anchor(&tiles, &anchor),
+            None,
+            "post left the list"
+        );
+        drop(rest);
+        assert_eq!(scroll_anchor(&[], 0.0), None);
+        let unlaid = tiles_from_posts((1..=5u64).map(post));
+        assert_eq!(scroll_anchor(&unlaid, 0.0), None, "zero-size rects");
+        assert_eq!(scroll_anchor(&tiles, f32::NAN), None);
     }
 
     #[test]

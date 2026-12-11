@@ -315,6 +315,10 @@ impl Shell {
         }
         self.page = super::Page::Detail;
         self.grid.saved_grid_offset = self.grid.offset.get();
+        self.grid.saved_grid_anchor = {
+            let tiles = self.grid.tiles.borrow();
+            crate::grid::layout::scroll_anchor(&tiles, self.grid.saved_grid_offset)
+        };
         self.detail.index = index.min(count - 1);
         self.detail.pager_handoff = false;
         self.detail.chrome_toggle_at = None;

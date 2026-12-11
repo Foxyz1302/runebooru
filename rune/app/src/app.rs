@@ -375,7 +375,10 @@ pub fn poll(shell: &mut Shell, now: f64, tx: &mut Tx) -> bool {
             );
             let max_offset = (content - viewport).max(0.0);
             if max_offset > 0.0 {
-                let target = shell.grid.saved_grid_offset.clamp(0.0, max_offset);
+                // Anchor-first: a width change since the save (rotation
+                // in detail, a stack pop at a new width) must land on
+                // the saved post, not the saved pixel offset.
+                let target = shell.saved_scroll_target().clamp(0.0, max_offset);
                 tx.scroll_to_instant("grid-scroll", 0.0, target);
                 shell.grid.offset.set(target);
                 shell.grid.restore_scroll_frames =
