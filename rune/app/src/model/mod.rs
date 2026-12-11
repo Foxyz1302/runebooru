@@ -18,7 +18,7 @@ use leafbooru_core::fixtures::FixtureSource;
 use leafbooru_core::models::{MediaLocation, MediaVariant, Page, Post, PostId, SearchQuery};
 use leafbooru_core::net_source::{HttpBooru, SourceCredentials};
 use leafbooru_core::source::BooruSource;
-use leafbooru_core::state::AppState;
+use leafbooru_core::state::{AppState, SearchSnapshot};
 
 pub use leafbooru_core::{
     GUEST_POST_CAP, PAGE_SIZE, PAGE_SIZE_OPTIONS, normalize_page_size, page_size_at_index,
@@ -373,6 +373,22 @@ impl AppModel {
         }
         self.inner().state.apply_page(query, page);
         true
+    }
+
+    /// Snapshot the live search (posts and paging cursor) for the shell's
+    /// search stack. Media stays in the shared caches either way.
+    pub fn search_snapshot(&self) -> SearchSnapshot {
+        self.inner().state.snapshot()
+    }
+
+    /// Install a stack snapshot as the live search and return the new
+    /// generation. The bump invalidates search/more answers still in
+    /// flight for the frame being replaced; no search is issued, so the
+    /// restored frame resumes paging from its saved cursor as-is.
+    pub fn restore_search(&self, snapshot: SearchSnapshot) -> u64 {
+        let generation = self.search_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        self.inner().state.restore(snapshot);
+        generation
     }
 
     /// Append a page if it is still current. Returns the number of new posts.

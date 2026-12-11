@@ -416,6 +416,16 @@ pub(crate) fn on_key(shell: &mut Shell, key: &rune::KeyEvent, _tx: &mut Tx) -> b
         shell.settings.open = false;
         return true;
     }
+    // Grid back: pop the search stack. Android system back arrives here
+    // as Escape (RuneActivity -> dispatch_back_escape), so this is also
+    // the Android back path; in detail the branch below keeps its
+    // zoom/sheet/close precedence, one press at a time.
+    if matches!(key.key, rune::Key::Escape)
+        && shell.page == Page::Grid
+        && shell.pop_search_frame()
+    {
+        return true;
+    }
     if shell.page != Page::Detail {
         return false;
     }

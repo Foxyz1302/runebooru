@@ -113,8 +113,7 @@ pub(crate) fn detail_sheet(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) ->
                 .cursor(rune::Cursor::Pointer)
                 .on_press(move |s: &mut Shell| {
                     s.query.text = name.clone();
-                    s.close_detail();
-                    s.start_search(name.clone());
+                    s.push_search(name.clone());
                 })
                 .child(
                     el().size(7.0, 7.0)

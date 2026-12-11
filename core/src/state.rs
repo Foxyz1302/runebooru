@@ -9,6 +9,19 @@ use crate::models::{
 };
 use crate::source::BooruSource;
 
+/// A restorable copy of one search's paging state (see
+/// [`AppState::snapshot`]). Posts are cloned; media stays in the shared
+/// disk cache, so restoring one never re-decodes or re-fetches anything.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchSnapshot {
+    pub query: String,
+    pub page: u32,
+    pub posts: Vec<Post>,
+    pub has_more: bool,
+    pub next_cursor: Option<String>,
+    pub selected: Option<usize>,
+}
+
 /// UI-agnostic application state: query, paging, selection and cached
 /// media access. All calls are synchronous and local.
 pub struct AppState {
@@ -71,6 +84,30 @@ impl AppState {
         self.page = page.page;
         self.next_cursor = page.next_cursor;
         self.has_more = page.has_more && self.posts.len() > before;
+        self.last_error = None;
+    }
+
+    /// Everything needed to bring this search back exactly as it was,
+    /// paging cursor included. The page-size limit is not part of it:
+    /// later pages always request the currently configured size.
+    pub fn snapshot(&self) -> SearchSnapshot {
+        SearchSnapshot {
+            query: self.query.clone(),
+            page: self.page,
+            posts: self.posts.clone(),
+            has_more: self.has_more,
+            next_cursor: self.next_cursor.clone(),
+            selected: self.selected,
+        }
+    }
+
+    pub fn restore(&mut self, snapshot: SearchSnapshot) {
+        self.query = snapshot.query;
+        self.page = snapshot.page;
+        self.posts = snapshot.posts;
+        self.has_more = snapshot.has_more;
+        self.next_cursor = snapshot.next_cursor;
+        self.selected = snapshot.selected;
         self.last_error = None;
     }
 

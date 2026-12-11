@@ -137,7 +137,7 @@ impl Shell {
 
     /// Drop visible results and their in-flight work for a new generation.
     /// `start_search` and the auth-before-search source switch share this.
-    fn reset_visible_grid(&mut self, generation: u64) {
+    pub(crate) fn reset_visible_grid(&mut self, generation: u64) {
         self.grid.more_loading = false;
         self.grid.error = None;
         self.grid.guest_capped = false;

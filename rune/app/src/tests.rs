@@ -1844,3 +1844,369 @@ fn touch_swipe_still_scrolls_with_drag_to_scroll_on() {
     let (_, offset, _, _) = rt.state.test_grid_state();
     assert!(offset > 100.0, "opt-in drag did not scroll: offset {offset}");
 }
+
+fn stack_page(
+    ids: std::ops::RangeInclusive<u64>,
+    page: u32,
+    has_more: bool,
+    cursor: Option<&str>,
+) -> leafbooru_core::models::Page {
+    let source = FixtureSource::new(240);
+    let posts = ids
+        .map(|id| {
+            let mut post = source.post(id).expect("fixture post").clone();
+            post.source_id = id.to_string();
+            post
+        })
+        .collect();
+    leafbooru_core::models::Page {
+        posts,
+        page,
+        has_more,
+        next_cursor: cursor.map(str::to_owned),
+    }
+}
+
+/// Search A loaded by hand: query "cats", posts 1..=60 as page 2 with a
+/// saved keyset cursor, scrolled part-way with an active tile.
+fn shell_with_cats(env: &TestEnv) -> Shell {
+    let mut shell = env.shell();
+    let model = shell.model().expect("fixture model").clone();
+    let generation = model.begin_search("cats");
+    assert!(model.apply_page(
+        generation,
+        "cats".to_owned(),
+        stack_page(1..=60, 2, true, Some("cursor-a")),
+    ));
+    shell.adopt_posts();
+    shell.grid.viewport_width = 1280.0;
+    shell.relayout();
+    shell.grid.last_query = "cats".to_owned();
+    shell.query.text = "cats".to_owned();
+    shell.grid.offset.set(480.0);
+    shell.grid.active.set(Some(3));
+    shell
+}
+
+/// Land the page a `push_search`/`start_search` just requested, the way
+/// poll would when its answer arrives.
+fn land_top_page(
+    shell: &mut Shell,
+    query: &str,
+    ids: std::ops::RangeInclusive<u64>,
+    page: u32,
+    has_more: bool,
+    cursor: Option<&str>,
+) {
+    let model = shell.model().expect("fixture model").clone();
+    let generation = model.search_gen();
+    assert!(model.apply_page(
+        generation,
+        query.to_owned(),
+        stack_page(ids, page, has_more, cursor),
+    ));
+    shell.adopt_posts();
+    shell.relayout();
+    shell.grid.searching = false;
+}
+
+#[test]
+fn search_stack_tag_push_and_back_restores_frame() {
+    let env = TestEnv::new("stack-restore");
+    let mut shell = shell_with_cats(&env);
+    let model = shell.model().expect("fixture model").clone();
+    let a_posts = model.posts_snapshot();
+    assert_eq!(a_posts.len(), 60);
+    assert!(
+        shell.grid.content_height.get() > 480.0,
+        "the fixture grid is taller than the saved offset"
+    );
+
+    // Tag tap from detail: push A, close detail, search the tag as B.
+    shell.open_detail(0);
+    assert_eq!(shell.page, Page::Detail);
+    shell.query.text = "synthetic".to_owned();
+    shell.push_search("synthetic".to_owned());
+    assert_eq!(shell.search_stack.len(), 1, "the tag tap pushes a frame");
+    assert_eq!(shell.page, Page::Grid, "the push closes detail");
+    assert_eq!(shell.grid.last_query, "synthetic");
+    assert_eq!(model.query(), "synthetic");
+    assert_eq!(shell.search_stack[0].core.query, "cats");
+    assert_eq!(shell.search_stack[0].scroll_offset, 480.0);
+
+    land_top_page(&mut shell, "synthetic", 101..=120, 0, false, None);
+    assert_eq!(model.post_count(), 20);
+    let gen_before_pop = model.search_gen();
+
+    assert!(shell.pop_search_frame(), "back pops to A");
+    assert_eq!(shell.search_stack.len(), 0);
+    assert_eq!(shell.page, Page::Grid);
+    assert_eq!(model.query(), "cats");
+    assert_eq!(shell.query.text, "cats", "the capsule shows the restored query");
+    assert_eq!(shell.grid.last_query, "cats");
+    assert_eq!(
+        model.posts_snapshot(),
+        a_posts,
+        "A's posts come back exactly, with no refetch"
+    );
+    let tile_ids: Vec<u64> = shell.grid.tiles.borrow().iter().map(|tile| tile.id).collect();
+    assert_eq!(tile_ids, (1..=60).collect::<Vec<_>>());
+    assert_eq!(shell.grid.offset.get(), 480.0, "the scroll offset is restored");
+    assert_eq!(shell.grid.saved_grid_offset, 480.0);
+    assert_eq!(shell.grid.active.get(), Some(3), "the active tile is restored");
+    assert_eq!(model.page(), 2);
+    let next = model.next_page_query().expect("A resumes paging");
+    assert_eq!(next.tags, "cats");
+    assert_eq!(next.page, 3);
+    assert_eq!(
+        next.cursor.as_deref(),
+        Some("cursor-a"),
+        "paging resumes from A's saved cursor"
+    );
+    assert_eq!(
+        model.search_gen(),
+        gen_before_pop + 1,
+        "restore bumps the generation once to stale B's in-flight work \
+         and issues no new search"
+    );
+    assert!(!shell.grid.searching, "no search is running after a restore");
+
+    assert!(!shell.pop_search_frame(), "an empty stack does not pop");
+    assert_eq!(model.query(), "cats");
+
+    // Pushing the identical query is allowed.
+    shell.push_search("cats".to_owned());
+    assert_eq!(shell.search_stack.len(), 1);
+    assert_eq!(shell.search_stack[0].core.query, "cats");
+}
+
+#[test]
+fn search_stack_typed_submit_replaces_current_frame() {
+    let env = TestEnv::new("stack-replace");
+    let mut shell = shell_with_cats(&env);
+    assert_eq!(shell.search_stack.len(), 0);
+
+    shell.push_search("dogs".to_owned());
+    land_top_page(&mut shell, "dogs", 101..=120, 0, false, None);
+    assert_eq!(shell.search_stack.len(), 1);
+
+    shell.query.text = "birds".to_owned();
+    shell.submit();
+    assert_eq!(
+        shell.search_stack.len(),
+        1,
+        "a typed submit replaces the top frame instead of pushing"
+    );
+    assert_eq!(shell.grid.last_query, "birds");
+    let model = shell.model().expect("fixture model");
+    assert_eq!(model.query(), "birds");
+    assert_eq!(
+        shell.search_stack[0].core.query, "cats",
+        "the frame below is untouched, so back still returns to it"
+    );
+}
+
+#[test]
+fn search_stack_caps_at_16_and_evicts_oldest() {
+    let env = TestEnv::new("stack-cap");
+    let mut shell = shell_with_cats(&env);
+    for i in 1..=17 {
+        shell.push_search(format!("q{i}"));
+    }
+    assert_eq!(shell.search_stack.len(), 16, "the stack is capped at 16");
+    assert_eq!(
+        shell.search_stack[0].core.query, "q1",
+        "the oldest frame (cats) was evicted from the bottom"
+    );
+    assert_eq!(shell.search_stack.last().unwrap().core.query, "q16");
+    assert_eq!(shell.grid.last_query, "q17", "the live search is the last push");
+}
+
+#[test]
+fn search_stack_cleared_on_source_switch() {
+    let env = TestEnv::new("stack-switch");
+    let mut shell = shell_with_cats(&env);
+    shell.push_search("dogs".to_owned());
+    land_top_page(&mut shell, "dogs", 101..=120, 0, false, None);
+    assert_eq!(shell.search_stack.len(), 1);
+
+    hold_searches(&mut shell);
+    shell.switch_source(SourceChoice::Gelbooru);
+    let model = shell.model().expect("fixture model");
+    assert_eq!(model.choice(), SourceChoice::Gelbooru);
+    assert_eq!(
+        shell.search_stack.len(),
+        0,
+        "a source switch clears the whole stack"
+    );
+    assert!(shell.grid.searching, "the guest search for the new source runs");
+    assert!(!shell.pop_search_frame(), "nothing is left to pop");
+}
+
+#[test]
+fn search_stack_detail_round_trip_keeps_top_frame() {
+    let env = TestEnv::new("stack-detail");
+    let mut shell = shell_with_cats(&env);
+    let model = shell.model().expect("fixture model").clone();
+
+    shell.open_detail(0);
+    shell.query.text = "synthetic".to_owned();
+    shell.push_search("synthetic".to_owned());
+    land_top_page(&mut shell, "synthetic", 101..=120, 0, false, None);
+    assert_eq!(shell.search_stack.len(), 1);
+
+    shell.open_detail(0);
+    assert_eq!(shell.page, Page::Detail);
+    assert_eq!(
+        shell.search_stack.len(),
+        1,
+        "opening detail belongs to the top frame"
+    );
+    shell.close_detail();
+    assert_eq!(shell.page, Page::Grid);
+    assert_eq!(
+        shell.search_stack.len(),
+        1,
+        "closing detail does not pop the stack"
+    );
+    assert_eq!(model.query(), "synthetic", "still on B after detail closes");
+    assert_eq!(model.post_count(), 20);
+
+    assert!(shell.pop_search_frame(), "back from B's grid pops to A");
+    assert_eq!(model.query(), "cats");
+    assert_eq!(model.post_count(), 60);
+}
+
+#[test]
+fn search_stack_esc_pops_one_frame_and_back_chip_restores() {
+    let env = TestEnv::new("stack-esc");
+    let mut shell = env.shell_with_posts(60);
+    let model = shell.model().expect("fixture model").clone();
+    crate::app::setup(&mut shell, noop_waker());
+    let mut rt = rune::Runtime::new(shell, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+    rt.poll = Some(crate::app::poll);
+    rt.on_key = Some(crate::app::on_key);
+    rt.frame(0.0);
+    frame(&mut rt, 3);
+    assert!(rt.find("search-back").is_none(), "no chip at the bottom frame");
+
+    // Scroll A part-way, then tag-push B and C from detail, letting each
+    // real search land through poll.
+    rt.update(|_shell, tx| tx.scroll_to_instant("grid-scroll", 0.0, 480.0));
+    frame(&mut rt, 3);
+    let land = |rt: &mut rune::Runtime<Shell>| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (rt.state.grid.searching || rt.state.post_count() == 0)
+            && Instant::now() < deadline
+        {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(!rt.state.grid.searching, "the pushed search landed");
+    };
+    rt.update(|shell, _| {
+        shell.open_detail(0);
+        shell.push_search("synthetic".to_owned());
+    });
+    land(&mut rt);
+    assert_eq!(rt.state.search_stack.len(), 1);
+    assert_eq!(rt.state.post_count(), 20, "the page-size first page of B");
+    assert!(rt.find("search-back").is_some(), "the chip shows above the bottom");
+
+    rt.update(|shell, _| {
+        shell.open_detail(0);
+        shell.push_search("fixture".to_owned());
+    });
+    land(&mut rt);
+    assert_eq!(rt.state.search_stack.len(), 2);
+
+    let escape = || rune::KeyEvent {
+        key: rune::Key::Escape,
+        mods: rune::Mods::default(),
+    };
+    // Grid-focused Escape pops exactly one frame (to B, not through to A).
+    rt.update(|_shell, tx| tx.focus("grid-scroll", false));
+    frame(&mut rt, 2);
+    rt.key(escape());
+    frame(&mut rt, 3);
+    assert_eq!(
+        rt.state.search_stack.len(),
+        1,
+        "one Escape pops one frame"
+    );
+    assert_eq!(rt.state.grid.last_query, "synthetic", "back on B");
+    assert_eq!(rt.state.post_count(), 20);
+
+    // Unfocused Escape reaches app on_key (the Android system-back path)
+    // and pops to A with its scroll restored.
+    rt.update(|_shell, tx| tx.blur());
+    frame(&mut rt, 2);
+    rt.key(escape());
+    frame(&mut rt, 10);
+    assert_eq!(rt.state.search_stack.len(), 0);
+    assert_eq!(rt.state.grid.last_query, "", "back on A");
+    assert_eq!(rt.state.post_count(), 60, "A's posts are back, no refetch");
+    assert!(rt.find("search-back").is_none());
+    let offset = rt.state.grid.offset.get();
+    assert!(
+        (offset - 480.0).abs() < 1.0,
+        "A's scroll offset is restored: {offset}"
+    );
+    let generation = model.search_gen();
+    frame(&mut rt, 10);
+    assert_eq!(
+        model.search_gen(),
+        generation,
+        "the restore issued no search of its own"
+    );
+
+    // The visible chip pops too.
+    rt.update(|shell, _| shell.push_search("fixture".to_owned()));
+    land(&mut rt);
+    assert_eq!(rt.state.search_stack.len(), 1);
+    let (rect, _) = rt.presented("search-back").expect("the back chip shows");
+    rt.pointer_down(rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+    rt.pointer_up(rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+    frame(&mut rt, 5);
+    assert_eq!(rt.state.search_stack.len(), 0, "the chip pops the frame");
+    assert_eq!(rt.state.post_count(), 60, "the chip restored A");
+    assert_eq!(rt.state.grid.last_query, "");
+}
+
+#[test]
+fn search_stack_back_chip_fits_compact_width() {
+    let env = TestEnv::new("stack-compact");
+    let mut shell = env.shell_with_posts(60);
+    crate::app::setup(&mut shell, noop_waker());
+    let mut rt = rune::Runtime::new(shell, view, (390.0, 844.0), rune::Env::new(true, 3.0));
+    rt.poll = Some(crate::app::poll);
+    rt.on_key = Some(crate::app::on_key);
+    rt.frame(0.0);
+    frame(&mut rt, 3);
+    assert!(rt.find("search-back").is_none());
+
+    rt.update(|shell, _| {
+        shell.open_detail(0);
+        shell.push_search("synthetic".to_owned());
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while (rt.state.grid.searching || rt.state.post_count() == 0) && Instant::now() < deadline {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.search_stack.len(), 1);
+    let (back, _) = rt.presented("search-back").expect("the chip shows when compact");
+    assert!(
+        back[0] >= 0.0 && back[0] + back[2] <= 390.0 && back[1] + back[3] <= 844.0,
+        "the chip fits a phone-width window: {back:?}"
+    );
+    let (query, _) = rt.presented("query").expect("the search field still shows");
+    assert!(
+        query[0] >= back[0] + back[2] && query[0] + query[2] <= 390.0 + 0.5,
+        "the search field fits beside the chip: {query:?} after {back:?}"
+    );
+
+    rt.pointer_down(back[0] + back[2] / 2.0, back[1] + back[3] / 2.0);
+    rt.pointer_up(back[0] + back[2] / 2.0, back[1] + back[3] / 2.0);
+    frame(&mut rt, 5);
+    assert_eq!(rt.state.search_stack.len(), 0, "the compact chip pops");
+    assert_eq!(rt.state.post_count(), 60, "the compact chip restored A");
+}

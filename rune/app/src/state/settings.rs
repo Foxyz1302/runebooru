@@ -135,6 +135,8 @@ impl Shell {
         if model.switch_source(choice).is_err() {
             return;
         }
+        // Frames hold the old source's posts; a switch starts a fresh stack.
+        self.search_stack.clear();
         self.cancel_auth();
         self.settings.open = true;
         self.settings.auth_status.clear();
