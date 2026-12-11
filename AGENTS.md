@@ -495,3 +495,30 @@ whole stack; frames keep their loaded posts regardless of later
 page-size changes. Long-press add/exclude is still open (audit #3):
 when wired it mutates the current query in place, no push. Tests:
 `tests::search_stack_*`.
+
+## Phone test backlog (batched; phone is intermittent — see Testing split)
+
+Pending on-device checks, accumulated 2026-12-11:
+- Frosted glass: capsule fps during grid fling (σ10 moving backdrop);
+  detail chips first-gesture/swipe cost; sheet scroll cost at σ16; video
+  bar over 1080p60 portrait vs σ0; legibility over white/black art;
+  reduced-transparency OS setting (fill-only look).
+- Search stack: Android system back pops (incl. origin-detail reopen for
+  image and video posts); text-field first-press blur behaviour.
+- Copy/menu/pasteboard: Android image copy paste into another app
+  (provider declared), toast size vs pasted size; menu row set on Android
+  (no original-file/frame rows expected); GIF copy format after fix.
+- Video/media regression after pin bump: fixture 4K60 landscape
+  (baseline p50 17.6/p95 34.0) and capped vertical (16.7/25.3) re-measure;
+  animated WebP playback; huge-panorama (>8192px) decode after fix.
+- Grid: real rotation anchor; tile fade-in cost at 120 Hz (toggle off
+  comparison); dynamic zoom pinch feel on hi-res vs small images.
+- Shell: immersive system bars in detail, IME/search focus, bottom_ui.
+
+## Autonomous verification gaps (harness cannot prove; desktop eyeball)
+
+Real clipboard paste into other apps, OS cursor hide/show, visual feel of
+animations (sheet slide, tile fade, stack slide, return ring, frosted
+blur visibility/legibility), copy-menu anchoring/look, digit-column
+alignment. Desktop-first by design (Testing split); phone only where the
+backlog above says so.
