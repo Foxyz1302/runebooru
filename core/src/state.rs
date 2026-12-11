@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use crate::cache::DiskCache;
 use crate::models::{
-    CoreError, MediaData, MediaLocation, MediaVariant, Page, Post, PostId, Result, SearchQuery,
+    CoreError, MediaData, MediaLocation, MediaVariant, PAGE_SIZE, Page, Post, PostId, Result,
+    SearchQuery, normalize_page_size,
 };
 use crate::source::BooruSource;
 
@@ -34,7 +35,7 @@ impl AppState {
             has_more: false,
             selected: None,
             last_error: None,
-            limit: 20,
+            limit: PAGE_SIZE,
             next_cursor: None,
         }
     }
@@ -113,6 +114,14 @@ impl AppState {
     /// (instead of `search`/`load_more`) must use this for the first page too.
     pub fn page_size(&self) -> u32 {
         self.limit
+    }
+
+    /// Set the requested page size for subsequent searches and pages. The
+    /// value snaps to a `PAGE_SIZE_OPTIONS` entry so a raw stored setting
+    /// can be passed straight in. Applies to the next request; posts
+    /// already loaded keep the size they were fetched with.
+    pub fn set_page_size(&mut self, limit: u32) {
+        self.limit = normalize_page_size(limit);
     }
 
     pub fn posts(&self) -> &[Post] {

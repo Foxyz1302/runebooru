@@ -11,7 +11,7 @@ use crate::grid::drag::DragScroll;
 use crate::grid::layout::{self, Band, GridMode, GridSpec, NearEndLatch};
 use crate::grid::thumbs::ThumbPool;
 use crate::grid::tile::{self, Tile, TileState};
-use crate::model::{PAGE_SIZE, SourceChoice};
+use crate::model::SourceChoice;
 use crate::util::env::{no_overlays, thumb_log};
 use crate::view::grid::items::GridItems;
 
@@ -192,7 +192,7 @@ impl Shell {
             SourceChoice::Sankaku => 1,
             _ => 0,
         };
-        let limit = PAGE_SIZE;
+        let limit = model.page_size();
         self.tasks.search.request(
             (generation, query, initial, limit),
             move |(generation, query, initial, limit)| {

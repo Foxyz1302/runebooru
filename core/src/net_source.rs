@@ -1183,6 +1183,34 @@ mod tests {
     }
 
     #[test]
+    fn parse_uses_the_requested_limit_for_has_more() {
+        // 30 matching posts in total, served 30 at a time: a full page at
+        // the requested size means more may follow, a short page does not.
+        let gelbooru_posts: Vec<Value> = (1..=30)
+            .map(|id| serde_json::json!({"id": id.to_string()}))
+            .collect();
+        let gelbooru = serde_json::json!({
+            "@attributes": {"count": "30"},
+            "post": gelbooru_posts,
+        });
+        let (posts, more) = HttpBooru::parse_gelbooru(&gelbooru, 0, 40);
+        assert_eq!(posts.len(), 30);
+        assert!(!more, "30 posts is a short page at limit 40");
+        let (_, more) = HttpBooru::parse_gelbooru(&gelbooru, 0, 30);
+        assert!(more, "30 posts fills a page at limit 30");
+
+        let sankaku_posts: Vec<Value> = (1..=30)
+            .map(|id| serde_json::json!({"id": id.to_string()}))
+            .collect();
+        let sankaku = serde_json::json!({"data": sankaku_posts});
+        let (posts, more) = HttpBooru::parse_sankaku(&sankaku, 1, 40);
+        assert_eq!(posts.len(), 30);
+        assert!(!more, "30 posts is a short page at limit 40");
+        let (_, more) = HttpBooru::parse_sankaku(&sankaku, 1, 30);
+        assert!(more, "30 posts fills a page at limit 30");
+    }
+
+    #[test]
     fn sankaku_parses_extended_fields() {
         let value = serde_json::json!({
             "data": [{
@@ -1381,7 +1409,7 @@ mod tests {
         assert!(params.iter().any(|(k, v)| k == "tags" && v == "alpha"));
         assert!(params.iter().any(|(k, _)| k == "api_key"));
         assert!(params.iter().any(|(k, _)| k == "user_id"));
-        let sankaku = HttpBooru::new(BooruKind::Sankaku, credentials).unwrap();
+        let sankaku = HttpBooru::new(BooruKind::Sankaku, Arc::clone(&credentials)).unwrap();
         let params = sankaku.query_params(&SearchQuery::new("alpha").with_page(1));
         assert!(params.iter().any(|(k, v)| k == "page" && v == "1"));
         assert!(params.iter().any(|(k, v)| k == "lang" && v == "en"));
@@ -1393,6 +1421,15 @@ mod tests {
                 .with_cursor(Some("cursor-value".to_owned())),
         );
         assert!(params.iter().any(|(k, v)| k == "next" && v == "cursor-value"));
+
+        // A non-default page size reaches both sources verbatim, cursor
+        // paging included.
+        let gelbooru = HttpBooru::new(BooruKind::Gelbooru, credentials).unwrap();
+        let params = gelbooru.query_params(&SearchQuery::new("alpha").with_limit(40));
+        assert!(params.iter().any(|(k, v)| k == "limit" && v == "40"));
+        let params = sankaku
+            .query_params(&SearchQuery::new("alpha").with_page(1).with_limit(40));
+        assert!(params.iter().any(|(k, v)| k == "limit" && v == "40"));
         assert_eq!(BooruKind::Gelbooru.initial_page(), 0);
         assert_eq!(BooruKind::Sankaku.initial_page(), 1);
         assert_eq!(SearchQuery::new("x").limit, 20);

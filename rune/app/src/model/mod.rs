@@ -20,7 +20,10 @@ use leafbooru_core::net_source::{HttpBooru, SourceCredentials};
 use leafbooru_core::source::BooruSource;
 use leafbooru_core::state::AppState;
 
-pub use leafbooru_core::{GUEST_POST_CAP, PAGE_SIZE};
+pub use leafbooru_core::{
+    GUEST_POST_CAP, PAGE_SIZE, PAGE_SIZE_OPTIONS, normalize_page_size, page_size_at_index,
+    page_size_index,
+};
 pub use source::SourceChoice;
 
 use settings_saver::SettingsSaver;
@@ -227,10 +230,11 @@ impl AppModel {
             }
         }
         let (source, http) = build_source(choice, &credentials).map_err(|e| e.to_string())?;
-        let state = AppState::new(
+        let mut state = AppState::new(
             source.clone(),
             DiskCache::new(&cache_root).map_err(|e| e.to_string())?,
         );
+        state.set_page_size(settings.page_size);
         Ok(Self {
             inner: Mutex::new(Inner {
                 state,
@@ -352,7 +356,9 @@ impl AppModel {
     /// Start a new search generation (clears the visible list).
     pub fn begin_search(&self, query: &str) -> u64 {
         let generation = self.search_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let page_size = self.page_size();
         let mut inner = self.inner();
+        inner.state.set_page_size(page_size);
         inner.state.clear();
         inner.state.set_query(query.to_owned());
         generation
@@ -378,11 +384,36 @@ impl AppModel {
     }
 
     pub fn next_page_query(&self) -> Option<SearchQuery> {
-        self.inner().state.next_page_query()
+        let limit = self.page_size();
+        self.inner()
+            .state
+            .next_page_query()
+            .map(|query| query.with_limit(limit))
     }
 
+    /// The page size searches request: the stored setting, snapped to a
+    /// `PAGE_SIZE_OPTIONS` entry. Read fresh so a settings change applies
+    /// to the next search or page without a restart.
     pub fn page_size(&self) -> u32 {
-        PAGE_SIZE
+        let stored = self
+            .settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .page_size;
+        normalize_page_size(stored)
+    }
+
+    /// Store a new page size (normalized), sync the paging state and
+    /// persist. Loaded posts keep the size they were fetched with; the
+    /// next search or page uses the new one.
+    pub fn set_page_size(&self, limit: u32) {
+        let next = normalize_page_size(limit);
+        {
+            let mut settings = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+            settings.page_size = next;
+        }
+        self.inner().state.set_page_size(next);
+        self.persist_settings();
     }
 
     pub fn has_more(&self) -> bool {
@@ -622,11 +653,14 @@ impl AppModel {
                 SourceCredentials::default();
         }
         let (source, http) = build_source(choice, &self.credentials).map_err(|e| e.to_string())?;
+        let page_size = self.page_size();
         let mut inner = self.inner();
-        inner.state = AppState::new(
+        let mut state = AppState::new(
             source.clone(),
             DiskCache::new(&self.cache_root).map_err(|e| e.to_string())?,
         );
+        state.set_page_size(page_size);
+        inner.state = state;
         inner.source = source;
         inner.http = http;
         inner.choice = choice;

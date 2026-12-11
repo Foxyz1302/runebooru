@@ -76,7 +76,7 @@ Source-only repo for now; no releases yet.
 
 ## Commands
 
-- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (209).
+- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (211).
 - Compiler cache: `kache` via `rustc-wrapper` in `~/.cargo/config.toml`
   (machine-global, wrapper line only — do not run `kache init`: no fish
   shims, daemon, or auto-delete wanted). Content-addressed store with
@@ -239,6 +239,12 @@ Source-only repo for now; no releases yet.
   reinstalls that must preserve app data need the existing debug keystore
   copied into `rune/android/build/` first, else `adb install -r` fails
   with `INSTALL_FAILED_UPDATE_INCOMPATIBLE`.
+- Search page size (`page_size`, default 20) is Flutter's discrete
+  `[5,10,15,20,30,40,50,75,100]` for both sources, stored verbatim and
+  normalized (nearest option, ties smaller) at the point of use; it applies
+  to the next search/page, with no live refetch. Sankaku's guest cap stays
+  post-count-based (`at_guest_limit`, >= 200 posts), so sizes that do not
+  divide 200 (75) can overshoot into one more page before the cap applies.
 - Credentials live in the local config in plain text; never log them.
 - Fixtures are synthetic by design; never commit real-post media as fixtures.
   README screenshots are owner-provided device captures and may show real

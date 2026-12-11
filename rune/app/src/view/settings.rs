@@ -4,7 +4,7 @@ use rune::tok::{self, type_};
 use rune::{El, ScrollSpec, col, el, row, text, text_input};
 
 use crate::grid::layout::GridMode;
-use crate::model::SourceChoice;
+use crate::model::{PAGE_SIZE_OPTIONS, SourceChoice, page_size_index};
 use crate::state::{AuthPhase, Shell};
 use crate::util::env;
 use crate::util::format::format_bytes;
@@ -301,6 +301,17 @@ pub(crate) fn settings_panel(
             1.0,
             theme,
             |s, value| s.set_row_height(value),
+        ))
+        .child(slider_row(
+            "posts per page",
+            format!("{} posts", model.page_size()),
+            "page-size-slider",
+            page_size_index(settings.page_size) as f32,
+            0.0,
+            (PAGE_SIZE_OPTIONS.len() - 1) as f32,
+            1.0,
+            theme,
+            |s, value| s.set_page_size_index(value),
         ));
     // Drag-to-scroll is a desktop mouse affordance; on Android it would
     // claim the touch pan instead of scrolling, so don't offer it there.
@@ -573,6 +584,7 @@ mod tests {
             "source-sankaku",
             "tile-slider",
             "row-slider",
+            "page-size-slider",
             "drag-toggle",
             "edge-paging-toggle",
             "volume-slider",
@@ -598,6 +610,7 @@ mod tests {
             "layout-justified",
             "tile-slider",
             "row-slider",
+            "page-size-slider",
             "drag-toggle",
             "edge-paging-toggle",
             "bottom-ui-toggle",

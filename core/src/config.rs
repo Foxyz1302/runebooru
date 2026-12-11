@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::models::{CoreError, Result};
+use crate::models::{CoreError, PAGE_SIZE, Result};
 
 pub const SOURCE_FIXTURE: &str = "fixture";
 pub const SOURCE_GELBOORU: &str = "gelbooru";
@@ -72,6 +72,16 @@ pub struct StoredSettings {
     pub waterfall_tile_width: u32,
     /// Blurred tile thumbnails behind the tag/info chips (frosted glass).
     pub frosted_tags: bool,
+    /// Posts requested per search page (the Flutter `postsPerPage`): the UI
+    /// only writes a `PAGE_SIZE_OPTIONS` value, but the file stores whatever
+    /// it is given and shells normalize at the point of use. Old files
+    /// without the field load the pre-setting behaviour (20).
+    #[serde(default = "default_page_size")]
+    pub page_size: u32,
+}
+
+fn default_page_size() -> u32 {
+    PAGE_SIZE
 }
 
 impl Default for StoredSettings {
@@ -95,6 +105,7 @@ impl Default for StoredSettings {
             justified_row_height: 220,
             waterfall_tile_width: 280,
             frosted_tags: true,
+            page_size: PAGE_SIZE,
         }
     }
 }
@@ -291,6 +302,10 @@ mod tests {
             settings.edge_paging,
             "an old file keeps the current edge-paging default"
         );
+        assert_eq!(
+            settings.page_size, 20,
+            "an old file without page_size keeps the pre-setting page size"
+        );
         // The rest of the document survives too.
         assert_eq!(
             settings.account(SOURCE_SANKAKU).user,
@@ -330,6 +345,23 @@ mod tests {
         assert_eq!(loaded, settings);
         assert_eq!(loaded.preload_neighbors, 3);
         assert_eq!(loaded.large_image_mb, 50);
+    }
+
+    #[test]
+    fn page_size_round_trips_and_defaults() {
+        assert_eq!(StoredSettings::default().page_size, 20);
+        let path = temp_path();
+        let mut settings = StoredSettings::default();
+        settings.page_size = 40;
+        save_settings_to(&path, &settings).unwrap();
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded, settings);
+        assert_eq!(loaded.page_size, 40);
+
+        // A hand-written non-default value loads verbatim; shells normalize.
+        let written: StoredSettings = serde_json::from_str(r#"{"page_size": 75}"#).unwrap();
+        assert_eq!(written.page_size, 75);
+        assert_eq!(written.source, SOURCE_FIXTURE);
     }
 
     #[test]
