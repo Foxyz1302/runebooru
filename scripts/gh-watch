@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""Print NEW upstream activity only: unread notifications + new comments on
+tracked anomalyco/rune threads. Silent (no output) when nothing new.
+
+State: ~/.cache/runebooru/gh-watch.json (last-seen comment ids per thread,
+seen notification ids). First run seeds the baseline silently.
+Usage: gh-watch [--force]   (--force re-seeds baseline, prints nothing)
+"""
+import json
+import os
+import subprocess
+import sys
+
+STATE = os.path.expanduser("~/.cache/runebooru/gh-watch.json")
+TRACKED = [
+    ("anomalyco/rune#6176", "repos/anomalyco/rune/issues/6176/comments"),
+    ("anomalyco/rune#6123", "repos/anomalyco/rune/issues/6123/comments"),
+    ("anomalyco/rune#2360", "repos/anomalyco/rune/issues/2360/comments"),
+]
+ME = "Foxyz1302"
+
+
+def gh_api(path):
+    out = subprocess.run(["gh", "api", path], capture_output=True, text=True, timeout=60)
+    if out.returncode != 0:
+        return None
+    try:
+        return json.loads(out.stdout)
+    except json.JSONDecodeError:
+        return None
+
+
+def first_line(body):
+    body = (body or "").strip()
+    line = next((ln.strip() for ln in body.splitlines() if ln.strip()), "")
+    return line[:160]
+
+
+def main():
+    force = "--force" in sys.argv
+    state = {}
+    if os.path.exists(STATE) and not force:
+        try:
+            state = json.load(open(STATE))
+        except Exception:
+            state = {}
+    seen_threads = state.get("threads", {})
+    seen_notifs = set(state.get("notifs", []))
+    new_state = {"threads": {}, "notifs": sorted(seen_notifs)[-200:]}
+    lines = []
+
+    first_run = not seen_threads and not seen_notifs
+
+    for label, path in TRACKED:
+        comments = gh_api(path) or []
+        if not comments:
+            new_state["threads"][label] = seen_threads.get(label, 0)
+            continue
+        latest_id = comments[-1]["id"]
+        new_state["threads"][label] = latest_id
+        if first_run or force:
+            continue
+        last_seen = seen_threads.get(label, 0)
+        for c in comments:
+            if c["id"] > last_seen and c["user"]["login"] != ME:
+                tag = " [needs_decision]" if "needs_decision" in (c.get("body") or "") else ""
+                lines.append(
+                    f"NEW {label} {c['user']['login']} {c['created_at']}{tag}: "
+                    f"{first_line(c.get('body'))}\n  {c['html_url']}"
+                )
+
+    notifs = gh_api("notifications") or []
+    if not first_run and not force:
+        for n in notifs:
+            if n["id"] not in seen_notifs:
+                subj = n.get("subject", {})
+                lines.append(
+                    f"NOTIF {n.get('reason')} {n['repository']['full_name']} "
+                    f"{subj.get('type')}: {subj.get('title')}"
+                )
+    for n in notifs:
+        seen_notifs.add(n["id"])
+    new_state["notifs"] = sorted(seen_notifs)[-200:]
+
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    tmp = STATE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(new_state, f)
+    os.replace(tmp, STATE)
+
+    if lines and not first_run and not force:
+        print("\n".join(lines))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
