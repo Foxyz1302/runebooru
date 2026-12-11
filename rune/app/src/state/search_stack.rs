@@ -97,10 +97,11 @@ impl Shell {
     /// Push the current search and start `query` as the new top frame.
     fn snapshot_frame(&self) -> Option<SearchFrame> {
         let model = self.model()?;
-        // In detail the grid offset cell is stale; `open_detail` saved the
-        // grid's offset when the page opened.
+        // In detail the grid offset cell is stale and `saved_grid_offset`
+        // follows the pager; a frame must capture the pre-open grid state
+        // (snapshot runs before the push's own close, which never follows).
         let scroll_offset = if self.page == Page::Detail {
-            self.grid.saved_grid_offset
+            self.grid.open_grid_offset
         } else {
             self.grid.offset.get()
         };
@@ -146,7 +147,9 @@ impl Shell {
             self.search_stack.push(frame);
         }
         if self.page != Page::Grid {
-            self.close_detail();
+            // The snapshot above already captured the pre-open grid; this
+            // close must not follow the pager into it or ring the old post.
+            self.close_detail_no_follow();
         }
         self.start_search(query);
         self.grid.pending_content_anim = Some(ContentAnim::Forward);
@@ -229,6 +232,7 @@ impl Shell {
         self.grid.active.set(active.filter(|index| *index < len));
         self.grid.keyboard_focus.set(keyboard_focus);
         self.grid.saved_grid_offset = scroll_offset;
+        self.grid.open_grid_offset = scroll_offset;
         self.grid.restore_scroll_frames = 3;
         let max_offset =
             (self.grid.content_height.get() - self.grid.viewport_height.get()).max(0.0);

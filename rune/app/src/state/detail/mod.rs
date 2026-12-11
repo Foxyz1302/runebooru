@@ -117,6 +117,9 @@ pub(crate) struct DetailState {
     /// The page-level 64 px ambient texture and its per-post blur cache.
     pub(crate) ambient: DetailAmbient,
     pub(crate) index: usize,
+    /// Post index detail opened at. A close whose settled index still
+    /// equals this leaves the grid offset untouched; a moved index follows.
+    pub(crate) opened_index: usize,
     pub(crate) width: f32,
     pub(crate) height: f32,
     pub(crate) paths: HashMap<PostId, Result<PathBuf, String>>,
@@ -250,6 +253,7 @@ impl Default for DetailState {
             dismiss: Dismiss::default(),
             ambient: DetailAmbient::default(),
             index: 0,
+            opened_index: 0,
             width: 0.0,
             height: 0.0,
             paths: HashMap::new(),
@@ -315,7 +319,10 @@ impl Shell {
         }
         self.page = super::Page::Detail;
         self.grid.saved_grid_offset = self.grid.offset.get();
+        self.grid.open_grid_offset = self.grid.offset.get();
+        self.clear_return_highlight();
         self.detail.index = index.min(count - 1);
+        self.detail.opened_index = self.detail.index;
         self.detail.pager_handoff = false;
         self.detail.chrome_toggle_at = None;
         self.detail.chrome_toggle_fired = None;
@@ -345,8 +352,59 @@ impl Shell {
         crate::detail::video::set_system_immersive(true);
     }
 
+    /// Close to the grid at the last poll-clock stamp (`ui.now`): the
+    /// follow/highlight entry point for callers without a `Tx` (tests;
+    /// production callers pass a `Tx::clock` stamp to `close_detail_at`).
+    #[cfg(test)]
     pub(crate) fn close_detail(&mut self) {
+        let now = self.ui.now;
+        self.close_detail_inner(true, now);
+    }
+
+    /// Close to the grid, stamping the return highlight from `now` (a
+    /// `Tx::clock` reading; poll passes its own clock).
+    pub(crate) fn close_detail_at(&mut self, now: f64) {
+        self.close_detail_inner(true, now);
+    }
+
+    /// Close without follow or highlight: the tag-push and search-replace
+    /// paths, where the posts (or the frame below) are being replaced and
+    /// the snapshot already captured the pre-open grid state.
+    pub(crate) fn close_detail_no_follow(&mut self) {
+        self.close_detail_inner(false, self.ui.now);
+    }
+
+    fn close_detail_inner(&mut self, follow: bool, now: f64) {
+        // Resolve the settled post before any teardown: the grid return
+        // position and the highlight both name it. Live follow in
+        // `sync_detail` already moved `saved_grid_offset` here; recomputing
+        // keeps every close path (including a dismiss released before the
+        // next settle tick) on the current post. An unmoved index leaves
+        // the saved offset exactly as it was at open.
+        let highlight = (follow && self.page == super::Page::Detail)
+            .then(|| {
+                let count = self.post_count();
+                let current = if self.detail.pager.count() > 0 {
+                    self.detail.pager.current()
+                } else {
+                    self.detail.index
+                }
+                .min(count.saturating_sub(1));
+                if current != self.detail.opened_index
+                    && let Some(offset) = self.follow_offset_for(current)
+                {
+                    self.grid.saved_grid_offset = offset;
+                }
+                self.model()
+                    .and_then(|model| model.post_at(current))
+                    .map(|post| post.id)
+                    .or_else(|| self.grid.tiles.borrow().get(current).map(|tile| tile.id))
+            })
+            .flatten();
         self.page = super::Page::Grid;
+        if let Some(id) = highlight {
+            self.set_return_highlight(id, now);
+        }
         crate::detail::video::set_system_immersive(false);
         self.grid.restore_scroll_frames = 3;
         self.reset_video();
@@ -409,6 +467,13 @@ impl Shell {
             // Chrome visibility persists across page changes within detail;
             // only a fresh open resets it (see `open_detail`).
             self.detail.index = index;
+            // Live follow: the grid is unmounted under detail, so moving
+            // the saved return offset here is the whole follow — closing
+            // (any path) then restores to this post. `open_grid_offset`
+            // keeps the pre-open position for a tag-push snapshot.
+            if let Some(offset) = self.follow_offset_for(index) {
+                self.grid.saved_grid_offset = offset;
+            }
             if self.detail.reset_zoom_on_page_change {
                 self.detail.reset_zoom_on_page_change = false;
                 self.detail.zoom.reset();

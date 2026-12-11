@@ -86,6 +86,9 @@ pub fn poll(shell: &mut Shell, now: f64, tx: &mut Tx) -> bool {
     if shell.poll_toast(now, tx) {
         changed = true;
     }
+    if shell.poll_return_highlight(now, tx) {
+        changed = true;
+    }
     shell.sync_video_cursor(tx);
     let _perf_hud = shell.model().is_some_and(|model| {
         model
@@ -344,7 +347,7 @@ pub fn poll(shell: &mut Shell, now: f64, tx: &mut Tx) -> bool {
                 .tick(std::time::Duration::from_secs_f64(dt), reduced_motion)
             {
                 crate::detail::dismiss::DismissStep::Close => {
-                    shell.close_detail();
+                    shell.close_detail_at(now);
                     // Poll commits are unprompted (would unmount at once);
                     // mark animated so the detail exit transition plays
                     // from the slid-out position.
@@ -476,7 +479,7 @@ pub(crate) fn on_key(shell: &mut Shell, key: &rune::KeyEvent, tx: &mut Tx) -> bo
             } else if shell.detail.sheet {
                 shell.detail.sheet = false;
             } else {
-                shell.close_detail();
+                shell.close_detail_at(tx.clock());
             }
             true
         }

@@ -76,7 +76,7 @@ Source-only repo for now; no releases yet.
 
 ## Commands
 
-<- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (308).
+<- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (315).
 - Compiler cache: `kache` via `rustc-wrapper` in `~/.cargo/config.toml`
   (machine-global, wrapper line only — do not run `kache init`: no fish
   shims, daemon, or auto-delete wanted). Content-addressed store with
@@ -227,7 +227,16 @@ Source-only repo for now; no releases yet.
   touch pan). The settings panel shrink-wraps to content (`max_h`, no
   full-height empty tail). Thumbnail requests decode a full viewport past
   the visible area (`THUMB_PREFETCH_VIEWPORTS` in `grid/layout.rs`); the
-  mounted band stays ±200 px. First ready appearances fade via a wrapper
+  mounted band stays ±200 px. Leaving detail follows the settled detail
+  post: paging live-updates `saved_grid_offset` (`sync_detail`, offset =
+  tile_top − top_inset, GPUI `scroll_to_index`), any close-to-grid path
+  (back/Esc, dismiss release/settle) restores there and rings that tile
+  briefly (`highlight_id`, poll expiry, accent outline; reduced motion =
+  static ring, no transition) — an unmoved close keeps the open offset
+  exactly. Tag-push/search-replace closes never follow or ring
+  (`close_detail_no_follow`): frames snapshot `open_grid_offset` (the
+  pre-open scroll), and a pop's origin reopen closing unmoved must not
+  fight the frame restore. First ready appearances fade via a wrapper
   child (the virtual key deliberately excludes tile state so the card
   survives Loading→Ready); the seen set is claimed in `drain_thumbs`,
   consumed by the builder, and cleared on every visible-grid reset —

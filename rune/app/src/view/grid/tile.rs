@@ -24,6 +24,8 @@ pub(crate) fn tile_el(
     position: usize,
     total: usize,
     selected: bool,
+    highlighted: bool,
+    highlight_reduced: bool,
     image: Option<&Image>,
     // `None` = fade setting off (image paints on the card, as before);
     // `Some(true)` = this mount is the post's first ready appearance and
@@ -130,6 +132,28 @@ pub(crate) fn tile_el(
                 .outline(2.0, -2.0, tok::accent(0, true))
                 .a11y_hidden(),
         );
+    }
+    if highlighted {
+        // The post just left in detail: same accent ring, briefly. It
+        // flashes in and fades out on poll expiry; reduced motion gets a
+        // static ring with no transition (like thumb-fade-off).
+        let mut ring = el()
+            .key("return-highlight-ring")
+            .absolute(0.0, 0.0)
+            .size(rect.width, rect.height)
+            .radius(TILE_RADIUS)
+            .outline(2.0, -2.0, tok::accent(0, true))
+            .a11y_hidden();
+        ring = if highlight_reduced {
+            ring.transition(Transition::none())
+        } else {
+            ring.transition(Transition::opacity())
+                .transition_opacity_motion(
+                    Curve::tween(0.06, Easing::EASE_OUT),
+                    Curve::tween(0.45, Easing::EASE_OUT),
+                )
+        };
+        card = card.child(ring);
     }
     if !no_overlays && let Some(overlay) = overlay(tile, rect.width, rect.height) {
         card = card.child(overlay);
