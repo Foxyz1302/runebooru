@@ -839,6 +839,13 @@ Pending on-device checks, accumulated 2026-12-11:
   comparison), stack-pop restore fade and return-ring visibility (~1 s,
   ring+halo+flash) on busy thumbnails; dynamic zoom pinch feel on
   hi-res vs small images.
+- Device measurements 2026-12-11 (build 46fdc45): grid scroll real
+  content 15–19 ms, frosted 15–18 ms; detail swipe 10–12 ms; sheet
+  scroll ~34 ms plain / 40–42 frosted; idle-ramp spikes 24–30 ms.
+  Later build with all toggles off: grid 60–80 Hz HUD (~12.5–16.7 ms —
+  in line with the above, not a regression vs it), detail swipe 93 Hz,
+  dismiss 75 Hz, details sheet 35 Hz, settings sheet 45 Hz. Sheets at
+  ~22–28 ms are the outlier class (also see profile-pass findings).
 - Shell: immersive system bars in detail, IME/search focus, bottom_ui.
 
 ## Autonomous verification gaps (harness cannot prove; desktop eyeball)
