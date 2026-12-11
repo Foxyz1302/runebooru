@@ -4,12 +4,17 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
 use leafbooru_core::models::{MediaLocation, Post, PostId};
-use rune::{Image, ImageCache};
+use rune::{Image, ImageCache, ImageLimits};
 
 use super::video::VideoSource;
 
 /// Longest side of a decoded detail image, in points.
 pub const DETAIL_IMAGE_PX: f32 = 1600.0;
+/// Source-side budget for the *scaled* Display decode, in pixels. Rune's
+/// default caps a scaled load's source at 8192 px a side, which rejects
+/// 10000 px-wide panoramas before downscaling; the display tier's output
+/// stays capped by the scaled target, so only the source bound moves.
+pub const DETAIL_SOURCE_SIDE_PX: u32 = 16_384;
 /// Decoded detail images kept around the current post.
 pub const DETAIL_IMAGE_LIMIT: usize = 3;
 /// Decoded RGBA allowed across the detail image map (mip 0 only).
@@ -49,9 +54,34 @@ pub fn detail_image(
         "animated media must use the native tier to keep motion"
     );
     match tier {
-        DetailTier::Display => cache.file_scaled(path, DETAIL_IMAGE_PX, scale),
+        DetailTier::Display => cache.file_scaled_with_limits(
+            path,
+            DETAIL_IMAGE_PX,
+            scale,
+            ImageLimits::new().with_max_source_side(DETAIL_SOURCE_SIDE_PX),
+        ),
         DetailTier::Native => cache.file(path, DETAIL_IMAGE_PX, scale),
     }
+}
+
+/// A scaled first-frame decode of `path` under the Display tier's source
+/// budget: the fallback when a native decode fails (a >8192 px animated or
+/// zoomed source cannot decode at native size within Rune's output limits,
+/// but still downscales fine).
+pub fn detail_scaled_fallback(cache: &ImageCache, path: &Path, scale: f32) -> Image {
+    cache.file_scaled_with_limits(
+        path,
+        DETAIL_IMAGE_PX,
+        scale,
+        ImageLimits::new().with_max_source_side(DETAIL_SOURCE_SIDE_PX),
+    )
+}
+
+/// True once `image` decoded successfully. Rune reports `is_ready` for a
+/// decode *error* too (the slot settled), so error must be ruled out —
+/// and a failed image has no pixels to paint.
+pub fn image_decoded_ok(image: &Image) -> bool {
+    image.is_ready() && image.error().is_none()
 }
 
 /// Decoded RGBA bytes of an image's mip 0; 0 while pending or failed.
@@ -282,5 +312,43 @@ mod tests {
         // A still never opens a video, even with a stray downloaded path.
         video_paths.insert(still.id, PathBuf::from("/cache/stray.jpg"));
         assert!(video_source_for(still, &video_paths, Some(location)).is_none());
+    }
+
+    #[test]
+    fn display_tier_decodes_sources_wider_than_the_default_scaled_side_cap() {
+        // A 9000 px-wide strip: over Rune's 8192 px default source side for
+        // scaled loads, far under the Display tier's raised source budget.
+        let path = std::env::temp_dir().join(format!(
+            "leafbooru-detail-wide-strip-{}.png",
+            std::process::id()
+        ));
+        {
+            let img = image::ImageBuffer::from_pixel(9000, 16, image::Rgba([90, 120, 60, 255]));
+            let mut file = std::fs::File::create(&path).expect("wide fixture writes");
+            use image::ImageEncoder as _;
+            image::codecs::png::PngEncoder::new(&mut file)
+                .write_image(img.as_raw(), 9000, 16, image::ColorType::Rgba8.into())
+                .expect("wide fixture encodes");
+        }
+        let cache = ImageCache::new(Arc::new(|| {}));
+
+        let plain = cache.file_scaled(&path, DETAIL_IMAGE_PX, 1.0);
+        assert!(
+            plain.wait().is_err(),
+            "the default scaled limits reject a >8192 px source side"
+        );
+        assert!(plain.is_ready(), "a decode error still settles the handle");
+        assert!(!image_decoded_ok(&plain), "settled-error is not decoded-ok");
+
+        let display = detail_image(&cache, &path, 1.0, false, DetailTier::Display);
+        let size = display
+            .wait()
+            .expect("the Display tier downscales the strip");
+        assert!(image_decoded_ok(&display));
+        assert!(
+            size[0] <= DETAIL_IMAGE_PX as u32 && size[1] <= 16,
+            "the output stays capped by the scaled target: {size:?}"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }

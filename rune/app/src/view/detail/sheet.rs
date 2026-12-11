@@ -7,13 +7,34 @@ use rune::{El, ScrollSpec, Tx, col, el, row, text};
 use crate::state::Shell;
 use crate::util::format::{compact_duration, format_bytes};
 
+/// Sheet height for a content height: 62% of the window, clamped so the
+/// card always leaves a strip of media visible above it.
+pub(crate) fn sheet_height(content_height: f32) -> f32 {
+    (content_height * 0.62).min((content_height - 24.0).max(160.0))
+}
+
+/// `(fact columns, tag columns)` for a sheet inner width (after padding).
+/// Phone widths keep the original 2-column facts / single tag list; wider
+/// sheets fan facts and tags across the width instead of leaving the
+/// right half empty.
+pub(crate) fn sheet_column_counts(inner_width: f32) -> (usize, usize) {
+    if inner_width >= 980.0 {
+        (4, 3)
+    } else if inner_width >= 640.0 {
+        (3, 2)
+    } else {
+        (2, 1)
+    }
+}
+
 pub(crate) fn detail_sheet(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -> Option<El> {
     let post = shell.model()?.post_at(shell.detail.index)?;
     let [safe_top, safe_right, safe_bottom, safe_left] = safe;
     let content_width = (shell.detail.width - safe_left - safe_right).max(1.0);
     let content_height = (shell.detail.height - safe_top - safe_bottom).max(1.0);
     let width = (content_width - 24.0).max(120.0);
-    let height = (content_height * 0.62).min((content_height - 24.0).max(160.0));
+    let height = sheet_height(content_height);
+    let (fact_cols, tag_cols) = sheet_column_counts((width - 32.0).max(1.0));
     let mut sheet = col()
         .key("detail-sheet")
         .absolute(safe_left + 12.0, safe_top + content_height - height - 12.0)
@@ -43,7 +64,7 @@ pub(crate) fn detail_sheet(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) ->
         .child(text("facts").font(type_::LABEL).color(theme.text_secondary));
     let rows = fact_rows(&post);
     let mut facts = col().key("detail-facts").w_full().gap(10.0);
-    for pair in rows.chunks(2) {
+    for pair in rows.chunks(fact_cols) {
         let mut cells = row().w_full().gap(16.0);
         for (id, label, value) in pair {
             cells = cells.child(fact_row(id, label, value.clone(), theme));
@@ -87,53 +108,42 @@ pub(crate) fn detail_sheet(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) ->
                     .color(theme.text_secondary),
             ),
     );
-    let mut last_kind: Option<TagKind> = None;
-    for tag in ordered_tags(&post).into_iter().take(60) {
-        if last_kind != Some(tag.kind) {
-            last_kind = Some(tag.kind);
-            sheet = sheet.child(
-                text(kind_label(tag.kind))
-                    .font(type_::MONO_CAPTION)
-                    .color(theme.text_secondary)
-                    .pt(6.0),
-            );
+    let groups = tag_groups(&post);
+    if tag_cols <= 1 {
+        // Narrow/phone: the original single sequential list.
+        let mut index = 0usize;
+        for (kind, tags) in &groups {
+            sheet = sheet.child(tag_header(*kind, theme));
+            for tag in tags {
+                sheet = sheet.child(tag_row(tag, index, theme));
+                index += 1;
+            }
         }
-        let name = tag.name.clone();
-        sheet = sheet.child(
-            row()
-                .w_full()
-                .h(30.0)
-                .px(8.0)
-                .gap(8.0)
-                .justify_between()
-                .items_center()
-                .radius(8.0)
-                .role("button")
-                .label(format!("search {}", name))
-                .cursor(rune::Cursor::Pointer)
-                .on_press(move |s: &mut Shell| {
-                    s.query.text = name.clone();
-                    s.push_search(name.clone());
-                })
-                .child(
-                    el().size(7.0, 7.0)
-                        .radius(2.0)
-                        .fill(kind_color(tag.kind))
-                        .a11y_hidden(),
-                )
-                .child(
-                    text(tag.name.clone())
-                        .font(type_::LABEL)
-                        .color(theme.text)
-                        .grow(1.0)
-                        .truncate(),
-                )
-                .child(
-                    text(format!("{}", tag.count))
-                        .font(type_::MONO_CAPTION)
-                        .color(theme.text_secondary),
-                ),
-        );
+    } else {
+        // Wide: groups flow down column chunks (a header never lands as a
+        // column's last entry) so the tags use the full sheet width.
+        let columns = tag_columns(&groups, tag_cols);
+        let mut columns_row = row().key("detail-tag-columns").w_full().gap(16.0);
+        let mut index = 0usize;
+        for (column_index, column) in columns.iter().enumerate() {
+            let mut column_el = col()
+                .key(format!("detail-tag-col-{column_index}"))
+                .grow(1.0)
+                .gap(2.0);
+            for entry in column {
+                match entry {
+                    TagColumnEntry::Header(kind) => {
+                        column_el = column_el.child(tag_header(*kind, theme));
+                    }
+                    TagColumnEntry::Tag(tag) => {
+                        column_el = column_el.child(tag_row(tag, index, theme));
+                        index += 1;
+                    }
+                }
+            }
+            columns_row = columns_row.child(column_el);
+        }
+        sheet = sheet.child(columns_row);
     }
     // Dimmed scrim behind the card: tap closes the sheet, and its empty
     // drag handler keeps sheet-area drags from paging/dismissing behind.
@@ -155,6 +165,120 @@ pub(crate) fn detail_sheet(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) ->
             .child(scrim)
             .child(sheet),
     )
+}
+
+fn tag_header(kind: TagKind, theme: &tok::Theme) -> El {
+    text(kind_label(kind))
+        .font(type_::MONO_CAPTION)
+        .color(theme.text_secondary)
+        .pt(6.0)
+}
+
+fn tag_row(tag: &Tag, index: usize, theme: &tok::Theme) -> El {
+    let name = tag.name.clone();
+    let mut chip = row()
+        .key(format!("tag-row-{index}"))
+        .w_full()
+        .h(30.0)
+        .px(8.0)
+        .gap(8.0)
+        .justify_between()
+        .items_center()
+        .radius(8.0)
+        .role("button")
+        .label(format!("search {}", name))
+        .cursor(rune::Cursor::Pointer)
+        .on_press(move |s: &mut Shell| {
+            s.query.text = name.clone();
+            s.push_search(name.clone());
+        })
+        .child(
+            el().size(7.0, 7.0)
+                .radius(2.0)
+                .fill(kind_color(tag.kind))
+                .a11y_hidden(),
+        )
+        .child(
+            text(tag.name.clone())
+                .font(type_::LABEL)
+                .color(theme.text)
+                .grow(1.0)
+                .truncate(),
+        );
+    // Some sources report every count as 0; a column of misleading
+    // zeroes is worse than no count at all.
+    if tag.count > 0 {
+        chip = chip.child(
+            text(format!("{}", tag.count))
+                .font(type_::MONO_CAPTION)
+                .color(theme.text_secondary),
+        );
+    }
+    chip
+}
+
+/// Ordered tags (the first 60, as before) grouped by kind, in group order.
+fn tag_groups(post: &Post) -> Vec<(TagKind, Vec<&Tag>)> {
+    let mut groups: Vec<(TagKind, Vec<&Tag>)> = Vec::new();
+    for tag in ordered_tags(post).into_iter().take(60) {
+        match groups.last_mut() {
+            Some((kind, tags)) if *kind == tag.kind => tags.push(tag),
+            _ => groups.push((tag.kind, vec![tag])),
+        }
+    }
+    groups
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum TagColumnEntry<'a> {
+    Header(TagKind),
+    Tag(&'a Tag),
+}
+
+/// Flow grouped tags into at most `ncols` balanced column chunks. A group
+/// header is never left as a column's last entry (it moves to the next
+/// column with its first tag); a long group may continue at the top of
+/// the next column, identified by its rows' kind dots.
+pub(crate) fn tag_columns<'a>(
+    groups: &[(TagKind, Vec<&'a Tag>)],
+    ncols: usize,
+) -> Vec<Vec<TagColumnEntry<'a>>> {
+    let total: usize = groups.iter().map(|(_, tags)| tags.len() + 1).sum();
+    if total == 0 || ncols == 0 {
+        return Vec::new();
+    }
+    let fill = |capacity: usize| -> Vec<Vec<TagColumnEntry<'a>>> {
+        let mut columns: Vec<Vec<TagColumnEntry<'a>>> = vec![Vec::new()];
+        for (kind, tags) in groups {
+            let current = columns.last_mut().expect("column");
+            if !current.is_empty() && current.len() + 1 >= capacity {
+                columns.push(Vec::new());
+            }
+            columns
+                .last_mut()
+                .expect("column")
+                .push(TagColumnEntry::Header(*kind));
+            for tag in tags {
+                if columns.last().expect("column").len() >= capacity {
+                    columns.push(Vec::new());
+                }
+                columns
+                    .last_mut()
+                    .expect("column")
+                    .push(TagColumnEntry::Tag(tag));
+            }
+        }
+        columns.retain(|column| !column.is_empty());
+        columns
+    };
+    let mut capacity = (total + ncols - 1) / ncols;
+    loop {
+        let columns = fill(capacity.max(2));
+        if columns.len() <= ncols || capacity >= total {
+            return columns;
+        }
+        capacity += 1;
+    }
 }
 
 fn kind_label(kind: TagKind) -> &'static str {
@@ -364,6 +488,243 @@ mod tests {
             "tags keep their groups together: {ranks:?}"
         );
         assert_eq!(tags.len(), post.tags.len(), "every tag is kept");
+    }
+
+    fn presented(rt: &Runtime<Shell>, key: &str) -> [f32; 4] {
+        rt.presented(key)
+            .unwrap_or_else(|| panic!("{key} is mounted"))
+            .0
+    }
+
+    #[test]
+    fn sheet_column_counts_follow_inner_width() {
+        assert_eq!(super::sheet_column_counts(320.0), (2, 1), "phone: unchanged");
+        assert_eq!(super::sheet_column_counts(639.0), (2, 1));
+        assert_eq!(super::sheet_column_counts(640.0), (3, 2));
+        assert_eq!(super::sheet_column_counts(979.0), (3, 2));
+        assert_eq!(super::sheet_column_counts(980.0), (4, 3));
+        assert_eq!(super::sheet_column_counts(1600.0), (4, 3));
+    }
+
+    #[test]
+    fn tag_columns_balance_without_orphaning_headers() {
+        use leafbooru_core::models::{Tag, TagKind};
+
+        let stored: Vec<Tag> = [
+            ("artist_a", TagKind::Artist),
+            ("gen_1", TagKind::General),
+            ("gen_2", TagKind::General),
+            ("gen_3", TagKind::General),
+            ("gen_4", TagKind::General),
+            ("gen_5", TagKind::General),
+            ("gen_6", TagKind::General),
+            ("meta_1", TagKind::Meta),
+            ("meta_2", TagKind::Meta),
+        ]
+        .into_iter()
+        .map(|(name, kind)| Tag {
+            name: name.to_owned(),
+            kind,
+            count: 7,
+        })
+        .collect();
+        let groups = vec![
+            (TagKind::Artist, vec![&stored[0]]),
+            (
+                TagKind::General,
+                stored[1..7].iter().collect::<Vec<_>>(),
+            ),
+            (
+                TagKind::Meta,
+                stored[7..9].iter().collect::<Vec<_>>(),
+            ),
+        ];
+
+        let columns = super::tag_columns(&groups, 3);
+        assert!(
+            columns.len() >= 2 && columns.len() <= 3,
+            "three requested columns yield 2-3 chunks: {}",
+            columns.len()
+        );
+        assert!(
+            matches!(columns[0].first(), Some(super::TagColumnEntry::Header(_))),
+            "the first column opens with its group header"
+        );
+        for column in &columns[..columns.len() - 1] {
+            assert!(
+                !matches!(column.last(), Some(super::TagColumnEntry::Header(_))),
+                "no header is orphaned at a column bottom: {column:?}"
+            );
+        }
+        let names: Vec<&str> = columns
+            .iter()
+            .flatten()
+            .filter_map(|entry| match entry {
+                super::TagColumnEntry::Tag(tag) => Some(tag.name.as_str()),
+                super::TagColumnEntry::Header(_) => None,
+            })
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "artist_a", "gen_1", "gen_2", "gen_3", "gen_4", "gen_5", "gen_6", "meta_1",
+                "meta_2"
+            ],
+            "every tag appears once, in group order"
+        );
+
+        let single = super::tag_columns(&groups, 1);
+        assert_eq!(single.len(), 1, "narrow keeps one column");
+        assert_eq!(
+            single[0]
+                .iter()
+                .filter(|entry| matches!(entry, super::TagColumnEntry::Tag(_)))
+                .count(),
+            9
+        );
+    }
+
+    #[test]
+    fn wide_sheet_fans_facts_and_tags_across_the_width() {
+        let env = TestEnv::new("sheet-wide");
+        let mut shell = env.shell_with_posts(20);
+        shell.open_detail(0);
+        shell.detail.sheet = true;
+        shell.detail.width = 1600.0;
+        shell.detail.height = 900.0;
+        let mut rt = Runtime::new(shell, view, (1600.0, 900.0), Env::new(true, 1.0));
+        frame(&mut rt, 3);
+
+        let score = presented(&rt, "fact-score");
+        let dimensions = presented(&rt, "fact-dimensions");
+        let file = presented(&rt, "fact-file");
+        let ext = presented(&rt, "fact-ext");
+        assert!(
+            (dimensions[1] - score[1]).abs() < 1.0
+                && (file[1] - score[1]).abs() < 1.0
+                && (ext[1] - score[1]).abs() < 1.0,
+            "four facts share the first row at wide widths: {score:?} {dimensions:?} {file:?} {ext:?}"
+        );
+        assert!(
+            score[0] < dimensions[0] && dimensions[0] < file[0] && file[0] < ext[0],
+            "facts march across the row: {score:?} {dimensions:?} {file:?} {ext:?}"
+        );
+        let rating = presented(&rt, "fact-rating");
+        assert!(rating[1] > score[1] + 5.0, "the fifth fact wraps: {rating:?}");
+
+        let col0 = presented(&rt, "detail-tag-col-0");
+        let col1 = presented(&rt, "detail-tag-col-1");
+        let col2 = presented(&rt, "detail-tag-col-2");
+        assert!(
+            col0[0] < col1[0] && col1[0] < col2[0],
+            "tag columns sit side by side: {col0:?} {col1:?} {col2:?}"
+        );
+        assert!(
+            (col1[1] - col0[1]).abs() < 1.0 && (col2[1] - col0[1]).abs() < 1.0,
+            "tag columns share their top edge"
+        );
+        let first_tag = presented(&rt, "tag-row-0");
+        let last_tag = presented(&rt, "tag-row-6");
+        assert!(
+            first_tag[0] < col1[0],
+            "the first tag starts in column 0: {first_tag:?}"
+        );
+        assert!(
+            last_tag[0] >= col1[0],
+            "later tags flow into the columns to the right: {last_tag:?} vs {col1:?}"
+        );
+
+        // Tag tap still pushes a search from the wide layout.
+        rt.pointer_down(first_tag[0] + first_tag[2] / 2.0, first_tag[1] + first_tag[3] / 2.0);
+        rt.pointer_up(first_tag[0] + first_tag[2] / 2.0, first_tag[1] + first_tag[3] / 2.0);
+        frame(&mut rt, 3);
+        assert_eq!(
+            rt.state.query.text, "artist_01",
+            "tapping the first wide tag searches it"
+        );
+    }
+
+    #[test]
+    fn narrow_sheet_keeps_the_single_column_layout() {
+        let env = TestEnv::new("sheet-narrow");
+        let mut shell = env.shell_with_posts(20);
+        shell.open_detail(0);
+        shell.detail.sheet = true;
+        shell.detail.width = 390.0;
+        shell.detail.height = 844.0;
+        let mut rt = Runtime::new(shell, view, (390.0, 844.0), Env::new(true, 1.0));
+        frame(&mut rt, 3);
+
+        let score = presented(&rt, "fact-score");
+        let dimensions = presented(&rt, "fact-dimensions");
+        let file = presented(&rt, "fact-file");
+        assert!(
+            (dimensions[1] - score[1]).abs() < 1.0 && file[1] > score[1] + 5.0,
+            "phone facts stay two-per-row: {score:?} {dimensions:?} {file:?}"
+        );
+        assert!(
+            rt.find("detail-tag-columns").is_none(),
+            "no tag column row at phone width"
+        );
+        let first = presented(&rt, "tag-row-0");
+        let second = presented(&rt, "tag-row-1");
+        assert!(
+            (second[0] - first[0]).abs() < 1.0 && second[1] > first[1] + 5.0,
+            "phone tags stay a single vertical list: {first:?} {second:?}"
+        );
+    }
+
+    #[test]
+    fn zero_tag_counts_are_hidden() {
+        use leafbooru_core::models::{Tag, TagKind};
+        use rune::tok;
+
+        fn stage(shell: &Shell, _cx: &mut rune::Cx<Shell>) -> rune::El {
+            let theme = tok::theme(true);
+            let zero = Tag {
+                name: "zeroed".to_owned(),
+                kind: TagKind::General,
+                count: 0,
+            };
+            let counted = Tag {
+                name: "counted".to_owned(),
+                kind: TagKind::General,
+                count: 500,
+            };
+            let _ = shell;
+            rune::col()
+                .key("tag-count-stage")
+                .size(300.0, 100.0)
+                .child(super::tag_row(&zero, 0, &theme))
+                .child(super::tag_row(&counted, 1, &theme))
+        }
+
+        fn collect_names(value: &Value, names: &mut Vec<String>) {
+            if let Some(name) = value["name"].as_str() {
+                names.push(name.to_owned());
+            }
+            if let Some(children) = value["children"].as_array() {
+                for child in children {
+                    collect_names(child, names);
+                }
+            }
+        }
+
+        let env = TestEnv::new("tag-zero-count");
+        let shell = env.shell();
+        let mut rt = Runtime::new(shell, stage, (300.0, 100.0), Env::new(true, 1.0));
+        frame(&mut rt, 1);
+        let tree = rt.accessibility_json();
+        let mut names = Vec::new();
+        collect_names(&tree, &mut names);
+        assert!(
+            !names.iter().any(|name| name == "0"),
+            "a zero count renders no misleading 0: {names:?}"
+        );
+        assert!(
+            names.iter().any(|name| name == "500"),
+            "a real count still shows: {names:?}"
+        );
     }
 
     #[test]
