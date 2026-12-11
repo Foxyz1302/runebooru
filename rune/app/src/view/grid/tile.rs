@@ -12,9 +12,9 @@ use crate::util::env;
 use crate::util::format::{compact_duration, format_bytes, human_resolution};
 use crate::view::controls::{badge_color, chip, rgba};
 
-/// Tile corner radius: square (0). Rounded corners only revealed the dark
-/// page behind them, which read as fake black notches.
-const TILE_RADIUS: f32 = 0.0;
+/// Tile corner radius. Rounded again (reverting the square experiment):
+/// the card fill behind the image means corners now read as card surface.
+const TILE_RADIUS: f32 = 10.0;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn tile_el(
@@ -40,6 +40,7 @@ pub(crate) fn tile_el(
         .border(2.0, rune::Color::TRANSPARENT)
         .enter_in_instant()
         .role("button")
+        .cursor(rune::Cursor::Pointer)
         .label(format!("post {}", tile.post.source_id))
         .focus_selected(selected)
         .position_in_set(position + 1, total)

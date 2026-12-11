@@ -1251,6 +1251,41 @@ fn drag_on_tile_does_not_double_step() {
 }
 
 #[test]
+fn drag_fling_coasts_after_release() {
+    let env = TestEnv::new("drag-fling");
+    let mut shell = env.shell_with_posts(60);
+    shell.grid.viewport_width = 1280.0;
+    shell.relayout();
+    shell.grid.drag.enabled.set(true);
+    let mut rt = rune::Runtime::new(shell, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+    rt.poll = Some(crate::app::poll);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    let key = rt
+        .state
+        .test_item_keys()
+        .into_iter()
+        .next()
+        .expect("a mounted tile key");
+    let (x, y) = rt.find(&key).expect("mounted tile centre");
+
+    rt.pointer_down(x, y);
+    for i in 1..=6 {
+        rt.pointer_move(x, y - i as f32 * 40.0);
+        rt.frame(1.0 / 60.0);
+    }
+    let at_release = rt.state.grid.offset.get();
+    rt.pointer_up(x, y - 240.0);
+    rt.frame(1.0 / 60.0);
+    frame(&mut rt, 40);
+    assert!(
+        rt.state.grid.offset.get() > at_release + 30.0,
+        "the grid coasts after a flick release: {at_release} -> {}",
+        rt.state.grid.offset.get()
+    );
+}
+
+#[test]
 fn hud_is_idle_when_disabled() {
     let env = TestEnv::new("hud-disabled");
     let mut shell = env.shell();

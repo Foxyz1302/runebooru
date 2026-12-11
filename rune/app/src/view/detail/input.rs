@@ -128,8 +128,15 @@ pub(crate) fn drag(s: &mut Shell, drag: &mut Drag, tx: &mut Tx) {
             s.detail.pager_handoff = false;
             s.detail.zoom.stop_pan();
             // No settle snap here: a drag that grabs mid-transition must
-            // catch the fractional page (begin_drag below does). The tap
-            // path snaps at release instead (see Phase::Up).
+            // catch the fractional page (begin_drag below does). Record
+            // the settle target for the tap path instead: begin_drag
+            // overwrites target_page with the fractional page, so reading
+            // it at release would strand a tap mid-transition forever.
+            s.detail.settle_target_at_down = s
+                .detail
+                .pager
+                .is_animating()
+                .then(|| s.detail.pager.target_page());
             let dismissible = !s.detail.sheet && !s.detail.zoom.is_zoomed();
             s.detail.dismiss.begin(height, dismissible);
             if !s.detail.zoom.is_zoomed() {
@@ -185,8 +192,7 @@ pub(crate) fn drag(s: &mut Shell, drag: &mut Drag, tx: &mut Tx) {
                 // A tap mid-settle finishes the transition first: the tap
                 // path below cancels the pager to its drag-start page,
                 // which would strand it at a fractional position.
-                if s.detail.pager.is_animating() {
-                    let target = s.detail.pager.target_page();
+                if let Some(target) = s.detail.settle_target_at_down.take() {
                     s.detail.pager.jump_to(target);
                 }
                 if s.large_image_gated_current() {
@@ -276,6 +282,7 @@ pub(crate) fn drag(s: &mut Shell, drag: &mut Drag, tx: &mut Tx) {
             }
             s.detail.chrome_tap_suppressed = false;
             s.detail.last_tap_up = None;
+            s.detail.settle_target_at_down = None;
             if detail_log() {
                 eprintln!(
                     "chrome-decision up-non-tap clicks={} cancelled={} visible={} clock={:.3}",

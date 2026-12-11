@@ -39,6 +39,7 @@ pub(crate) fn slider_control(
         on_change,
     );
     el().key(key)
+        .cursor(rune::Cursor::Pointer)
         .role("slider")
         .label(label)
         .a11y_value(readout.to_owned())
@@ -176,6 +177,7 @@ pub(crate) fn toggle(
         .w_full()
         .justify_between()
         .items_center()
+        .cursor(rune::Cursor::Pointer)
         .on_press(flip)
         .child(
             text(label.to_owned())
@@ -211,6 +213,7 @@ pub(crate) fn action_chip(
     on: impl Fn(&mut Shell) + 'static,
 ) -> El {
     el().key(key)
+        .cursor(rune::Cursor::Pointer)
         .role("button")
         .label(label)
         .checked(active)
@@ -281,6 +284,7 @@ pub(crate) fn icon_chip(
     on: impl Fn(&mut Shell) + 'static,
 ) -> El {
     el().key(key)
+        .cursor(rune::Cursor::Pointer)
         .role("button")
         .label(label)
         .checked(active)
@@ -316,6 +320,7 @@ pub(crate) fn icon_text_chip(
 ) -> El {
     let ink = if active { theme.bg } else { theme.text };
     el().key(key)
+        .cursor(rune::Cursor::Pointer)
         .role("button")
         .label(label)
         .checked(active)

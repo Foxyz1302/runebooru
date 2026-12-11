@@ -105,6 +105,10 @@ pub(crate) struct DetailState {
     /// double-click window) restores this, so the double-tap leaves
     /// chrome untouched.
     pub(crate) chrome_toggle_fired: Option<(f64, bool)>,
+    /// Settle target captured at drag Down while the pager was settling:
+    /// a tap release snaps to it (a drag release discards it and catches
+    /// the fractional page instead).
+    pub(crate) settle_target_at_down: Option<f32>,
     /// Last tap release (`Tx::clock` seconds, x, y): the app's own tap
     /// pairing backstop. Rune's pairing misses when tap 2 lands outside
     /// its 40 pt multi-tap slop (`clicks` stays 1, no double-press), but
@@ -178,6 +182,7 @@ impl Default for DetailState {
             chrome_toggle_at: None,
             chrome_toggle_to: true,
             chrome_toggle_fired: None,
+            settle_target_at_down: None,
             last_tap_up: None,
             chrome_tap_suppressed: false,
             hover_last: [-1.0e9, -1.0e9],

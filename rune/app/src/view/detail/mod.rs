@@ -101,6 +101,9 @@ pub(crate) fn detail_view(shell: &Shell, cx: &mut Cx<Shell>, theme: &tok::Theme)
         // Opaque fill (not the transparent clear color): the enter fade must
         // blend over page background, not black.
         .fill(theme.bg);
+    if !cfg!(target_os = "android") {
+        root = root.radius(12.0).clip_rounded(12.0);
+    }
     root = root.child(area);
     for chrome in detail_chrome(shell, theme, [top, right, bottom, left]) {
         root = root.child(chrome);

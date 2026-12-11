@@ -67,6 +67,7 @@ pub(crate) fn detail_sheet(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) ->
                 .center()
                 .radius(7.0)
                 .fill(theme.control_track)
+                .cursor(rune::Cursor::Pointer)
                 .on_press(move |_s: &mut Shell, tx: &mut Tx| {
                     let _ = tx.open_url(&url);
                 })
@@ -109,6 +110,7 @@ pub(crate) fn detail_sheet(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) ->
                 .radius(8.0)
                 .role("button")
                 .label(format!("search {}", name))
+                .cursor(rune::Cursor::Pointer)
                 .on_press(move |s: &mut Shell| {
                     s.query.text = name.clone();
                     s.close_detail();

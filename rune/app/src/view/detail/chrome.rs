@@ -87,6 +87,7 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
         .center()
         .radius(8.0)
         .fill(theme.card)
+        .cursor(rune::Cursor::Pointer)
         .on_press(|s: &mut Shell| s.close_detail())
         .child(
             row()
@@ -170,6 +171,7 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
             .center()
             .radius(8.0)
             .fill(theme.card)
+            .cursor(rune::Cursor::Pointer)
             .on_press(|s: &mut Shell| {
                 s.detail.sheet = !s.detail.sheet;
                 s.note_video_activity();

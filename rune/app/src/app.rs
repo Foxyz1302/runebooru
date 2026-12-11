@@ -347,6 +347,9 @@ pub fn poll(shell: &mut Shell, now: f64, tx: &mut Tx) -> bool {
             (shell.grid.content_height.get() - shell.grid.viewport_height.get()).max(0.0);
         if let Some(next) = shell.grid.drag.tick(now, max_offset) {
             tx.scroll_to_instant("grid-scroll", 0.0, next);
+            // Mirror the restore path: programmatic scrolls don't reliably
+            // round-trip through on_scroll_offset into our cell.
+            shell.grid.offset.set(next);
             changed = true;
             tx.request_poll();
         }

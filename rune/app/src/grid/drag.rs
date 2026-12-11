@@ -1,7 +1,8 @@
 //! Drag-to-scroll state shared by the scroll viewport and every tile, so a drag that starts on a
 //! post scrolls like one that starts in a gap. `offset` is the grid's live scroll offset.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::rc::Rc;
 
 use rune::{Drag, Phase, Tx};
@@ -16,12 +17,14 @@ pub struct DragScroll {
     pub enabled: Cell<bool>,
     offset: Rc<Cell<f32>>,
     start: Cell<f32>,
-    last_dy: Cell<f32>,
     last_t: Cell<f64>,
     now: Cell<f64>,
     velocity: Cell<f32>,
     momentum: Cell<f32>,
     owner: Cell<Option<GestureOwner>>,
+    /// Recent (event time, cumulative dy) samples for windowed velocity:
+    /// segment deltas are garbage when moves batch under one timestamp.
+    samples: RefCell<VecDeque<(f64, f32)>>,
 }
 
 impl DragScroll {
@@ -30,12 +33,12 @@ impl DragScroll {
             enabled: Cell::new(enabled),
             offset,
             start: Cell::new(0.0),
-            last_dy: Cell::new(0.0),
             last_t: Cell::new(0.0),
             now: Cell::new(0.0),
             velocity: Cell::new(0.0),
             momentum: Cell::new(0.0),
             owner: Cell::new(None),
+            samples: RefCell::new(VecDeque::new()),
         }
     }
 
@@ -65,26 +68,40 @@ impl DragScroll {
                 }
                 self.owner.set(Some(owner));
                 self.start.set(self.offset.get());
-                self.last_dy.set(drag.dy);
                 // Event timestamps, not the poll clock: several moves can
                 // land between polls sharing one poll `now`, which made
                 // segment velocities garbage (spiky or ~0).
                 self.last_t.set(drag.time());
                 self.velocity.set(0.0);
                 self.momentum.set(0.0);
+                self.samples.borrow_mut().clear();
+                self.samples.borrow_mut().push_back((drag.time(), drag.dy));
             }
             Phase::Move => {
                 if self.owner.get() != Some(owner) {
                     return;
                 }
                 let dy = drag.dy;
-                let delta = dy - self.last_dy.get();
                 let t = drag.time();
-                let dt = (t - self.last_t.get()).clamp(0.001, 0.05);
-                let instant = -delta / dt as f32;
-                // Smooth mouse-segment jitter; a fling reads the trend.
-                self.velocity.set(self.velocity.get() * 0.65 + instant * 0.35);
-                self.last_dy.set(dy);
+                // Windowed velocity over the last ~120 ms of samples:
+                // segment deltas explode when moves batch under one
+                // timestamp (dt ~ 0), a window average does not.
+                {
+                    let mut samples = self.samples.borrow_mut();
+                    samples.push_back((t, dy));
+                    while samples.len() > 2
+                        && t - samples.front().map_or(t, |(ft, _)| *ft) > 0.12
+                    {
+                        samples.pop_front();
+                    }
+                    if let Some(&(t0, dy0)) = samples.front() {
+                        let span = t - t0;
+                        if span >= 0.02 {
+                            self.velocity
+                                .set((-(dy - dy0) / span as f32).clamp(-8000.0, 8000.0));
+                        }
+                    }
+                }
                 self.last_t.set(t);
                 self.momentum.set(0.0);
                 let target = (self.start.get() - dy).max(0.0);
@@ -116,6 +133,11 @@ impl DragScroll {
         let dt = (now - self.last_t.get()).clamp(0.0, 0.05);
         self.last_t.set(now);
         let current = self.offset.get();
+        if dt <= 0.0 {
+            // Same-instant tick (release poll): keep momentum for the next
+            // poll instead of zeroing it on a zero-length step.
+            return Some(current);
+        }
         let next = (current + momentum * dt as f32).clamp(0.0, max_offset.max(0.0));
         if (next - current).abs() < 0.01 || next <= 0.0 || next >= max_offset.max(0.0) {
             momentum = 0.0;

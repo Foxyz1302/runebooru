@@ -97,6 +97,7 @@ pub(crate) fn settings_panel(
                     .checked(source == choice)
                     .focusable(true)
                     .keyboard_focus_only()
+                    .cursor(rune::Cursor::Pointer)
                     .on_press(move |s: &mut Shell| s.switch_source(source))
                     .child(
                         col()
