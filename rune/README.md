@@ -5,7 +5,7 @@ decodes AVIF itself. This workspace needs its own `[patch.crates-io]` block
 (same URL/rev as the `rune` dependency) because Cargo does not inherit patches
 from a git dependency.
 
-Pinned Rune rev: `6c7ae557d79a2bc25e07d72c595239051d295fc8` (**dev** at #6394, on top of `2d495d64d` #6145, on top of `fdfcc0b21` #5594 isolated-layer reuse, on top of `53432e17f` #5300 direct-sampled Android `AHardwareBuffer` import + allocation cache, on top of `1ecebea` #5022 AHB import and #5006 layer reuse). Fallback `2d495d64d`. Bump to a newer `dev` only after re-testing the phone numbers.
+Pinned Rune rev: `e2efa0e025397f16cf7472035d9aff8519a680c2` (**dev** at #6378, incl. `6b769d486` #6407 backdrop_blur transparent-swapchain fix + `RUNE_GPU_LOG` degradation logging, on top of `6c7ae557d` #6394, on top of `2d495d64d` #6145, on top of `fdfcc0b21` #5594 isolated-layer reuse, on top of `53432e17f` #5300 direct-sampled Android `AHardwareBuffer` import + allocation cache, on top of `1ecebea` #5022 AHB import and #5006 layer reuse). Fallback `6c7ae557d`. Bump to a newer `dev` only after re-testing the phone numbers.
 Parity gate: [`../docs/RUNE-PORT-PLAN.md`](../docs/RUNE-PORT-PLAN.md). Rework status and deviations:
 [`../docs/RUNE-REWORK-PLAN.md`](../docs/RUNE-REWORK-PLAN.md) and
 [`../docs/notes/2026-12-07-rune-port.md`](../docs/notes/2026-12-07-rune-port.md).
@@ -90,8 +90,8 @@ script, not the main repository and not `CARGO_TARGET_DIR`.
 
 ```sh
 git -C ~/sources/rune fetch origin dev
-git -C ~/sources/rune worktree add --detach /tmp/opencode/rune-6c7ae55 6c7ae557d79a2bc25e07d72c595239051d295fc8
-RUNE_SRC=/tmp/opencode/rune-6c7ae55 bash rune/android/build.sh --release --abi arm64-v8a
+git -C ~/sources/rune worktree add --detach /tmp/opencode/rune-e2efa0e e2efa0e025397f16cf7472035d9aff8519a680c2
+RUNE_SRC=/tmp/opencode/rune-e2efa0e bash rune/android/build.sh --release --abi arm64-v8a
 ```
 
 The manifest uses `applicationId dev.foxyz.leafbooru.rune`, minSdk 26. The release APK contains
