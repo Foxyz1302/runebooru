@@ -78,7 +78,7 @@ Source-only repo for now; no releases yet.
 
 ## Commands
 
-<- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (320; +9 `leaf-pasteboard`, +4 `leaf-ui`).
+- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (338; +9 `leaf-pasteboard`, +4 `leaf-ui`).
 - Compiler cache: `kache` via `rustc-wrapper` in `~/.cargo/config.toml`
   (machine-global, wrapper line only — do not run `kache init`: no fish
   shims, daemon, or auto-delete wanted). Content-addressed store with
