@@ -513,11 +513,12 @@ impl Shell {
         .then_some(kind)
     }
 
-    /// Desktop activity (keyboard, wheel) shows the chrome again and
-    /// restarts the timer where auto-hide applies. Video commands and
-    /// touch gestures must not use this — they only re-arm the timer via
-    /// [`Self::arm_chrome_deadline_if_visible`], so they never reveal
-    /// hidden chrome.
+    /// Desktop activity (keyboard, wheel paging) shows the chrome again and
+    /// restarts the timer where auto-hide applies. Wheel zoom must not use
+    /// this — it is inspection like a pinch and stays silent. Video commands
+    /// and touch gestures must not use this either — they only re-arm the
+    /// timer via [`Self::arm_chrome_deadline_if_visible`], so they never
+    /// reveal hidden chrome.
     pub(crate) fn note_video_activity(&mut self) {
         if !self.detail.chrome_visible {
             self.detail.chrome_visible = true;

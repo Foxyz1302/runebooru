@@ -548,6 +548,74 @@ fn wheel_input_scrolls_the_grid() {
 }
 
 #[test]
+fn dynamic_zoom_max_follows_post_native_size() {
+    use crate::detail::pager::Point;
+
+    let env = TestEnv::new("dynamic-zoom-max");
+    let mut shell = env.shell();
+    let source = FixtureSource::new(20);
+    let mut page = source
+        .search(&SearchQuery::new("").with_limit(20))
+        .expect("fixture page");
+    // 0: huge panorama image. 1: huge video. 2: no reported dimensions.
+    page.posts[0].width = 10000;
+    page.posts[0].height = 1250;
+    page.posts[1].width = 10000;
+    page.posts[1].height = 5625;
+    page.posts[1].kind = leafbooru_core::MediaKind::Video;
+    page.posts[2].width = 0;
+    page.posts[2].height = 0;
+    let model = shell.model().expect("fixture model").clone();
+    let generation = model.begin_search("");
+    model.apply_page(generation, String::new(), page);
+    shell.adopt_posts();
+    shell.detail.width = 1280.0;
+    shell.detail.height = 800.0;
+
+    // 10000 px contained at 1280 pt wide: 1:1 ceiling, pinch reaches it.
+    shell.detail.index = 0;
+    shell.update_zoom_bounds();
+    let max = shell.detail.zoom.max_scale();
+    assert!(
+        (max - 7.8125).abs() < 1e-3,
+        "panorama max should be 7.8125, got {max}"
+    );
+    let center = Point::new(640.0, 400.0);
+    shell.detail.zoom.begin_pinch(center);
+    shell.detail.zoom.pinch(center, 100.0);
+    shell.detail.zoom.end_pinch();
+    assert!(
+        (shell.detail.zoom.scale() - 7.8125).abs() < 1e-3,
+        "pinch should reach the dynamic max, got {}",
+        shell.detail.zoom.scale()
+    );
+
+    // Videos keep the fixed cap even with huge reported dimensions, and a
+    // page change keeping zoom clamps the carried-over scale into it.
+    shell.detail.index = 1;
+    shell.update_zoom_bounds();
+    assert!(
+        (shell.detail.zoom.max_scale() - 5.0).abs() < 1e-3,
+        "video max should stay at the fixed 5x, got {}",
+        shell.detail.zoom.max_scale()
+    );
+    assert!(
+        (shell.detail.zoom.scale() - 5.0).abs() < 1e-3,
+        "the kept zoom should clamp to the video cap, got {}",
+        shell.detail.zoom.scale()
+    );
+
+    // Missing dimensions: fixed cap.
+    shell.detail.index = 2;
+    shell.update_zoom_bounds();
+    assert!(
+        (shell.detail.zoom.max_scale() - 5.0).abs() < 1e-3,
+        "missing dims should fall back to 5x, got {}",
+        shell.detail.zoom.max_scale()
+    );
+}
+
+#[test]
 fn cache_clear_resets_video_tiles() {
     let env = TestEnv::new("cache-video");
     let mut shell = env.shell_with_posts(20);

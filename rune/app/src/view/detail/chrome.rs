@@ -144,16 +144,22 @@ pub(crate) fn detail_chrome(shell: &Shell, theme: &tok::Theme, safe: [f32; 4]) -
     let count = shell.post_count();
     let [safe_top, safe_right, safe_bottom, safe_left] = safe;
     let mut chrome = Vec::new();
-    // Behind the caption buttons, under every chrome chip below: it stays
-    // mounted (and opaque) even when the chrome itself hides over a playing
-    // video, because the window controls never hide with it.
-    if let Some(backdrop) = caption_backdrop(
-        theme,
-        safe,
-        shell.ui.chrome_leading.get(),
-        shell.ui.chrome_trailing.get(),
-        shell.ui.chrome_height.get(),
-    ) {
+    // Behind the caption buttons, under every chrome chip below. In detail
+    // it follows the unified chrome visibility (true clean view): mounted
+    // only while chrome is shown, so the shared opacity transition below
+    // fades it out with the rest instead of popping. The caption glyphs
+    // Rune draws itself stay mounted regardless — over bright content they
+    // go faint without the pill, which is accepted. Grid keeps its pill
+    // unconditionally (see `view::view`).
+    if shell.detail.chrome_visible
+        && let Some(backdrop) = caption_backdrop(
+            theme,
+            safe,
+            shell.ui.chrome_leading.get(),
+            shell.ui.chrome_trailing.get(),
+            shell.ui.chrome_height.get(),
+        )
+    {
         chrome.push(backdrop);
     }
     if count == 0 || !shell.detail.chrome_visible {
@@ -694,7 +700,61 @@ mod tests {
 
     #[cfg(not(any(target_os = "android", target_os = "macos")))]
     #[test]
-    fn detail_backdrop_stays_when_chrome_hides() {
+    fn detail_backdrop_follows_chrome_visibility() {
+        let env = TestEnv::new("detail-backdrop-follows-chrome");
+        let mut shell = env.shell_with_posts(20);
+        shell.page = Page::Detail;
+        shell.detail.index = 0;
+        shell.detail.width = 1280.0;
+        shell.detail.height = 800.0;
+        shell.ui.chrome_trailing.set(138.0);
+        shell.ui.chrome_height.set(44.0);
+        assert!(shell.detail.chrome_visible, "chrome starts shown");
+        let mut rt = Runtime::new(shell, chrome_stage, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        let (backdrop, _) = rt
+            .presented("titlebar-backdrop")
+            .expect("the caption backdrop is mounted with shown chrome");
+        assert!(
+            (backdrop[0] - 1136.0).abs() <= 0.5
+                && (backdrop[1] - 5.0).abs() <= 0.5
+                && (backdrop[2] - 138.0).abs() <= 0.5
+                && (backdrop[3] - 34.0).abs() <= 0.5,
+            "the backdrop keeps its place behind the window controls: {backdrop:?}"
+        );
+
+        // Hiding chrome fades the pill out with it (shared opacity exit),
+        // then unmounts it — a true clean view in detail.
+        rt.update(|shell, _| shell.set_detail_chrome_visible(false));
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        let exiting = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("titlebar-backdrop"))
+            .expect("the backdrop stays mounted while its exit fade plays");
+        assert!(exiting.exiting, "the backdrop is exiting, not popped");
+        assert!(
+            exiting.opacity < 0.99,
+            "the backdrop exit fade is under way, opacity {}",
+            exiting.opacity
+        );
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            rt.presented("titlebar-backdrop").is_none(),
+            "the backdrop unmounts once hidden chrome settles"
+        );
+        assert!(
+            rt.presented("detail-counter").is_none(),
+            "the counter hides with the chrome"
+        );
+
+        // A stage that starts hidden never mounts the pill.
         let env = TestEnv::new("detail-backdrop-hidden-chrome");
         let mut shell = env.shell_with_posts(20);
         shell.page = Page::Detail;
@@ -707,20 +767,9 @@ mod tests {
         let mut rt = Runtime::new(shell, chrome_stage, (1280.0, 800.0), Env::new(true, 1.0));
         rt.frame(0.0);
         rt.frame(1.0 / 60.0);
-
-        let (backdrop, _) = rt
-            .presented("titlebar-backdrop")
-            .expect("the caption backdrop stays mounted when chrome hides");
         assert!(
-            (backdrop[0] - 1136.0).abs() <= 0.5
-                && (backdrop[1] - 5.0).abs() <= 0.5
-                && (backdrop[2] - 138.0).abs() <= 0.5
-                && (backdrop[3] - 34.0).abs() <= 0.5,
-            "the backdrop keeps its place behind the window controls: {backdrop:?}"
-        );
-        assert!(
-            rt.presented("detail-counter").is_none(),
-            "the counter itself hides with the chrome"
+            rt.presented("titlebar-backdrop").is_none(),
+            "no pill while detail chrome is hidden"
         );
     }
 
