@@ -382,6 +382,10 @@ impl Shell {
         let target = fit_render_size(destination, source_size);
         let request = self.detail.video_next_request.max(1);
         self.detail.video_next_request = request.wrapping_add(1);
+        // A fresh open is initiated from the foreground (input cannot
+        // happen while backgrounded); the previous attempt's background
+        // pause must not make this one attach paused.
+        self.detail.video_backgrounded = false;
         self.tasks.video_open.cancel();
         self.detail.video = None;
         let native_generation = crate::detail::video::prepare_native_surface(target.0, target.1);
@@ -478,7 +482,13 @@ impl Shell {
                         session.size()
                     );
                 }
-                let paused = session.is_paused();
+                // A window that backgrounded during the open attaches
+                // paused at position 0: foregrounding does not resume
+                // (see `note_video_foregrounded`), the user taps play.
+                let paused = session.is_paused() || self.detail.video_backgrounded;
+                if self.detail.video_backgrounded {
+                    session.set_paused(true);
+                }
                 session.set_speed(self.detail.video_speed);
                 self.detail.video = Some((answer.id, session));
                 self.detail.video_state = if paused {
@@ -807,6 +817,69 @@ impl Shell {
         self.arm_chrome_deadline_if_visible();
     }
 
+    /// The window left the foreground: pause detail playback at its
+    /// current (extrapolated) position so nothing keeps sounding or
+    /// decoding unseen. Wired from Rune's `on_focus(false)` on Android
+    /// (`RuneActivity.onPause` — the earliest backgrounding signal,
+    /// ahead of `onStop`) and `on_visibility(false)` everywhere
+    /// (Android `onStop`; desktop minimised/hidden/covered whole).
+    /// Returns whether anything changed; a second background signal
+    /// (Android fires focus then visibility back to back) is a no-op.
+    ///
+    /// While `Opening` there is no session to pause yet: the flag makes
+    /// [`Self::accept_video_open`] attach the late session paused, and
+    /// the open timeout is re-anchored on foregrounding so background
+    /// time never fails a healthy open. Paused/ended/failed/idle are
+    /// untouched — a user pause stays a user pause.
+    pub(crate) fn pause_video_for_background(&mut self, now: f64) -> bool {
+        if self.detail.video_backgrounded {
+            return false;
+        }
+        match self.detail.video_state {
+            VideoState::Playing => {
+                self.detail.video_backgrounded = true;
+                // Freeze the extrapolated position first, exactly like a
+                // user pause, so the seek position kept is the one on
+                // screen; mpv then holds its playhead under the pause.
+                self.freeze_display_position(now);
+                if let Some(current) = self.current_video_id()
+                    && let Some((id, session)) = &self.detail.video
+                    && *id == current
+                {
+                    session.set_paused(true);
+                }
+                self.detail.buffering = false;
+                self.detail.video_state = VideoState::Paused;
+                self.detail.chrome_deadline = None;
+                true
+            }
+            VideoState::Opening { .. } => {
+                self.detail.video_backgrounded = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The window came back to the foreground. Clears the background
+    /// flag and re-anchors a still-running open's timeout, but
+    /// deliberately does NOT resume playback: a video the system paused
+    /// stays paused until the user taps play, so returning to the app
+    /// never restarts sound the user walked away from. Returns whether
+    /// the window had been backgrounded.
+    pub(crate) fn note_video_foregrounded(&mut self, now: f64) -> bool {
+        if !self.detail.video_backgrounded {
+            return false;
+        }
+        self.detail.video_backgrounded = false;
+        if matches!(self.detail.video_state, VideoState::Opening { .. })
+            && self.detail.video_wait_started > 0.0
+        {
+            self.detail.video_wait_started = now.max(1e-6);
+        }
+        true
+    }
+
     pub(crate) fn seek_video(&mut self, delta: f64) {
         let target = self.detail.video_position + delta;
         self.seek_video_to(target);
@@ -1122,7 +1195,15 @@ impl Shell {
         }
         if let VideoState::Opening { request, id } = self.detail.video_state {
             let waited = self.detail.video_wait_started;
-            if waited > 0.0 && now - waited >= VIDEO_OPEN_TIMEOUT_SECS {
+            // While backgrounded the open timeout must not fire: the
+            // host may not poll for a long while, and the clock jump on
+            // return would fail a healthy open. Foregrounding
+            // re-anchors `video_wait_started` (see
+            // `note_video_foregrounded`).
+            if waited > 0.0
+                && !self.detail.video_backgrounded
+                && now - waited >= VIDEO_OPEN_TIMEOUT_SECS
+            {
                 self.tasks.video_open.cancel();
                 self.detail.video_request = Some((id, request));
                 self.detail.video_error = Some("video failed to open".to_owned());
@@ -1134,7 +1215,7 @@ impl Shell {
                 self.detail.chrome_visible = true;
                 self.detail.chrome_deadline = None;
                 changed = true;
-            } else {
+            } else if !self.detail.video_backgrounded {
                 tx.wake_after(Duration::from_millis(VIDEO_OPEN_POLL_MS));
             }
         }
@@ -1184,7 +1265,7 @@ impl Shell {
                         session.duration().unwrap_or(last_duration),
                         session.buffered().unwrap_or(last_buffered),
                     ));
-                    stats_sample = Some(session.stats_line());
+                    stats_sample = Some(session.stats_lines());
                 }
             }
         }
@@ -2186,6 +2267,183 @@ mod tests {
         assert_eq!(
             shell.detail.video_speed, 1.0,
             "speed resets on a post change"
+        );
+    }
+
+    #[test]
+    fn background_pauses_playing_at_the_shown_position_without_auto_resume() {
+        let mut shell = playing_shell("background-pause");
+        shell.detail.chrome_deadline = Some(103.0);
+
+        assert!(shell.pause_video_for_background(100.25));
+        assert_eq!(shell.detail.video_state, VideoState::Paused);
+        assert!(
+            (shell.detail.video_position - 10.25).abs() < 1e-9,
+            "the extrapolated position at backgrounding is kept: {}",
+            shell.detail.video_position
+        );
+        assert!(!shell.detail.buffering);
+        assert_eq!(shell.detail.chrome_deadline, None);
+        assert!(shell.detail.video_backgrounded);
+
+        // While buffering-stalled the shown position is the frozen stall
+        // point, and that is what backgrounding keeps.
+        shell.detail.video_state = VideoState::Playing;
+        shell.detail.video_backgrounded = false;
+        shell.detail.buffering = true;
+        assert!(shell.pause_video_for_background(100.25));
+        assert!(
+            (shell.detail.video_position - 10.25).abs() < 1e-9,
+            "stall-frozen position kept: {}",
+            shell.detail.video_position
+        );
+        assert!(!shell.detail.buffering, "the stall flag clears on pause");
+
+        // Android fires onPause (focus) then onStop (visibility) back to
+        // back; the second signal must be a no-op.
+        assert!(!shell.pause_video_for_background(100.3));
+        assert_eq!(shell.detail.video_state, VideoState::Paused);
+
+        // Returning to the foreground clears the flag but never resumes:
+        // the user taps play.
+        assert!(shell.note_video_foregrounded(200.0));
+        assert!(!shell.detail.video_backgrounded);
+        assert_eq!(
+            shell.detail.video_state,
+            VideoState::Paused,
+            "no surprise auto-resume on foreground"
+        );
+        assert!((shell.detail.video_position - 10.25).abs() < 1e-9);
+
+        // Re-entering detail media keeps the paused session instead of
+        // reopening it into playback.
+        shell.ensure_detail_media();
+        assert_eq!(shell.detail.video_state, VideoState::Paused);
+    }
+
+    #[test]
+    fn background_during_opening_neither_wedges_nor_times_out_the_open() {
+        let mut shell = playing_shell("background-opening");
+        shell.detail.video_state = VideoState::Opening {
+            request: 1,
+            id: shell.current_video_id().expect("current video"),
+        };
+        shell.detail.video_wait_started = 10.0;
+
+        assert!(shell.pause_video_for_background(11.0));
+        assert!(matches!(
+            shell.detail.video_state,
+            VideoState::Opening { .. }
+        ));
+        assert!(shell.detail.video_backgrounded);
+
+        // The open timeout cannot fire while backgrounded, however much
+        // clock time passes unseen.
+        let mut tx = Tx::default();
+        shell.poll_video(10_000.0, &mut tx);
+        assert!(
+            matches!(shell.detail.video_state, VideoState::Opening { .. }),
+            "background time must not fail a healthy open"
+        );
+
+        // Foregrounding re-anchors the timeout at return time.
+        assert!(shell.note_video_foregrounded(2_000.0));
+        assert!(!shell.detail.video_backgrounded);
+        assert_eq!(shell.detail.video_wait_started, 2_000.0);
+        assert!(
+            matches!(shell.detail.video_state, VideoState::Opening { .. }),
+            "still opening after foreground; accept attaches it paused"
+        );
+    }
+
+    #[test]
+    fn background_leaves_user_pause_and_terminal_states_alone() {
+        let mut shell = playing_shell("background-states");
+        shell.detail.video_state = VideoState::Paused;
+        assert!(!shell.pause_video_for_background(100.25));
+        assert!(!shell.detail.video_backgrounded);
+        assert_eq!(shell.detail.video_state, VideoState::Paused);
+
+        shell.detail.video_state = VideoState::Ended;
+        assert!(!shell.pause_video_for_background(100.25));
+        assert_eq!(shell.detail.video_state, VideoState::Ended);
+
+        shell.detail.video_state = VideoState::Idle;
+        assert!(!shell.pause_video_for_background(100.25));
+        assert_eq!(shell.detail.video_state, VideoState::Idle);
+
+        // A foreground signal with no preceding background is a no-op.
+        assert!(!shell.note_video_foregrounded(100.25));
+    }
+
+    #[test]
+    fn hud_video_lines_fit_a_phone_width_window() {
+        let env = TestEnv::new("hud-video-fit");
+        let mut shell = env.shell_with_posts(20);
+        let (index, id) = video_fixture(&mut shell);
+        shell.page = Page::Detail;
+        shell.detail.index = index;
+        shell.detail.video_request = Some((id, 1));
+        shell.detail.video_state = VideoState::Playing;
+        shell.detail.video_stats = crate::detail::video::format_stats_lines(
+            "H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10",
+            "mediacodec-copy",
+            (3840, 2160),
+            (1920, 1080),
+            24.0,
+            12345,
+            6789,
+            123456,
+        );
+        shell
+            .model()
+            .expect("fixture model")
+            .settings
+            .lock()
+            .unwrap()
+            .perf_hud = true;
+
+        let mut rt = rune::Runtime::new(shell, view, (390.0, 844.0), rune::Env::new(true, 3.0));
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (overlay, _) = rt.presented("hud-overlay").expect("hud overlay");
+        assert!(
+            overlay[0] >= 0.0 && overlay[0] + overlay[2] <= 390.0 + 0.5,
+            "the video HUD overflows a phone-width window: {overlay:?}"
+        );
+        for key in ["hud-video-1", "hud-video-2"] {
+            let (line, _) = rt.presented(key).expect("hud video line");
+            assert!(
+                line[0] >= overlay[0] && line[0] + line[2] <= overlay[0] + overlay[2] - 8.0 + 0.5,
+                "{key} escapes the overlay padding: line {line:?} overlay {overlay:?}"
+            );
+        }
+        // Rects alone cannot prove non-truncation (text rects stretch to
+        // the box), so read the drawn text: a snapshot run's `display`
+        // is elided when truncated. The worst-case lines must be drawn
+        // in full, with no ellipsis.
+        let snap = rt.frame_snapshot(1.0 / 60.0);
+        let drawn = |key: &str| {
+            let mut text = String::new();
+            for cmd in &snap.snapshot.commands {
+                if let rune::PaintCommand::Text(run) = cmd
+                    && run.key.as_deref() == Some(key)
+                {
+                    text.push_str(&run.display);
+                }
+            }
+            text
+        };
+        assert_eq!(
+            drawn("hud-video-1"),
+            "H.264 · mediacodec-copy · 3840x2160→1920x1080",
+            "line 1 drawn in full at 390 pt"
+        );
+        assert_eq!(
+            drawn("hud-video-2"),
+            "24 fps · vo 12345 · dec 6789 · push 123456",
+            "line 2 drawn in full at 390 pt"
         );
     }
 }

@@ -250,8 +250,15 @@ pub(crate) struct DetailState {
     /// against [`Shell::video_cursor_should_hide`] so transitions apply
     /// exactly once.
     pub(crate) cursor_hidden: bool,
-    /// Preformatted 1 Hz video stats line for the debug HUD.
-    pub(crate) video_stats: String,
+    /// Preformatted two-line video stats for the debug HUD, sampled at
+    /// poll cadence while playing.
+    pub(crate) video_stats: crate::detail::video::VideoStats,
+    /// The window went to the background (Android `onPause`/`onStop`,
+    /// desktop minimised/occluded) while a video was playing or opening
+    /// and has not come back yet. While set, playback is paused at its
+    /// seek position and a session that attaches late attaches paused;
+    /// foregrounding clears it without resuming (the user taps play).
+    pub(crate) video_backgrounded: bool,
     /// Video fullscreen toggle (Android: orientation lock; desktop: window
     /// fullscreen). Reset with the video session.
     pub(crate) video_fullscreen: bool,
@@ -323,7 +330,8 @@ impl Default for DetailState {
             hover_last: [-1.0e9, -1.0e9],
             hover_moved_at: None,
             cursor_hidden: false,
-            video_stats: String::new(),
+            video_stats: crate::detail::video::VideoStats::default(),
+            video_backgrounded: false,
             video_fullscreen: false,
             sheet: false,
             copy_menu: None,

@@ -115,7 +115,13 @@ pub(crate) fn detail_view(shell: &Shell, cx: &mut Cx<Shell>, theme: &tok::Theme)
     if let Some(feedback) = detail_feedback(shell, theme, [top, right, bottom, left]) {
         root = root.child(feedback);
     }
-    if let Some(hud) = super::hud_overlay(shell, theme, [top, right, bottom, left], 54.0) {
+    if let Some(hud) = super::hud_overlay(
+        shell,
+        theme,
+        [top, right, bottom, left],
+        54.0,
+        cx.window_size().0,
+    ) {
         root = root.child(hud);
     }
     if shell.detail.sheet

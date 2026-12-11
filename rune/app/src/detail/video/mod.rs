@@ -32,6 +32,207 @@ pub enum VideoSource {
 mod size;
 pub use size::{MAX_RENDER_HEIGHT, MAX_RENDER_WIDTH, fit_render_size};
 
+use std::time::Instant;
+
+/// Two-line debug-HUD video stats. Line 1 is what the stream/engine is;
+/// line 2 is what the user actually got: the app-measured presented rate
+/// plus mpv's own drop counters for this session.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VideoStats {
+    pub line1: String,
+    pub line2: String,
+}
+
+impl VideoStats {
+    pub fn is_empty(&self) -> bool {
+        self.line1.is_empty() && self.line2.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.line1.clear();
+        self.line2.clear();
+    }
+}
+
+/// mpv reports codecs verbosely (`H.264 / AVC / MPEG-4 AVC / MPEG-4 part
+/// 10`); the HUD shows the first segment only.
+pub fn short_codec(codec: &str) -> String {
+    let first = codec.split('/').next().unwrap_or(codec).trim();
+    if first.is_empty() {
+        "?".to_owned()
+    } else {
+        first.to_owned()
+    }
+}
+
+/// Format the two HUD lines from one stats sample. Kept pure so the
+/// no-truncation budget is unit-testable without mpv: at the HUD's 12 pt
+/// font the lines must stay well under the video-mode overlay's inner
+/// width (360 pt box − 16 pt padding) on a 390 pt phone.
+pub fn format_stats_lines(
+    codec: &str,
+    hwdec: &str,
+    source_size: (u32, u32),
+    render_size: (u32, u32),
+    presented_fps: f64,
+    vo_drops: i64,
+    decoder_drops: i64,
+    pushes: u64,
+) -> VideoStats {
+    let hwdec = if hwdec.is_empty() || hwdec == "no" {
+        "sw"
+    } else {
+        hwdec
+    };
+    let sizes = if source_size.0 == 0 || source_size == render_size {
+        format!("{}x{}", render_size.0, render_size.1)
+    } else {
+        format!(
+            "{}x{}→{}x{}",
+            source_size.0, source_size.1, render_size.0, render_size.1
+        )
+    };
+    VideoStats {
+        line1: format!("{} · {hwdec} · {sizes}", short_codec(codec)),
+        line2: format!(
+            "{:.0} fps · vo {} · dec {} · push {pushes}",
+            presented_fps.max(0.0),
+            vo_drops.max(0),
+            decoder_drops.max(0),
+        ),
+    }
+}
+
+/// App-measured presented-frame rate: frames the session handed to the UI
+/// (desktop mailbox takes, Android native-surface pushes) over wall time.
+///
+/// This is the fps the HUD shows, not mpv's `estimated-vf-fps`: the
+/// estimate describes the decoded stream and keeps reading ~source rate
+/// through a buffering stall, while this count is what the user saw move.
+/// `display-fps` is no substitute either — empirically unavailable under
+/// the libmpv/software renderer (`PropertyUnavailable` on the fixture
+/// clip), and where a GPU output does expose it, it measures the display,
+/// not presented video frames.
+#[derive(Clone, Debug)]
+pub struct PresentedRate {
+    last_count: u64,
+    last_at: Option<Instant>,
+    fps: f64,
+}
+
+impl Default for PresentedRate {
+    fn default() -> Self {
+        Self {
+            last_count: 0,
+            last_at: None,
+            fps: 0.0,
+        }
+    }
+}
+
+impl PresentedRate {
+    /// Minimum window before a new reading replaces the last one; the
+    /// HUD samples at 0.5 s, so readings land on (nearly) every sample
+    /// without the 0.5 s quantization dominating.
+    pub const MIN_WINDOW_SECS: f64 = 0.4;
+
+    pub fn new(presented: u64, now: Instant) -> Self {
+        Self {
+            last_count: presented,
+            last_at: Some(now),
+            fps: 0.0,
+        }
+    }
+
+    /// Fold one presented-frame counter reading; returns the rate to show.
+    pub fn sample(&mut self, presented: u64, now: Instant) -> f64 {
+        let Some(last_at) = self.last_at else {
+            self.last_count = presented;
+            self.last_at = Some(now);
+            return self.fps;
+        };
+        let elapsed = now.duration_since(last_at).as_secs_f64();
+        if elapsed >= Self::MIN_WINDOW_SECS {
+            let frames = presented.wrapping_sub(self.last_count);
+            self.fps = frames as f64 / elapsed;
+            self.last_count = presented;
+            self.last_at = Some(now);
+        }
+        self.fps
+    }
+
+    pub fn fps(&self) -> f64 {
+        self.fps
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_codec_takes_the_first_segment() {
+        assert_eq!(
+            short_codec("H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10"),
+            "H.264"
+        );
+        assert_eq!(short_codec("vp9"), "vp9");
+        assert_eq!(short_codec(""), "?");
+        assert_eq!(short_codec("  HEVC "), "HEVC");
+    }
+
+    #[test]
+    fn stats_lines_fit_the_phone_hud_budget() {
+        // Worst realistic sample: longest hwdec name, 4K→1080p, five-digit
+        // drop counters and push counts. 12 pt sans averages well under
+        // 7.5 pt/char for this alphabet; the budget asserts that bound
+        // against the video-mode overlay inner width (360 − 16 padding).
+        let stats = format_stats_lines(
+            "H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10",
+            "mediacodec-copy",
+            (3840, 2160),
+            (1920, 1080),
+            24.0,
+            12345,
+            6789,
+            123456,
+        );
+        assert_eq!(stats.line1, "H.264 · mediacodec-copy · 3840x2160→1920x1080");
+        assert_eq!(stats.line2, "24 fps · vo 12345 · dec 6789 · push 123456");
+        for line in [&stats.line1, &stats.line2] {
+            assert!(
+                line.chars().count() as f32 * 7.5 <= 360.0 - 16.0,
+                "line overflows the video HUD at 390 pt: {line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stats_lines_collapse_equal_sizes_and_sw_hwdec() {
+        let stats = format_stats_lines("vp9", "no", (640, 360), (640, 360), 0.0, -3, 0, 7);
+        assert_eq!(stats.line1, "vp9 · sw · 640x360");
+        assert_eq!(stats.line2, "0 fps · vo 0 · dec 0 · push 7");
+    }
+
+    #[test]
+    fn presented_rate_measures_the_window_and_holds_short_windows() {
+        let t0 = Instant::now();
+        let mut rate = PresentedRate::new(100, t0);
+        // Inside the minimum window the previous reading stands.
+        assert_eq!(
+            rate.sample(105, t0 + std::time::Duration::from_millis(100)),
+            0.0
+        );
+        // 60 frames in 1.0 s of wall time reads 60 fps even though the
+        // counter moved in bursts.
+        let fps = rate.sample(160, t0 + std::time::Duration::from_secs(1));
+        assert!((fps - 60.0).abs() < 0.5, "60 frames over 1 s: {fps}");
+        // A stall (no new frames) reads ~0, not the stream's nominal rate.
+        let fps = rate.sample(160, t0 + std::time::Duration::from_secs(2));
+        assert!(fps.abs() < 0.5, "stalled window must read 0 fps: {fps}");
+    }
+}
+
 #[cfg(not(target_os = "android"))]
 mod worker;
 #[cfg(not(target_os = "android"))]

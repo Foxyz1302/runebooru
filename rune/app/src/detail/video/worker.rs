@@ -11,7 +11,7 @@ use std::time::Instant;
 use mpv_engine::{Engine, RenderPixelFormat};
 use rune::{Pixels, Waker};
 
-use super::{VideoSource, fit_render_size};
+use super::{PresentedRate, VideoSource, VideoStats, fit_render_size, format_stats_lines};
 use crate::util::env::detail_log;
 
 struct Frame {
@@ -140,6 +140,8 @@ pub struct VideoSession {
     /// Streams have a demuxer cache to report; a local `cache=no` file does not
     /// (and the property read can block the core, so don't do it).
     cached: bool,
+    /// App-measured presented rate for the HUD (see `PresentedRate`).
+    presented_rate: PresentedRate,
 }
 
 impl VideoSession {
@@ -248,6 +250,7 @@ impl VideoSession {
             ended: std::sync::atomic::AtomicBool::new(false),
             frame_seq: 0,
             cached: is_stream,
+            presented_rate: PresentedRate::new(0, Instant::now()),
         };
         session.set_target(target);
         Ok(session)
@@ -278,13 +281,16 @@ impl VideoSession {
         self.size
     }
 
-    /// One-line playback stats for the debug HUD (read at poll cadence).
-    pub fn stats_line(&self) -> String {
-        let fps = self
-            .engine
-            .get_property::<f64>("estimated-vf-fps")
-            .unwrap_or(0.0);
-        let drops = self
+    /// Two-line playback stats for the debug HUD (read at poll cadence).
+    /// The fps is the app-measured presented rate (`frame_seq` over wall
+    /// time), not mpv's `estimated-vf-fps`, which describes the decoded
+    /// stream and would keep reading the source rate through a stall.
+    /// Drop counters are mpv's per-session `frame-drop-count` (vo) and
+    /// `decoder-frame-drop-count` (decoder), both INT64 — verified
+    /// against the fixture clip; `vo-drop-frame-count` does not exist.
+    pub fn stats_lines(&mut self) -> VideoStats {
+        let presented_fps = self.presented_rate.sample(self.frame_seq, Instant::now());
+        let vo_drops = self
             .engine
             .get_property::<i64>("frame-drop-count")
             .unwrap_or(0);
@@ -300,12 +306,15 @@ impl VideoSession {
             .engine
             .get_property::<String>("hwdec-current")
             .unwrap_or_default();
-        format!(
-            "{} {} {}x{} {fps:.0}fps vo{drops}/dec{decoder_drops}",
-            if codec.is_empty() { "?" } else { codec.as_str() },
-            if hwdec.is_empty() { "sw" } else { hwdec.as_str() },
-            self.size.0,
-            self.size.1
+        format_stats_lines(
+            &codec,
+            &hwdec,
+            self.source_size.unwrap_or((0, 0)),
+            self.size,
+            presented_fps,
+            vo_drops,
+            decoder_drops,
+            self.frame_seq,
         )
     }
 
@@ -633,6 +642,106 @@ mod tests {
         assert!(session.position().is_some(), "mpv reports a playhead");
     }
 
+    /// Pin the HUD's mpv property names/types against the installed
+    /// libmpv, the same way `paused-for-cache` is pinned below: the drop
+    /// counters the HUD shows are INT64 `frame-drop-count` and
+    /// `decoder-frame-drop-count`; `vo-drop-frame-count`/`frame-count`
+    /// do not exist in this build, and `display-fps` is unavailable
+    /// under the software renderer — which is why the HUD's fps is the
+    /// app-measured presented rate, not an mpv property.
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn hud_stat_properties_exist_with_the_expected_types() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/clip.mp4");
+        if !path.exists() {
+            return;
+        }
+        let waker: rune::Waker = std::sync::Arc::new(|| {});
+        let mut session = match VideoSession::open(
+            VideoSource::Path(path),
+            (640, 360),
+            100,
+            true,
+            false,
+            waker,
+            0,
+        ) {
+            Ok(session) => session,
+            Err(_) => return,
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline && session.size().0 == 0 {
+            session.poll();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // The counters and `estimated-vf-fps` only exist once playback
+        // has run enough for mpv to build the filter graph and vo;
+        // play until they all read (under parallel load the first
+        // frame alone is not enough).
+        let _ = session.set_paused(false);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline
+            && (session
+                .engine
+                .get_property::<i64>("frame-drop-count")
+                .is_err()
+                || session
+                    .engine
+                    .get_property::<i64>("decoder-frame-drop-count")
+                    .is_err()
+                || session
+                    .engine
+                    .get_property::<f64>("estimated-vf-fps")
+                    .is_err())
+        {
+            session.poll();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            session
+                .engine
+                .get_property::<i64>("frame-drop-count")
+                .is_ok(),
+            "vo drop counter is INT64"
+        );
+        assert!(
+            session
+                .engine
+                .get_property::<i64>("decoder-frame-drop-count")
+                .is_ok(),
+            "decoder drop counter is INT64"
+        );
+        assert!(
+            session
+                .engine
+                .get_property::<i64>("vo-drop-frame-count")
+                .is_err(),
+            "vo-drop-frame-count is not a real mpv property"
+        );
+        assert!(
+            session.engine.get_property::<f64>("display-fps").is_err(),
+            "display-fps is unavailable under the software renderer"
+        );
+        assert!(
+            session
+                .engine
+                .get_property::<f64>("estimated-vf-fps")
+                .is_ok(),
+            "the stream estimate exists (but is not what the HUD shows)"
+        );
+        let stats = session.stats_lines();
+        assert!(
+            stats.line1.starts_with("H.264"),
+            "verbose codec is shortened in line 1: {}",
+            stats.line1
+        );
+        assert!(
+            stats.line2.contains("fps") && stats.line2.contains("vo 0"),
+            "measured fps and counters in line 2: {}",
+            stats.line2
+        );
+    }
+
     #[test]
     fn paused_for_cache_is_a_flag_and_volume_accessors_roundtrip() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/clip.mp4");
@@ -656,9 +765,17 @@ mod tests {
         // Reading it as INT64 errors (mpv rejects format mismatches),
         // which made `buffering()` silently false forever.
         // The property exists only once mpv has the file open, so wait
-        // for the duration like real polling does.
+        // for the duration like real polling does — and keep waiting
+        // until the flag itself reads, since under parallel test load
+        // the duration can land first.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while std::time::Instant::now() < deadline && session.duration().is_none() {
+        while std::time::Instant::now() < deadline
+            && (session.duration().is_none()
+                || session
+                    .engine
+                    .get_property::<bool>("paused-for-cache")
+                    .is_err())
+        {
             session.poll();
             std::thread::sleep(std::time::Duration::from_millis(10));
         }

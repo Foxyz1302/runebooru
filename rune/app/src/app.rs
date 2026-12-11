@@ -468,6 +468,35 @@ pub fn poll(shell: &mut Shell, now: f64, tx: &mut Tx) -> bool {
     changed
 }
 
+/// Window focus changed. On Android this is the `onPause`/`onResume`
+/// pair (`RuneActivity` → native pause/resume → `SetActive`), i.e. the
+/// earliest signal that the app left the foreground — ahead of
+/// `onStop`/visibility — so a playing detail video pauses (and stays
+/// paused on return) before its surface goes away. On desktop focus
+/// loss is not backgrounding (the window may stay visible on another
+/// monitor), so only visibility drives the pause there.
+fn on_focus(shell: &mut Shell, focused: bool, tx: &mut Tx) {
+    if cfg!(target_os = "android") {
+        if focused {
+            shell.note_video_foregrounded(tx.clock());
+        } else {
+            shell.pause_video_for_background(tx.clock());
+        }
+    }
+}
+
+/// Window visibility changed: Android `onStart`/`onStop`, desktop
+/// minimised/hidden/covered-whole (Rune's `Sight`). Going invisible
+/// pauses detail video; coming back only clears the background flag —
+/// never an auto-resume.
+fn on_visibility(shell: &mut Shell, visible: bool, tx: &mut Tx) {
+    if visible {
+        shell.note_video_foregrounded(tx.clock());
+    } else {
+        shell.pause_video_for_background(tx.clock());
+    }
+}
+
 /// Write the last queued settings before the window goes away. Rune calls
 /// close and quit as `fn` pointers, so this stays a free function.
 fn flush_settings(shell: &mut Shell, _tx: &mut Tx) {
@@ -633,6 +662,8 @@ pub fn app() -> App<Shell> {
         // clip show the desktop through the corners. Android evaluates to
         // the opaque default, so its RuneView stays opaque.
         .transparent(!cfg!(target_os = "android"))
+        .on_focus(on_focus)
+        .on_visibility(on_visibility)
         .on_close(flush_settings)
         .on_quit(flush_settings);
     let handle = app.handle();
