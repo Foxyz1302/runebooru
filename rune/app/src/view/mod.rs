@@ -320,5 +320,16 @@ pub fn view(shell: &Shell, cx: &mut Cx<Shell>) -> El {
             view_start.elapsed().as_secs_f64() * 1000.0
         );
     }
-    el().key("app-root").w_full().h_full().child(root)
+    // Desktop: paint the app background behind the root's rounded clip so
+    // the window corners read as background, not black clear color squares.
+    let page = if cfg!(target_os = "android") {
+        root
+    } else {
+        col().key("root-bg")
+            .w_full()
+            .h_full()
+            .fill(theme.bg)
+            .child(root)
+    };
+    el().key("app-root").w_full().h_full().child(page)
 }

@@ -119,5 +119,16 @@ pub(crate) fn detail_view(shell: &Shell, cx: &mut Cx<Shell>, theme: &tok::Theme)
     {
         root = root.child(sheet);
     }
-    root
+    if cfg!(target_os = "android") {
+        root
+    } else {
+        // Background behind the rounded clip (see view::view): corners show
+        // app background instead of black clear color.
+        col().key("detail-bg")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .fill(theme.bg)
+            .child(root)
+    }
 }
