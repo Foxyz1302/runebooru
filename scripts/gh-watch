@@ -18,6 +18,7 @@ TRACKED = [
     ("anomalyco/rune#6123", "repos/anomalyco/rune/issues/6123/comments"),
     ("anomalyco/rune#2360", "repos/anomalyco/rune/issues/2360/comments"),
     ("anomalyco/rune#6395", "repos/anomalyco/rune/issues/6395/comments"),
+    ("anomalyco/rune#6409", "repos/anomalyco/rune/issues/6409/comments"),
 ]
 ME = "Foxyz1302"
 
