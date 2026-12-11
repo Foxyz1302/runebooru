@@ -77,6 +77,14 @@ Source-only repo for now; no releases yet.
 ## Commands
 
 - Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (209).
+- Compiler cache: `kache` via `rustc-wrapper` in `~/.cargo/config.toml`
+  (machine-global, wrapper line only — do not run `kache init`: no fish
+  shims, daemon, or auto-delete wanted). Content-addressed store with
+  reflink restores on btrfs: a fresh target warm-restores in seconds
+  (trial 2026-12-11: 285 s cold → 4 s warm, byte-identical binary). Measure
+  disk with `df`, not `du` (shared extents count per target). If a build
+  ever looks stale, `KACHE_DISABLED=1` bypasses it; diagnose with
+  `kache stats` / `kache explain`.
 - Desktop: `cargo run --manifest-path rune/Cargo.toml --release -p rune-leafbooru`
   (needs system libmpv).
 - Android APK: fetch a Rune worktree at the pin, then
