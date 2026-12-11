@@ -120,6 +120,11 @@ pub(crate) struct DetailState {
     pub(crate) chrome_tap_suppressed: bool,
     /// Last pointer position seen by hover tracking (desktop chrome reveal).
     pub(crate) hover_last: [f32; 2],
+    /// Last applied video-cursor visibility request (desktop): true while
+    /// the OS cursor is hidden over playing video with chrome hidden. Polled
+    /// against [`Shell::video_cursor_should_hide`] so transitions apply
+    /// exactly once.
+    pub(crate) cursor_hidden: bool,
     /// Transient video double-tap feedback: kind and the `Tx::clock` time
     /// it was shown. Cleared by poll after the feedback window.
     pub(crate) feedback: Option<(DetailFeedback, f64)>,
@@ -186,6 +191,7 @@ impl Default for DetailState {
             last_tap_up: None,
             chrome_tap_suppressed: false,
             hover_last: [-1.0e9, -1.0e9],
+            cursor_hidden: false,
             feedback: None,
             feedback_seq: 0,
             video_stats: String::new(),

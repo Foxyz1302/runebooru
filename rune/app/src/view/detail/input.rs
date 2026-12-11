@@ -73,6 +73,7 @@ pub(crate) fn pointer_move(s: &mut Shell, p: PointerEvent, tx: &mut Tx) {
     {
         s.set_detail_chrome_visible(true);
         tx.request_poll();
+        s.sync_video_cursor(tx);
     }
 }
 
