@@ -13,8 +13,9 @@ pub mod state;
 
 pub use cache::DiskCache;
 pub use config::{
-    SOURCE_FIXTURE, SOURCE_GELBOORU, SOURCE_SANKAKU, StoredAccount, StoredSettings, config_path,
-    load_settings, media_cache_dir, save_settings,
+    PROFILE_DIR_ENV, SOURCE_FIXTURE, SOURCE_GELBOORU, SOURCE_SANKAKU, StoredAccount,
+    StoredSettings, config_path, load_settings, media_cache_dir, profile_config_path,
+    profile_dir, profile_media_cache_dir, resolve_profile_dir, save_settings, set_profile_dir,
 };
 pub use fixtures::FixtureSource;
 pub use format::{format_bytes, friendly_more_error};

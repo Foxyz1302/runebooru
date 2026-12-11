@@ -15,6 +15,7 @@ use rune::{TextEdit, Waker};
 
 use crate::grid::layout::{self, GridMode, GridSpec};
 use crate::model::AppModel;
+use crate::util::cli::PendingIntent;
 use hud::FrameStats;
 
 use detail::DetailState;
@@ -74,6 +75,10 @@ impl Default for UiState {
 
 pub struct Shell {
     pub(crate) model: Result<Arc<AppModel>, String>,
+    /// Open-at-spot startup intent still owed (`--search`, `--open`,
+    /// `--settings`): seeded from the CLI install, consumed by
+    /// `on_ready` and by the first successful search page in `poll`.
+    pub(crate) startup: PendingIntent,
     pub(crate) page: Page,
     pub(crate) query: TextEdit,
     pub(crate) grid: GridState,
@@ -89,6 +94,16 @@ impl Shell {
     }
 
     pub(crate) fn with_model(model: Result<Arc<AppModel>, String>) -> Self {
+        Self::with_model_and_startup(
+            model,
+            PendingIntent::from(&crate::util::cli::startup_intent()),
+        )
+    }
+
+    pub(crate) fn with_model_and_startup(
+        model: Result<Arc<AppModel>, String>,
+        startup: PendingIntent,
+    ) -> Self {
         let (query, mode, spec) = match &model {
             Ok(model) => {
                 let settings = model
@@ -117,6 +132,7 @@ impl Shell {
         let query_edit = TextEdit::new(&query);
         Self {
             model,
+            startup,
             page: Page::Grid,
             query: query_edit,
             grid: GridState::new(spec, mode, query, drag_scroll),

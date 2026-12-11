@@ -19,6 +19,7 @@ use crate::model::{AppModel, PAGE_SIZE, SourceChoice};
 use crate::state::hud::{FrameStats, Hud, HudAccumulator};
 use crate::state::tasks::AuthAnswer;
 use crate::state::{AuthPhase, Page, Shell};
+use crate::util::cli::PendingIntent;
 use crate::view::view;
 
 pub(crate) struct TestEnv {
@@ -682,6 +683,126 @@ fn on_ready_starts_one_search() {
         "on_ready must not overwrite a search already in flight"
     );
     assert_eq!(rt.state.grid.last_query, "prior");
+}
+
+#[test]
+fn startup_search_intent_replaces_the_restored_query_on_ready() {
+    let env = TestEnv::new("intent-search");
+    let mut shell = Shell::with_model_and_startup(
+        Ok(env.model()),
+        PendingIntent {
+            search: Some("video".to_owned()),
+            open: None,
+            settings: false,
+        },
+    );
+    crate::app::setup(&mut shell, noop_waker());
+    let mut rt = rune::Runtime::new(shell, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+    rt.poll = Some(crate::app::poll);
+
+    rt.update(|shell, tx| shell.on_ready(tx));
+    assert!(rt.state.grid.searching, "the intent search starts on ready");
+    assert_eq!(rt.state.grid.last_query, "video");
+    assert_eq!(rt.state.query.text, "video", "the search field shows it");
+    assert_eq!(rt.state.startup.search, None, "the intent is consumed once");
+
+    rt.update(|shell, tx| shell.on_ready(tx));
+    assert_eq!(rt.state.grid.last_query, "video", "a second on_ready is a no-op");
+}
+
+#[test]
+fn startup_search_and_open_intents_survive_the_auth_hold() {
+    let env = TestEnv::new("intent-auth");
+    let model = model_with_account(&env, SOURCE_GELBOORU, "42", "sekrit");
+    model.remember_query("cats");
+    let mut shell = Shell::with_model_and_startup(
+        Ok(model.clone()),
+        PendingIntent {
+            search: Some("dogs".to_owned()),
+            open: Some(2),
+            settings: false,
+        },
+    );
+    hold_searches(&mut shell);
+    crate::app::setup(&mut shell, noop_waker());
+    let mut rt = rune::Runtime::new(shell, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+    rt.poll = Some(crate::app::poll);
+
+    rt.update(|shell, tx| shell.on_ready(tx));
+    assert_eq!(
+        rt.state.grid.last_query, "dogs",
+        "the intent query replaces the restored one before auth answers"
+    );
+    assert!(!rt.state.grid.searching, "the search still waits for sign-in");
+    assert_eq!(rt.state.startup.open, Some(2), "open waits for a loaded grid");
+
+    wait_for_auth(&mut rt);
+    assert!(rt.state.grid.searching, "auth success starts the search");
+    assert_eq!(rt.state.grid.last_query, "dogs", "with the intent query");
+    assert_eq!(
+        rt.state.startup.open,
+        Some(2),
+        "open stays pending until the first page lands"
+    );
+    assert_eq!(rt.state.page, Page::Grid, "nothing opens before posts load");
+}
+
+#[test]
+fn startup_open_intent_opens_detail_after_the_first_page() {
+    let env = TestEnv::new("intent-open");
+    let mut shell = Shell::with_model_and_startup(
+        Ok(env.model()),
+        PendingIntent {
+            search: None,
+            open: Some(5),
+            settings: false,
+        },
+    );
+    crate::app::setup(&mut shell, noop_waker());
+    let mut rt = rune::Runtime::new(shell, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+    rt.poll = Some(crate::app::poll);
+
+    rt.update(|shell, tx| shell.on_ready(tx));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while rt.state.page != Page::Detail && Instant::now() < deadline {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.page, Page::Detail, "--open 5 lands on detail");
+    assert_eq!(rt.state.detail.index, 5);
+    assert_eq!(
+        rt.state
+            .model()
+            .expect("fixture model")
+            .post_at(5)
+            .expect("post at index 5")
+            .id,
+        6,
+        "index 5 is the sixth fixture post"
+    );
+    assert_eq!(rt.state.startup.open, None, "the intent is consumed once");
+    assert!(rt.find("detail-root").is_some());
+}
+
+#[test]
+fn startup_settings_intent_opens_the_panel_on_ready() {
+    let env = TestEnv::new("intent-settings");
+    let mut shell = Shell::with_model_and_startup(
+        Ok(env.model()),
+        PendingIntent {
+            search: None,
+            open: None,
+            settings: true,
+        },
+    );
+    crate::app::setup(&mut shell, noop_waker());
+    let mut rt = rune::Runtime::new(shell, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+    rt.poll = Some(crate::app::poll);
+
+    rt.update(|shell, tx| shell.on_ready(tx));
+    assert!(rt.state.settings.open, "--settings opens the panel on ready");
+    assert!(!rt.state.startup.settings, "the intent is consumed once");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("settings-panel").is_some());
 }
 
 #[test]

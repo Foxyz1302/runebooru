@@ -32,6 +32,14 @@ pub use state::Shell;
 pub use view::view;
 
 pub fn run_desktop() {
+    // Install the startup hooks (profile sandbox, fixtures, open-at-spot)
+    // before Rune builds the shell, so model construction already sees the
+    // sandbox. A malformed hook aborts the launch instead of falling back
+    // to the live profile. `--version` returns in `main` before this.
+    if let Err(error) = util::cli::install_from_env() {
+        eprintln!("rune-leafbooru: {error}");
+        std::process::exit(2);
+    }
     app().run();
 }
 
