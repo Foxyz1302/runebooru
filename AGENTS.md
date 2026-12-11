@@ -71,7 +71,10 @@ Source-only repo for now; no releases yet.
   `bottom_ui` (Settings: controls at bottom) the search capsule docks to the
   bottom and detail back/tags mirror to bottom-left/bottom-right. The tags
   sheet is a bottom sheet over a dim scrim: tap scrim closes it and sheet
-  drags never page/dismiss behind it.
+  drags never page/dismiss behind it. Mid/bottom chrome hugs the screen
+  edges; only the top counter respects the titlebar trailing reserve.
+  Desktop mouse movement reveals chrome over a playing video
+  (movement-gated so the synthetic post-release hover refresh cannot).
 - Loading UI in detail is unobtrusive: poster preview at the contained rect, a
   small bottom-left status chip (`bytes · %` for downloads) and a hairline
   progress bar on the image's bottom edge — no centred dialog. The spinner
@@ -87,12 +90,12 @@ Source-only repo for now; no releases yet.
   drops · pushes). Desktop samples come from `App::on_frame_encoded`; the
   Android host never fires it, so poll intervals are sampled instead
   (`state::hud::note_poll_frame` from `poll`, accepting 1-100 ms, publishing
-  per recorded sample). Like GPUI's `on_frame_encoded`, the HUD samples only
+  throttled to 100 ms). Like GPUI's `on_frame_encoded`, the HUD samples only
   frames the app draws anyway and freezes when idle — it is not a reason to
   pump. The Android host only polls when the app asks: while a loading spinner
   is visible or an animated image is shown, poll ends with
   `tx.wake_after(Duration::ZERO)` (vsync-paced); otherwise the app sleeps.
-- Grid tiles are rounded (10 pt clip, rings matching). The tile focus ring
+- Grid tiles are square (radius 0, card fill behind the image). The tile focus ring
   paints only after keyboard navigation (`keyboard_focus` cell): pointer
   opens and background taps clear it, so touch users never see a stale
   outline on the last-opened tile. The search capsule insets wider than the
@@ -135,7 +138,9 @@ Source-only repo for now; no releases yet.
   Latest waiters. Non-video posts over `large_image_mb` (default 20 MB,
   0 = off) do not download until tapped; approval lasts the detail session
   and cached/running downloads bypass the gate.
-- Detail: swipe page changes reset zoom; chevron/keyboard steps keep it.
+- Detail: swipe page changes reset zoom; chevron/keyboard steps animate via
+  the pager settle and keep zoom. A drag grabbing mid-settle catches the
+  fractional page; a tap mid-settle snaps to the captured target at release.
   Neighbour previews use the retained zoom transform; unzoomed vertical
   release dismisses (media only; ambient fades with the dismiss offset).
   Pinch commits are `Tx::instant()` so zoom tracks fingers 1:1.

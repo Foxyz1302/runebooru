@@ -830,7 +830,7 @@ deliberately not copied; double-tap-thirds seek is implemented instead
 
 ### 10.6 Android video state (2026-12-10)
 
-- **Current (pin `53432e1`):** Kotlin creates an `ImageReader` (RGBX_8888, 6
+- **Current (pin `fdfcc0b`, #5594 layer reuse on top of `53432e1`):** Kotlin creates an `ImageReader` (RGBX_8888, 6
   buffers, `GPU_SAMPLED_IMAGE|GPU_COLOR_OUTPUT`) at the contained media size and
   passes its Surface to mpv as `wid` (`hwdec=mediacodec`, `vo=gpu`,
   `gpu-context=android`, bilinear scaling). Each `Image`/AHB/sync fence goes
@@ -862,7 +862,7 @@ deliberately not copied; double-tap-thirds seek is implemented instead
 - **Detail gestures + HUD (2026-12-10):** video double-tap thirds implemented
   (left −10 s, centre play/pause, right +10 s; images still zoom), device-verified
   on the fixture clip via its burnt-in timecode and the time labels. The
-  tap-to-toggle chrome debounce (260 ms, pending in `poll_video`) cancels on the
+  tap-to-toggle chrome debounce (300 ms, pending in `poll_video`) cancels on the
   next press-down and in `double_press`; a slow double-tap inside Rune's 500 ms
   window restores the pre-toggle visibility, so double-taps never flicker
   chrome. Pan/pinch no longer resurrect hidden chrome. A tap mid-settle snaps
@@ -874,3 +874,10 @@ deliberately not copied; double-tap-thirds seek is implemented instead
   `on_frame_encoded`). Idle-ramp re-check: after 20 s idle on the grid the
   first fling frames measure 9.68/12.02 ms p50/p95 with no ramp spike in the
   graph (idle poll cadence itself drops to ~60 Hz while static).
+- **Page transitions (#5572/#5594, 2026-12-11):** full-window opacity/scale
+  transitions cost 35-48 ms/frame on `53432e1` (isolated layer re-encoded
+  per frame + unoccluded grid redraw; poll/view CPU ~0.3 ms). #5594 (our
+  pin now) composites presence scale on the GPU layer with per-page image
+  invalidation; measured enter frames return to the ~8 ms idle baseline
+  after the first few decode frames. Dismiss drags trim neighbour/clip
+  paints (ambient stays mounted).
