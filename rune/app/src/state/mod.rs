@@ -4,8 +4,11 @@ mod detail;
 mod grid;
 mod grid_keys;
 pub(crate) mod hud;
+mod search_stack;
 mod settings;
 pub(crate) mod tasks;
+
+pub(crate) use search_stack::SearchFrame;
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -84,6 +87,10 @@ pub struct Shell {
     pub(crate) startup: PendingIntent,
     pub(crate) page: Page,
     pub(crate) query: TextEdit,
+    /// Searches pushed below the live one (tag taps), oldest at the
+    /// bottom; the live model's state is always the top frame. See
+    /// `search_stack`.
+    pub(crate) search_stack: Vec<SearchFrame>,
     pub(crate) grid: GridState,
     pub(crate) detail: DetailState,
     pub(crate) settings: SettingsState,
@@ -138,6 +145,7 @@ impl Shell {
             startup,
             page: Page::Grid,
             query: query_edit,
+            search_stack: Vec::new(),
             grid: GridState::new(spec, mode, query, drag_scroll),
             detail: DetailState::default(),
             settings: SettingsState::default(),

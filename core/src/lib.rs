@@ -30,7 +30,7 @@ pub use models::{
 };
 pub use net_source::{BooruKind, HttpBooru, SourceCredentials};
 pub use source::BooruSource;
-pub use state::AppState;
+pub use state::{AppState, SearchSnapshot};
 
 #[cfg(test)]
 mod tests {
@@ -163,6 +163,32 @@ mod tests {
         assert_eq!(s.selected_index(), None);
         s.search("").unwrap();
         assert_eq!(s.post_count(), 20);
+    }
+
+    #[test]
+    fn app_state_snapshot_round_trips_paging_state() {
+        let mut s = state();
+        s.search("synthetic").unwrap();
+        s.load_more().unwrap();
+        s.select(Some(3));
+        let snapshot = s.snapshot();
+        assert_eq!(snapshot.query, "synthetic");
+        assert_eq!(snapshot.page, 1);
+        assert_eq!(snapshot.posts.len(), 40);
+        assert_eq!(snapshot.selected, Some(3));
+
+        s.search("video").unwrap();
+        assert_ne!(s.snapshot(), snapshot);
+
+        s.restore(snapshot.clone());
+        assert_eq!(s.snapshot(), snapshot, "restore brings the search back");
+        assert_eq!(s.query(), "synthetic");
+        assert_eq!(s.page(), 1);
+        assert_eq!(s.posts(), snapshot.posts.as_slice());
+        assert_eq!(s.selected_index(), Some(3));
+        let next = s.next_page_query().expect("paging resumes");
+        assert_eq!(next.tags, "synthetic");
+        assert_eq!(next.page, 2);
     }
 
     #[test]
