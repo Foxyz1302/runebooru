@@ -140,6 +140,10 @@ pub fn poll(shell: &mut Shell, now: f64, tx: &mut Tx) -> bool {
                         && let Some(index) = shell.startup.open.take()
                     {
                         shell.open_detail(index);
+                        if shell.startup.sheet {
+                            shell.startup.sheet = false;
+                            shell.detail.sheet = true;
+                        }
                         tx.animated();
                     }
                 }

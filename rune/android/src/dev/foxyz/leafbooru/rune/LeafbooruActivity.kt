@@ -41,6 +41,11 @@ class LeafbooruActivity : RuneActivity() {
         intent.getStringExtra(extra)?.let { Os.setenv(env, it, true) }
     }
 
+    private fun setInt(extra: String, env: String) {
+        val v = intent.getIntExtra(extra, -1)
+        if (v >= 0) Os.setenv(env, v.toString(), true)
+    }
+
     /**
      * The synthetic video fixture is packaged as an APK asset. Rune's fixture
      * source reads `LEAFBOORU_FIXTURES/clip.mp4`, so copy it into app storage
@@ -238,6 +243,17 @@ class LeafbooruActivity : RuneActivity() {
         setFlag("no_scrim", "LEAFBOORU_NO_SCRIM")
         setFlag("empty_settings", "LEAFBOORU_EMPTY_SETTINGS")
         setString("commit_budget", "RUNE_COMMIT_BUDGET_MS")
+        // Startup-intent hooks (parity with desktop --open/--search/
+        // --settings/--sheet/--profile-dir; see util/cli.rs).
+        setInt("open", "LEAFBOORU_OPEN")
+        setString("search", "LEAFBOORU_SEARCH")
+        setFlag("settings", "LEAFBOORU_SETTINGS")
+        setFlag("sheet", "LEAFBOORU_OPEN_SHEET")
+        intent.getStringExtra("profile_dir")?.let { raw ->
+            val f = File(raw)
+            val p = if (f.isAbsolute) f else File(filesDir, raw)
+            Os.setenv("LEAFBOORU_PROFILE_DIR", p.absolutePath, true)
+        }
         setString("fixtures", "LEAFBOORU_FIXTURES")
         setString("cache", "LEAFBOORU_CACHE_DIR")
         getExternalFilesDir(null)?.let { File(it, "fixtures").mkdirs() }
