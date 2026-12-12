@@ -79,6 +79,17 @@ impl FixtureSource {
                         count: 80,
                     });
                 }
+                if id % 5 == 1 {
+                    // Tag-rich posts (ids 1, 6, 11, ...) so sheet scroll
+                    // scenarios have real scroll range in fixture mode.
+                    for i in 0..53u32 {
+                        tags.push(Tag {
+                            name: format!("tag_{i:02}"),
+                            kind: TagKind::General,
+                            count: 100 - i,
+                        });
+                    }
+                }
                 let (width, height) = if kind == MediaKind::Video {
                     (640, 360)
                 } else {

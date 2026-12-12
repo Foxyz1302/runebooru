@@ -25,6 +25,13 @@
 //!   clamp to the last loaded post (the pager's existing clamp); the hook
 //!   does not auto-page to reach `n`.
 //! - `--settings` — open the settings panel on launch.
+//! - `--sheet` — with `--open`, also open the tags sheet on landing.
+//!
+//! The same intents are available to the Android host as environment
+//! variables (`LEAFBOORU_OPEN`, `LEAFBOORU_SEARCH`, `LEAFBOORU_SETTINGS`,
+//! `LEAFBOORU_OPEN_SHEET`, `LEAFBOORU_PROFILE_DIR`), mapped from intent
+//! extras by `LeafbooruActivity` before the runtime starts; `startup_intent`
+//! falls back to them when no argv intent was installed (Android).
 //!
 //! `--flag value` and `--flag=value` forms both parse. Unknown arguments
 //! are left alone: Rune's tooling flags (`--snap`, `--tree`, `--realtime`,
@@ -43,6 +50,7 @@ pub struct StartupIntent {
     pub search: Option<String>,
     pub open: Option<usize>,
     pub settings: bool,
+    pub sheet: bool,
 }
 
 /// The part of a [`StartupIntent`] the shell still owes after construction:
@@ -53,6 +61,7 @@ pub struct PendingIntent {
     pub search: Option<String>,
     pub open: Option<usize>,
     pub settings: bool,
+    pub sheet: bool,
 }
 
 impl From<&StartupIntent> for PendingIntent {
@@ -61,6 +70,7 @@ impl From<&StartupIntent> for PendingIntent {
             search: intent.search.clone(),
             open: intent.open,
             settings: intent.settings,
+            sheet: intent.sheet,
         }
     }
 }
@@ -88,7 +98,32 @@ pub(crate) fn install(argv: Vec<String>) -> Result<StartupIntent, String> {
 }
 
 pub(crate) fn startup_intent() -> StartupIntent {
-    INTENT.get().cloned().unwrap_or_default()
+    if let Some(intent) = INTENT.get() {
+        return intent.clone();
+    }
+    intent_from_env()
+}
+
+/// Android path: the host maps intent extras to `LEAFBOORU_*` env vars
+/// before the runtime starts (no argv is ever installed there). Invalid
+/// values are ignored — extras are typed at the host boundary, so a
+/// malformed env value can only come from manual tampering.
+fn intent_from_env() -> StartupIntent {
+    fn flag(name: &str) -> bool {
+        matches!(std::env::var(name).as_deref(), Ok("1") | Ok("true"))
+    }
+    let mut intent = StartupIntent::default();
+    if let Ok(v) = std::env::var("LEAFBOORU_OPEN") {
+        intent.open = v.trim().parse().ok();
+    }
+    if let Ok(v) = std::env::var("LEAFBOORU_SEARCH") {
+        if !v.is_empty() {
+            intent.search = Some(v);
+        }
+    }
+    intent.settings = flag("LEAFBOORU_SETTINGS");
+    intent.sheet = flag("LEAFBOORU_OPEN_SHEET");
+    intent
 }
 
 pub(crate) fn fixtures_requested() -> bool {
@@ -136,6 +171,12 @@ pub fn parse_args(argv: &[String]) -> Result<StartupIntent, String> {
                 }
                 intent.settings = true;
             }
+            "--sheet" => {
+                if inline.is_some() {
+                    return Err("--sheet takes no value".to_owned());
+                }
+                intent.sheet = true;
+            }
             _ => {}
         }
         i += 1;
@@ -178,6 +219,7 @@ mod tests {
             "--open",
             "5",
             "--settings",
+            "--sheet",
         ]))
         .unwrap();
         assert_eq!(intent.profile_dir, Some(PathBuf::from("/tmp/test-profile")));
@@ -185,6 +227,7 @@ mod tests {
         assert_eq!(intent.search.as_deref(), Some("scenery rating:g"));
         assert_eq!(intent.open, Some(5));
         assert!(intent.settings);
+        assert!(intent.sheet);
 
         let intent =
             parse_args(&argv(&["--profile-dir=/tmp/p2", "--search=", "--open=0"])).unwrap();
@@ -262,6 +305,7 @@ mod tests {
             search: Some("video".to_owned()),
             open: Some(3),
             settings: true,
+            sheet: true,
         };
         assert_eq!(
             PendingIntent::from(&intent),
@@ -269,6 +313,7 @@ mod tests {
                 search: Some("video".to_owned()),
                 open: Some(3),
                 settings: true,
+                sheet: true,
             }
         );
     }

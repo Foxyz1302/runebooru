@@ -919,6 +919,7 @@ fn startup_search_intent_replaces_the_restored_query_on_ready() {
             search: Some("video".to_owned()),
             open: None,
             settings: false,
+            sheet: false,
         },
     );
     crate::app::setup(&mut shell, noop_waker());
@@ -946,6 +947,7 @@ fn startup_search_and_open_intents_survive_the_auth_hold() {
             search: Some("dogs".to_owned()),
             open: Some(2),
             settings: false,
+            sheet: false,
         },
     );
     hold_searches(&mut shell);
@@ -981,6 +983,7 @@ fn startup_open_intent_opens_detail_after_the_first_page() {
             search: None,
             open: Some(5),
             settings: false,
+            sheet: false,
         },
     );
     crate::app::setup(&mut shell, noop_waker());
@@ -1017,6 +1020,7 @@ fn startup_settings_intent_opens_the_panel_on_ready() {
             search: None,
             open: None,
             settings: true,
+            sheet: false,
         },
     );
     crate::app::setup(&mut shell, noop_waker());
