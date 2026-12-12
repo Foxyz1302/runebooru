@@ -19,6 +19,7 @@ static CHIP_TRUNCATE: OnceLock<bool> = OnceLock::new();
 static NO_SCRIM: OnceLock<bool> = OnceLock::new();
 static EMPTY_SETTINGS: OnceLock<bool> = OnceLock::new();
 static FRAME_LOG: OnceLock<bool> = OnceLock::new();
+static STATE_LOG: OnceLock<bool> = OnceLock::new();
 static REDUCE_MOTION_ENV: OnceLock<Option<bool>> = OnceLock::new();
 
 pub(crate) fn detail_log() -> bool {
@@ -67,6 +68,10 @@ pub(crate) fn empty_settings() -> bool {
 
 pub(crate) fn frame_log() -> bool {
     *FRAME_LOG.get_or_init(|| flag("LEAFBOORU_FRAME_LOG"))
+}
+
+pub(crate) fn state_log() -> bool {
+    *STATE_LOG.get_or_init(|| flag("LEAFBOORU_STATE_LOG"))
 }
 
 /// The explicit environment override. `Some(true)`/`Some(false)` win over the

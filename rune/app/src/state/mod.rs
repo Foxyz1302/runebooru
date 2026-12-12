@@ -122,6 +122,9 @@ pub struct Shell {
     /// away or reopening the same post never drops it; the download itself
     /// lives in the model registry either way.
     pub(crate) pending_copy: Option<shortcuts::PendingCopy>,
+    /// Last quantized state-log key emitted by `poll` (see
+    /// `util::env::state_log`); 0 = nothing emitted yet.
+    pub(crate) state_log_key: u64,
     pub(crate) ui: UiState,
 }
 
@@ -194,6 +197,7 @@ impl Shell {
             tasks: Tasks::default(),
             pasteboard: leaf_pasteboard::Pasteboard::default(),
             pending_copy: None,
+            state_log_key: 0,
             ui: UiState::default(),
         }
     }

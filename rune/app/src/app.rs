@@ -405,6 +405,62 @@ pub fn poll(shell: &mut Shell, now: f64, tx: &mut Tx) -> bool {
         }
     }
 
+    // State telemetry for scripted free-form perf recording
+    // (scripts/device-perf.py --freeform): log quantized detail-state
+    // transitions with the poll clock so present intervals from a
+    // Perfetto trace can be grouped by what the app was doing.
+    if crate::util::env::state_log() {
+        use crate::detail::dismiss::DismissPhase;
+        use crate::detail::pager::PagerPhase;
+        let page = shell.detail.pager.page();
+        let phase = shell.detail.pager.phase();
+        let (phase_n, phase_s) = match phase {
+            PagerPhase::Idle => (0u64, "Idle"),
+            PagerPhase::Dragging => (1u64, "Dragging"),
+            PagerPhase::Settling => (2u64, "Settling"),
+        };
+        let dis_phase = shell.detail.dismiss.phase();
+        let (dis_n, dis_s) = match dis_phase {
+            DismissPhase::Idle => (0u64, "Idle"),
+            DismissPhase::Dragging => (1u64, "Dragging"),
+            DismissPhase::SpringBack => (2u64, "SpringBack"),
+            DismissPhase::Out => (3u64, "Out"),
+        };
+        let page_q = (page * 20.0).round() as i64;
+        let zoom_q = (shell.detail.zoom.scale() * 20.0).round() as i64;
+        let dis_q = (shell.detail.dismiss.offset() / 10.0).round() as i64;
+        let sheet_q = (shell.detail.sheet_offset.get() * 0.04).round() as i64;
+        let mut h: u64 = 0xcbf29ce484222325;
+        for v in [
+            page_q as u64,
+            phase_n,
+            zoom_q as u64,
+            dis_n,
+            dis_q as u64,
+            sheet_q as u64,
+            shell.detail.sheet as u64,
+            shell.settings.open as u64,
+        ] {
+            h ^= v.wrapping_add(0x9e3779b97f4a7c15);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        if h != shell.state_log_key {
+            shell.state_log_key = h;
+            eprintln!(
+                "STATE t={} page={:.3} phase={} zoom={:.2} dismiss={}/{:.0} sheet={} sheet_off={:.0} settings={}",
+                (now * 1000.0) as u64,
+                page,
+                phase_s,
+                shell.detail.zoom.scale(),
+                dis_s,
+                shell.detail.dismiss.offset(),
+                shell.detail.sheet as u8,
+                shell.detail.sheet_offset.get(),
+                shell.settings.open as u8
+            );
+        }
+    }
+
     if shell.page == Page::Grid {
         shell.grid.drag.set_now(now);
         if shell.grid.restore_scroll_frames > 0 {
