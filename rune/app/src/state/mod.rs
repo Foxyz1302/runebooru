@@ -169,6 +169,8 @@ impl Shell {
         let thumb_fade = settings::settings_thumb_fade(&model);
         let animate_thumbs = settings::settings_animate_thumbs(&model);
         let prefetch_thumbs = settings::settings_prefetch_thumbs(&model);
+        let tile_overlays = settings::settings_tile_overlays(&model);
+        let rounded_tiles = settings::settings_rounded_tiles(&model);
         let query_edit = TextEdit::new(&query);
         Self {
             model,
@@ -184,6 +186,8 @@ impl Shell {
                 thumb_fade,
                 animate_thumbs,
                 prefetch_thumbs,
+                tile_overlays,
+                rounded_tiles,
             ),
             detail: DetailState::default(),
             settings: SettingsState::default(),

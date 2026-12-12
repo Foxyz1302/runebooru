@@ -38,15 +38,16 @@ pub(crate) fn tile_el(
     gutter: f32,
     drag_scroll: Rc<DragScroll>,
     no_overlays: bool,
+    rounded_tiles: bool,
 ) -> El {
     let rect = tile.rect;
+    let tile_radius = if rounded_tiles { TILE_RADIUS } else { 0.0 };
     let pixels = if env::no_images() { None } else { pixels };
     let mut card = el()
         .key(format!("tile-{}", tile.id))
         .absolute(rect.x + gutter, rect.y)
         .size(rect.width, rect.height)
-        .radius(TILE_RADIUS)
-        .clip_rounded(TILE_RADIUS)
+        .radius(tile_radius)
         .fill(theme.card)
         .border(2.0, rune::Color::TRANSPARENT)
         .enter_in_instant()
@@ -67,6 +68,9 @@ pub(crate) fn tile_el(
                 shell.open_grid_index(position);
             }
         });
+    if rounded_tiles {
+        card = card.clip_rounded(tile_radius);
+    }
     if env::empty_tiles() {
         return card;
     }
@@ -113,8 +117,7 @@ pub(crate) fn tile_el(
             TileState::Loading | TileState::Ready => "…",
         };
         card = card
-            .radius(TILE_RADIUS)
-            .clip_rounded(TILE_RADIUS)
+            .radius(tile_radius)
             .fill(theme.card)
             .center()
             .child(
@@ -131,7 +134,7 @@ pub(crate) fn tile_el(
             el().key("active-ring")
                 .absolute(0.0, 0.0)
                 .size(rect.width, rect.height)
-                .radius(TILE_RADIUS)
+                .radius(tile_radius)
                 .outline(2.0, -2.0, tok::accent(0, true))
                 .a11y_hidden(),
         );
@@ -148,14 +151,14 @@ pub(crate) fn tile_el(
             .key("return-highlight-ring")
             .absolute(0.0, 0.0)
             .size(rect.width, rect.height)
-            .radius(TILE_RADIUS)
+            .radius(tile_radius)
             .outline(3.0, -4.5, accent)
             .a11y_hidden();
         let mut halo = el()
             .key("return-highlight-halo")
             .absolute(0.0, 0.0)
             .size(rect.width, rect.height)
-            .radius(TILE_RADIUS)
+            .radius(tile_radius)
             .outline(1.5, -1.5, rgba(0x000000, 0.55))
             .a11y_hidden();
         if highlight_reduced {
@@ -176,8 +179,8 @@ pub(crate) fn tile_el(
     if !no_overlays && let Some(overlay) = overlay(tile, rect.width, rect.height) {
         card = card.child(overlay);
     }
-    if env::tile_clip() {
-        card = card.radius(TILE_RADIUS).clip_rounded(TILE_RADIUS);
+    if rounded_tiles && env::tile_clip() {
+        card = card.radius(tile_radius).clip_rounded(tile_radius);
     }
     // Touch screens have no hover; on desktop the ring must paint above the
     // thumbnail, which the card's own border cannot do.
@@ -186,7 +189,7 @@ pub(crate) fn tile_el(
             el().key("hover-ring")
                 .absolute(0.0, 0.0)
                 .size(rect.width, rect.height)
-                .radius(TILE_RADIUS)
+                .radius(tile_radius)
                 .border(2.0, rune::Color::TRANSPARENT)
                 .hover_border(theme.text.alpha(0.7))
                 .a11y_hidden(),

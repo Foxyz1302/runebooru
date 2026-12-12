@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use leafbooru_core::BooruSource;
-use leafbooru_core::config::{SOURCE_FIXTURE, SOURCE_GELBOORU, StoredSettings};
+use leafbooru_core::config::{SOURCE_FIXTURE, SOURCE_GELBOORU, StoredSettings, load_settings_from};
 use leafbooru_core::fixtures::FixtureSource;
 use leafbooru_core::models::SearchQuery;
 use rune::ImageCache;
@@ -3567,6 +3567,139 @@ fn search_stack_content_does_not_animate_on_detail_close() {
         content(&rt).expect("grid content remounted").opacity,
         1.0,
         "the grid settles whole after detail closes"
+    );
+}
+
+fn tile_card_radii(rt: &rune::Runtime<Shell>) -> Vec<f32> {
+    rt.elements()
+        .iter()
+        .filter(|element| !element.exiting)
+        .filter(|element| {
+            element.key.as_deref().is_some_and(|key| {
+                let parts: Vec<&str> = key.strip_prefix("tile-").unwrap_or("").split('-').collect();
+                parts.len() >= 2
+                    && parts[..2]
+                        .iter()
+                        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+            })
+        })
+        .map(|element| element.radius)
+        .collect()
+}
+
+fn overlay_texts(rt: &rune::Runtime<Shell>) -> Vec<String> {
+    rt.elements()
+        .iter()
+        .filter(|element| !element.exiting)
+        .filter_map(|element| element.text.as_deref())
+        .filter(|text| text.contains("KB") || text.contains("series_") || text.contains("artist_"))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn tile_overlays_and_rounded_tiles_toggle_rendering_and_persist() {
+    let env = TestEnv::new("overlay-rounding-toggles");
+    let mut rt = rune::Runtime::new(
+        env.shell_with_posts(20),
+        view,
+        (1280.0, 800.0),
+        rune::Env::new(true, 1.0),
+    );
+    frame(&mut rt, 5);
+
+    assert!(rt.state.tile_overlays(), "overlays default on");
+    assert!(rt.state.rounded_tiles(), "rounded tiles default on");
+    assert!(
+        !overlay_texts(&rt).is_empty(),
+        "fixture tiles paint overlay texts by default: {:?}",
+        overlay_texts(&rt)
+    );
+    let radii = tile_card_radii(&rt);
+    assert!(!radii.is_empty(), "tile cards are mounted");
+    assert!(
+        radii.iter().all(|radius| (radius - 10.0).abs() < 0.01),
+        "tile cards default to radius 10: {radii:?}"
+    );
+
+    rt.update(|shell, _| {
+        shell.toggle_tile_overlays();
+        shell.toggle_rounded_tiles();
+    });
+    frame(&mut rt, 90);
+
+    assert!(!rt.state.tile_overlays());
+    assert!(!rt.state.rounded_tiles());
+    assert!(
+        rt.state.grid.no_overlays.get(),
+        "overlay suppression cell set"
+    );
+    assert!(!rt.state.grid.rounded_tiles.get());
+    assert!(
+        overlay_texts(&rt).is_empty(),
+        "overlays off paints no overlay chip/badge texts: {:?}",
+        overlay_texts(&rt)
+    );
+    let radii = tile_card_radii(&rt);
+    assert!(
+        !radii.is_empty(),
+        "tile cards stay mounted with overlays off"
+    );
+    assert!(
+        radii.iter().all(|radius| radius.abs() < 0.01),
+        "square tiles report radius 0: {radii:?}"
+    );
+    {
+        let model = rt.state.model().expect("model").clone();
+        model.flush_settings();
+        let loaded = load_settings_from(&env.config_path());
+        assert!(!loaded.tile_overlays, "overlay toggle persists");
+        assert!(!loaded.rounded_tiles, "rounding toggle persists");
+    }
+
+    rt.update(|shell, _| {
+        shell.toggle_tile_overlays();
+        shell.toggle_rounded_tiles();
+    });
+    frame(&mut rt, 90);
+    assert!(rt.state.tile_overlays());
+    assert!(rt.state.rounded_tiles());
+    assert!(
+        !overlay_texts(&rt).is_empty(),
+        "toggling back on repaints overlay texts"
+    );
+    let radii = tile_card_radii(&rt);
+    assert!(
+        radii.iter().all(|radius| (radius - 10.0).abs() < 0.01),
+        "toggling back on restores radius 10: {radii:?}"
+    );
+}
+
+#[test]
+fn tile_opens_with_overlays_off_and_square_corners() {
+    let env = TestEnv::new("overlay-rounding-open");
+    let mut shell = env.shell_with_posts(20);
+    shell.toggle_tile_overlays();
+    shell.toggle_rounded_tiles();
+    let mut rt = rune::Runtime::new(shell, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+    frame(&mut rt, 5);
+    assert!(overlay_texts(&rt).is_empty(), "no overlay texts staged");
+
+    let tile_key = rt
+        .state
+        .test_item_keys()
+        .into_iter()
+        .next()
+        .expect("a tile is mounted");
+    let (rect, _) = rt.presented(&tile_key).expect("tile is presented");
+    let (cx, cy) = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    frame(&mut rt, 10);
+    assert_eq!(
+        rt.state.page,
+        Page::Detail,
+        "a square, overlay-free tile still opens its post"
     );
 }
 

@@ -106,7 +106,13 @@ pub(crate) struct GridState {
     /// Near-end latch and its one-shot due flag, shared with the scroll callback.
     pub(crate) latch: Rc<Cell<NearEndLatch>>,
     pub(crate) near_end_due: Rc<Cell<bool>>,
-    pub(crate) no_overlays: bool,
+    /// Effective overlay suppression shared with the virtual builder:
+    /// the `LEAFBOORU_NO_OVERLAYS` env ablation OR the `tile_overlays`
+    /// setting being off.
+    pub(crate) no_overlays: Rc<Cell<bool>>,
+    /// Tile corner rounding shared with the virtual builder (Settings:
+    /// `rounded_tiles`); off builds tiles at radius 0 with no clip.
+    pub(crate) rounded_tiles: Rc<Cell<bool>>,
     pub(crate) thumbs: Option<ThumbPool>,
     pub(crate) cache: Option<Rc<ImageCache>>,
     pub(crate) items: RefCell<Option<Rc<GridItems>>>,
@@ -183,6 +189,8 @@ impl GridState {
         thumb_fade: bool,
         animate_thumbs: bool,
         prefetch_thumbs: bool,
+        tile_overlays: bool,
+        rounded_tiles: bool,
     ) -> Self {
         let offset = Rc::new(Cell::new(0.0));
         let drag = Rc::new(DragScroll::new(drag_scroll, Rc::clone(&offset)));
@@ -214,7 +222,8 @@ impl GridState {
             offset,
             latch: Rc::new(Cell::new(NearEndLatch::new())),
             near_end_due: Rc::new(Cell::new(false)),
-            no_overlays: no_overlays(),
+            no_overlays: Rc::new(Cell::new(no_overlays() || !tile_overlays)),
+            rounded_tiles: Rc::new(Cell::new(rounded_tiles)),
             thumbs: None,
             cache: Some(Rc::new(ImageCache::new(std::sync::Arc::new(|| {})))),
             items: RefCell::new(None),
@@ -849,7 +858,8 @@ impl Shell {
             Rc::clone(&self.grid.thumb_wake),
             self.grid.band_anim_control.clone(),
             Rc::clone(&self.grid.band_anim_paused),
-            self.grid.no_overlays,
+            Rc::clone(&self.grid.no_overlays),
+            Rc::clone(&self.grid.rounded_tiles),
             gutter,
             tile_width,
         ));

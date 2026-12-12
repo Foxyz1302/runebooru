@@ -43,7 +43,8 @@ pub(crate) struct GridItems {
     band_anim_paused: Rc<Cell<bool>>,
     /// Decaying peak of per-event scroll deltas, the gate's velocity signal.
     scroll_peak: Cell<f32>,
-    no_overlays: bool,
+    no_overlays: Rc<Cell<bool>>,
+    rounded_tiles: Rc<Cell<bool>>,
     band: Cell<Band>,
     theme: tok::Theme,
     gutter: Cell<f32>,
@@ -74,7 +75,8 @@ impl GridItems {
         thumb_wake: Rc<RefCell<Option<Waker>>>,
         band_anim_control: AnimationControl,
         band_anim_paused: Rc<Cell<bool>>,
-        no_overlays: bool,
+        no_overlays: Rc<Cell<bool>>,
+        rounded_tiles: Rc<Cell<bool>>,
         gutter: f32,
         tile_width: f32,
     ) -> Self {
@@ -102,6 +104,7 @@ impl GridItems {
             band_anim_paused,
             scroll_peak: Cell::new(0.0),
             no_overlays,
+            rounded_tiles,
             band: Cell::new(Band::default()),
             theme: tok::theme(true),
             gutter: Cell::new(gutter),
@@ -322,7 +325,8 @@ impl VirtualItems for GridItems {
             &self.theme,
             self.gutter.get(),
             Rc::clone(&self.drag),
-            self.no_overlays,
+            self.no_overlays.get(),
+            self.rounded_tiles.get(),
         )
     }
 

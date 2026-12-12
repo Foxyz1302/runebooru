@@ -80,7 +80,7 @@ Source-only repo for now; no releases yet.
 
 ## Commands
 
-- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (439; +9 `leaf-pasteboard`, +4 `leaf-ui`; clone merge netted −9 vs 440 before this batch. Core via `core/Cargo.toml`, its `avif_media_decodes_for_ui_shells` fails pre-existing under the rune workspace's `default-features = false` core build, unrelated). Opt-in `--features profile` adds frame-profile logging (default off; +3 collector tests, +3 ignored manual harnesses).
+- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (441; +9 `leaf-pasteboard`, +4 `leaf-ui`; clone merge netted −9 vs 440 before this batch. Core via `core/Cargo.toml`, its `avif_media_decodes_for_ui_shells` fails pre-existing under the rune workspace's `default-features = false` core build, unrelated). Opt-in `--features profile` adds frame-profile logging (default off; +3 collector tests, +4 ignored manual harnesses).
 - Compiler cache: `kache` via `rustc-wrapper` in `~/.cargo/config.toml`
   (machine-global, wrapper line only — do not run `kache init`: no fish
   shims, daemon, or auto-delete wanted). Content-addressed store with
@@ -1169,6 +1169,66 @@ Pending on-device checks, accumulated 2026-12-11:
   settings 45 Hz) — if steps 2–4 show nothing, the sheet/settings
   re-encode suspect is next and needs the Perfetto capture above, not
   another toggle.
+- **Overlay/rounding isolation experiment (2026-12-11, branch
+  `exp-overlay-rounding`, unmerged pending owner A/B)**: two suspected
+  per-frame grid draw costs split into Settings toggles, both default ON
+  (current behaviour): `tile overlays` (`tile_overlays`) and
+  `rounded tiles` (`rounded_tiles`), persisted in core `StoredSettings`.
+  Existing ablation found first: `LEAFBOORU_NO_OVERLAYS` (env, once per
+  process via `util/env.rs`, any value but `0`/`false`; no intent extra)
+  fed a plain `GridState.no_overlays: bool` set once at construction,
+  passed by value into `GridItems` and `tile_el`, which skipped the
+  whole `overlay()` subtree when set. It is now an `Rc<Cell<bool>>`
+  shared with the virtual builder, effective value =
+  env ablation OR `tile_overlays` off; toggling bumps the grid version
+  so mounted tiles rebuild. Per tile the overlay is: top-left info chip
+  (`controls::chip`, radius/clip 6, 10pt/500 text: file size ·
+  `human_resolution` · extension, e.g. `12.1 KB · 360p · PNG`),
+  top-right duration chip (video/animated only, `▶`/`GIF` + `m:ss`),
+  bottom-left tag-badge pill (up to 3 badges joined ` · `, radius/
+  border/clip 6). Fixture tiles stage 2 texts/tile (~41 glyphs) + 2
+  rounded chip fills; with overlays on the phone harness mounts 488
+  instances vs 53 off (13 tile cards). Tile rounding: `TILE_RADIUS = 10`
+  in `view/grid/tile.rs` applied as card `radius` + `clip_rounded`
+  (the clip is what rounds the image), repeated on the loading
+  fallback, the selected/return rings and the hover ring; no radius
+  setting existed before (only tile-width/row-height sliders). Off =
+  radius 0 everywhere and the card `clip_rounded` omitted entirely
+  (not a 0-radius clip record); the `LEAFBOORU_TILE_CLIP` env re-apply
+  is gated the same way. Windfoil interplay: overlay text is part of
+  what scroll-glides as outline glyphs — the outline-gliding toggle is
+  the parallel `exp-outline-cache` experiment's scope, so a device win
+  for overlays-off is confounded with outline-glide cost by design
+  (both vanish together); this branch does not touch outline/cache.
+  Desktop measurements (`phone_overlay_rounding_harness`, ignored,
+  `--features profile`, `HeadlessStepper` at phone geometry
+  508x1130 @2.4, tile_width 280 = 2 columns, 240 fixture posts with
+  badges/pills, 160 ready, scripted wheel −160pt × 24; desktop GPU,
+  absolutes indicative only): wheel-scroll GPU frame-pass p50 was flat
+  across variants in both repeat runs (baseline 0.591/0.591 ms,
+  overlays-off 0.567/0.566, radius0 0.614/0.611, both-off 0.589/0.591;
+  a first-run baseline of 0.996 was a first-stepper-in-process outlier
+  and is discarded) — the offscreen sink does not discriminate these
+  two suspects on GPU time. CPU stages do: wheel total_cpu p50
+  baseline 2.28/1.38 ms → overlays-off 1.33/0.87, radius0 1.85/1.32,
+  both-off 1.30/0.71; paint p50 0.64/0.46 → 0.25/0.17, 0.55/0.44,
+  0.24/0.13; paint misses median 185 → 53 (overlays-off) / 158
+  (radius0) / 31 (both); extra passes 1 → 0 whenever overlays are off.
+  Reading: on desktop CPU, overlays are the larger paint cost and
+  rounding a minor one; whether either is *the* Adreno cost (grid
+  58–73 Hz) is exactly what the device decides. Owner A/B (same
+  search, same tile-width stretch, grid fling Hz each time; sheet/
+  settings Hz as unaffected sanity): (1) both on, baseline fling;
+  (2) `tile overlays` OFF, fling; (3) overlays back ON + `rounded
+  tiles` OFF, fling; (4) both OFF, fling. Interpretation: step 2
+  restoring ~118 Hz confirms per-tile overlay draw cost → permanent
+  direction is cheaper overlay rendering (cached text raster, fewer
+  glyphs, drop/merge chips); step 3 restoring it confirms the rounded
+  clip/SDF cost → square tiles or a cheaper clip; neither moving
+  means the cost is elsewhere (repaint/encode class) and the toggles
+  stay as diagnostics. Tests: `tests::tile_overlays_and_rounded_tiles_toggle_rendering_and_persist`,
+  `tests::tile_opens_with_overlays_off_and_square_corners`, core
+  `config::tests::tile_overlays_and_rounded_tiles_round_trip_and_default_on`.
 - Shell: immersive system bars in detail, IME/search focus, bottom_ui.
 
 ## Autonomous verification gaps (harness cannot prove; desktop eyeball)

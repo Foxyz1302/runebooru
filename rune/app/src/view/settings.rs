@@ -422,6 +422,20 @@ pub(crate) fn settings_panel(
             |s| s.toggle_prefetch_thumbs(),
         ))
         .child(toggle(
+            "tile-overlays-toggle",
+            "tile overlays",
+            settings.tile_overlays,
+            theme,
+            |s| s.toggle_tile_overlays(),
+        ))
+        .child(toggle(
+            "rounded-tiles-toggle",
+            "rounded tiles",
+            settings.rounded_tiles,
+            theme,
+            |s| s.toggle_rounded_tiles(),
+        ))
+        .child(toggle(
             "frosted-glass-toggle",
             "frosted glass",
             settings.frosted_glass,
@@ -705,6 +719,8 @@ mod tests {
             "thumb-fade-toggle",
             "animate-thumbs-toggle",
             "prefetch-thumbs-toggle",
+            "tile-overlays-toggle",
+            "rounded-tiles-toggle",
             "frosted-glass-toggle",
             "volume-slider",
             "video-mute",
@@ -736,6 +752,8 @@ mod tests {
             "thumb-fade-toggle",
             "animate-thumbs-toggle",
             "prefetch-thumbs-toggle",
+            "tile-overlays-toggle",
+            "rounded-tiles-toggle",
             "frosted-glass-toggle",
             "preload-slider",
             "large-gate-slider",
