@@ -11,15 +11,16 @@ publish = false
 
 [workspace.dependencies]
 # Rune is pinned to one rev for the whole port; `dev` is never rewritten.
-# e2efa0e is dev at #6378, incl. 6b769d486 (#6407 backdrop_blur transparent-
-# swapchain fix + RUNE_GPU_LOG degradation logging), on top of 6c7ae55 (#6394),
-# on top of 2d495d64d (#6145), on top of fdfcc0b21 (#5594 isolated-layer reuse
-# across presence scale/pipelined submits/per-page uploads), on top of
-# 53432e17f (#5300 direct-sampled Android AHB import + allocation cache), on
-# top of 1ecebea (#5022 AHB import and #5006 layer reuse) and the 2b3fcfdaa set
+# a17957657 is dev tip incl. b3a4cbd77 (#6637 1-tap premultiplied filtering),
+# 9f75a05fb (#6638 MobileTbdr retained-damage gating), 797b729a7 (#6615 Android
+# ScrollBlit for photo grids + mobile outline_gliding off + integer pixel snap),
+# on top of 7349c613d, on top of e2efa0e (6b769d486 #6407 backdrop_blur fix +
+# RUNE_GPU_LOG), on top of 6c7ae55 (#6394), on top of 2d495d64d (#6145), on top
+# of fdfcc0b21 (#5594), on top of 53432e17f (#5300), on top of 1ecebea (#5022
+# AHB import and #5006 layer reuse) and the 2b3fcfdaa set
 # (#4995 pinned shaders/damage, #4997 live image_fast, #4991 idle font
 # eviction, #4993 outline-free Vulkan glyphs, #4986/#4979/#4971).
-# Fallback 6c7ae557d; 2d495d64d older; c12eb7d0e is merged #4879 (re-add
+# Fallback 7349c613d; 2d495d64d older; c12eb7d0e is merged #4879 (re-add
 # ImageFilter::Nearest on grid tiles if reverting that far).
 rune = { git = "https://github.com/anomalyco/rune", rev = "a179576570a87998f7495d69272826991650bffe", features = ["avif"] }
 # Reused unchanged. `avif-native` (dav1d) is off: Rune decodes AVIF itself.
