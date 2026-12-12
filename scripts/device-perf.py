@@ -259,7 +259,7 @@ def pull(serial, device_path, keep_dir, name):
     return local
 
 
-def analyze(trace_path, windows):
+def analyze(trace_path, windows, pid=None):
     from perfetto.trace_processor import TraceProcessor
 
     tp = TraceProcessor(trace=trace_path)
@@ -267,10 +267,14 @@ def analyze(trace_path, windows):
     def slices_ts(query):
         return [row.ts for row in tp.query(query)]
 
+    # Process names are intermittently absent without the sched ftrace
+    # category (name=None rows), so match the pid captured at record
+    # start as well as the name.
+    pid_clause = f" OR pr.pid={pid}" if pid else ""
     submits = slices_ts(
         "SELECT s.ts AS ts FROM slice s JOIN thread_track tt ON s.track_id=tt.id "
         "JOIN thread th ON tt.utid=th.utid JOIN process pr ON th.upid=pr.upid "
-        "WHERE s.name='QueuePresentKHR' AND pr.name='dev.foxyz.leafbooru.rune' "
+        f"WHERE s.name='QueuePresentKHR' AND (pr.name='dev.foxyz.leafbooru.rune'{pid_clause}) "
         "ORDER BY s.ts"
     )
     display = slices_ts(
@@ -602,6 +606,8 @@ def freeform(serial, args):
     d = Driver(serial, args.idle)
     d.source_default = args.source
     d.launch(fixtures=args.fixtures, state_log=True)
+    pid_out, _, _ = adb(serial, "shell", "pidof", PKG)
+    pid = int(pid_out.split()[0]) if pid_out.split() else None
 
     def clock_pair():
         out, _, _ = adb(serial, "shell", "cat /proc/uptime; date +%s%3N; date +%z")
@@ -660,12 +666,13 @@ def freeform(serial, args):
     from perfetto.trace_processor import TraceProcessor
 
     submits = []
+    pid_clause = f" OR pr.pid={pid}" if pid else ""
     for trace in traces:
         tp = TraceProcessor(trace=trace)
         submits += [row.ts for row in tp.query(
             "SELECT s.ts AS ts FROM slice s JOIN thread_track tt ON s.track_id=tt.id "
             "JOIN thread th ON tt.utid=th.utid JOIN process pr ON th.upid=pr.upid "
-            "WHERE s.name='QueuePresentKHR' AND pr.name='dev.foxyz.leafbooru.rune' ORDER BY s.ts")]
+            f"WHERE s.name='QueuePresentKHR' AND (pr.name='dev.foxyz.leafbooru.rune'{pid_clause}) ORDER BY s.ts")]
         try:
             tp.close()
         except Exception:
@@ -789,6 +796,8 @@ def main():
         if setup:
             setup(d)
         d.marks = {}
+        pid_out, _, _ = adb(serial, "shell", "pidof", PKG)
+        pid = int(pid_out.split()[0]) if pid_out.split() else None
         device_path = record(serial, dur_s, name)
         t_record_start = time.time()
         custom_wins = None
@@ -801,7 +810,7 @@ def main():
             time.sleep(dur_s - elapsed + 0.5)
         trace = pull(serial, device_path, args.keep_traces, name)
         try:
-            res = analyze(trace, custom_wins or windows_for(d.marks))
+            res = analyze(trace, custom_wins or windows_for(d.marks), pid=pid)
         except Exception as e:
             res = {"error": str(e)[:300]}
         results[name] = res
