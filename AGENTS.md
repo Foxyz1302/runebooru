@@ -111,9 +111,11 @@ Source-only repo for now; no releases yet.
   `--profile-dir /tmp/<scratch> --fixtures --search "<query>" --open <n>`
   plus Rune's `--snap/--tree/... --realtime` flags. Malformed hooks abort
   the launch (exit 2) instead of falling back to the live profile.
-- Upstream watch — prefix shell commands with `gh-watch` wherever
-  applicable (every work block's commands, after long builds, before
-  upstream decisions): repo `scripts/gh-watch`, also on PATH, state in
+- Upstream watch — run `gh-watch` as its OWN standalone shell call
+  (never chained into compound commands with `tail`/`head`/`grep`
+  filtering, which hid its detail lines on 2026-12-12; every work
+  block, after long builds, before upstream decisions): repo
+  `scripts/gh-watch`, also on PATH, state in
   `~/.cache/runebooru/gh-watch.json`. It throttles itself to one real check
   per 60 s (`GH_WATCH_INTERVAL=0` disables, `--force` bypasses) and prints
   only NEW items — unread notifications + new comments on tracked threads
