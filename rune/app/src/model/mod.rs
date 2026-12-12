@@ -202,6 +202,9 @@ impl AppModel {
     pub fn new() -> Result<Self, String> {
         let mut settings = load_settings();
         apply_fixtures_override(&mut settings, crate::util::cli::fixtures_requested());
+        if let Some(source) = crate::util::cli::source_override() {
+            settings.source = source;
+        }
         Self::with_paths(
             settings,
             config::config_path(),
