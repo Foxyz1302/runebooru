@@ -234,11 +234,14 @@ pub(crate) fn drag(s: &mut Shell, drag: &mut Drag, tx: &mut Tx) {
                 && travel_x.hypot(travel_y) < 14.0
                 && drag.start_y < height - 110.0;
             if is_tap {
-                // A tap mid-settle finishes the transition first: the tap
-                // path below cancels the pager to its drag-start page,
-                // which would strand it at a fractional position.
+                // A tap mid-settle resumes the transition first: the tap
+                // path below cancels a Dragging pager to its drag-start
+                // page, which would strand it fractional — but once the
+                // settle is running again (Settling, not Dragging) that
+                // cancel is a no-op and the page lands animated on the
+                // target instead of jumping to it.
                 if let Some(target) = s.detail.settle_target_at_down.take() {
-                    s.detail.pager.jump_to(target);
+                    s.detail.pager.animate_to(target, reduced_motion);
                 }
                 if s.large_image_gated_current() {
                     // Tap-to-load: a gated large image approves on tap
@@ -327,7 +330,7 @@ pub(crate) fn drag(s: &mut Shell, drag: &mut Drag, tx: &mut Tx) {
             }
             s.detail.chrome_tap_suppressed = false;
             s.detail.last_tap_up = None;
-            s.detail.settle_target_at_down = None;
+            let settle_target_at_down = s.detail.settle_target_at_down.take();
             if detail_log() {
                 eprintln!(
                     "chrome-decision up-non-tap clicks={} cancelled={} visible={} clock={:.3}",
@@ -342,7 +345,18 @@ pub(crate) fn drag(s: &mut Shell, drag: &mut Drag, tx: &mut Tx) {
             if drag.cancelled() {
                 s.detail.dismiss.reset();
                 if s.detail.pager_handoff || !s.detail.zoom.is_zoomed() {
-                    s.detail.pager.cancel(reduced_motion);
+                    // A pinch-preempted grab of an in-flight settle resumes
+                    // settling (to the nearest page from wherever the grab
+                    // left it); cancelling to the grab point would strand
+                    // the pager fractional in Idle forever (poll only ticks
+                    // Settling) — frozen mid-page until a tap ends a drag
+                    // and settles it abruptly.
+                    if settle_target_at_down.is_some() {
+                        let target = s.detail.pager.page().round();
+                        s.detail.pager.animate_to(target, reduced_motion);
+                    } else {
+                        s.detail.pager.cancel(reduced_motion);
+                    }
                 } else {
                     s.detail.zoom.stop_pan();
                 }
@@ -410,7 +424,38 @@ fn dismisses(s: &Shell, drag: &Drag, velocity_y: f32) -> bool {
             || (dy.abs() >= DISMISS_MIN_DISTANCE && velocity_y.abs() >= DISMISS_VELOCITY))
 }
 
+/// Zoom gestures are ignored while the pager is transitioning (settling
+/// or mid-drag between pages): the zoom transform is shared across slots
+/// for the handoff, so zooming then scales both posts. The transition
+/// itself is never disturbed — no snap, no zoom; pinch again once settled.
+fn pager_transitioning(s: &Shell) -> bool {
+    s.detail.pager.is_animating() || s.detail.pager.page().fract() != 0.0
+}
+
 pub(crate) fn magnify(s: &mut Shell, ev: MagnifyEvent, tx: &mut Tx) -> bool {
+    if pager_transitioning(s) {
+        // The pinch recognizer pre-empts the pager gesture in the arena
+        // regardless of this handler's return value, leaving the pager
+        // frozen mid-page (a cancelled drag never reaches `end_drag`, so
+        // poll never ticks it). Recover by ending the drag properly
+        // (settles animated to the nearest page) or restarting the
+        // settle spring toward its target. Zoom stays ignored; the
+        // gesture itself is unhandled.
+        if s.detail.pager.phase() == crate::detail::pager::PagerPhase::Dragging {
+            s.detail.pager.end_drag(0.0, s.ui.reduced_motion.get());
+        } else if s.detail.pager.is_animating() {
+            let target = s.detail.pager.target_page();
+            s.detail.pager.animate_to(target, s.ui.reduced_motion.get());
+        } else if s.detail.pager.page().fract() != 0.0 {
+            // Idle but fractional (a cancelled grab that already settled
+            // to its grab point): resume toward the nearest page so the
+            // transition completes instead of freezing mid-page.
+            let target = s.detail.pager.page().round();
+            s.detail.pager.animate_to(target, s.ui.reduced_motion.get());
+        }
+        tx.request_poll();
+        return false;
+    }
     // Pinching must not resurrect hidden chrome (and must not leave a tap
     // toggle armed behind it): drop any pending toggle and suppress the
     // tap logic for the rest of this gesture family.
@@ -420,13 +465,6 @@ pub(crate) fn magnify(s: &mut Shell, ev: MagnifyEvent, tx: &mut Tx) -> bool {
             s.detail.chrome_toggle_at = None;
             s.detail.chrome_tap_suppressed = true;
             s.detail.dismiss.reset();
-            // Pinching mid-transition must not zoom both posts (the zoom
-            // transform is shared across slots for the handoff): settle
-            // the pager to its nearest page first, then pinch.
-            if s.detail.pager.is_animating() || s.detail.pager.page().fract() != 0.0 {
-                let target = s.detail.pager.page().round();
-                s.detail.pager.jump_to(target);
-            }
             s.detail.zoom.begin_pinch(center);
             tx.instant();
         }
@@ -539,11 +577,8 @@ pub(crate) fn double_press(s: &mut Shell, tx: &mut Tx) {
         tx.request_poll();
         return;
     }
-    // Same settle-first rule as pinch (see `magnify`): never zoom both
-    // posts of an in-flight transition.
-    if s.detail.pager.is_animating() || s.detail.pager.page().fract() != 0.0 {
-        let target = s.detail.pager.page().round();
-        s.detail.pager.jump_to(target);
+    if pager_transitioning(s) {
+        return;
     }
     if s.detail.zoom.double_tap(point, s.ui.reduced_motion.get()) {
         tx.request_poll();
