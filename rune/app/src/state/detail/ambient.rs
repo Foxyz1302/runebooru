@@ -125,6 +125,9 @@ impl Shell {
         if self.page != crate::state::Page::Detail {
             return false;
         }
+        if !self.detail_background() {
+            return self.clear_detail_ambient();
+        }
         let count = self.post_count();
         if count == 0 {
             return self.clear_detail_ambient();

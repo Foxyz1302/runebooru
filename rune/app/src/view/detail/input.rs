@@ -420,6 +420,13 @@ pub(crate) fn magnify(s: &mut Shell, ev: MagnifyEvent, tx: &mut Tx) -> bool {
             s.detail.chrome_toggle_at = None;
             s.detail.chrome_tap_suppressed = true;
             s.detail.dismiss.reset();
+            // Pinching mid-transition must not zoom both posts (the zoom
+            // transform is shared across slots for the handoff): settle
+            // the pager to its nearest page first, then pinch.
+            if s.detail.pager.is_animating() || s.detail.pager.page().fract() != 0.0 {
+                let target = s.detail.pager.page().round();
+                s.detail.pager.jump_to(target);
+            }
             s.detail.zoom.begin_pinch(center);
             tx.instant();
         }
@@ -531,6 +538,12 @@ pub(crate) fn double_press(s: &mut Shell, tx: &mut Tx) {
         }
         tx.request_poll();
         return;
+    }
+    // Same settle-first rule as pinch (see `magnify`): never zoom both
+    // posts of an in-flight transition.
+    if s.detail.pager.is_animating() || s.detail.pager.page().fract() != 0.0 {
+        let target = s.detail.pager.page().round();
+        s.detail.pager.jump_to(target);
     }
     if s.detail.zoom.double_tap(point, s.ui.reduced_motion.get()) {
         tx.request_poll();

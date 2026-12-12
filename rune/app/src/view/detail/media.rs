@@ -165,12 +165,38 @@ fn glow_clone_bounds(bounds: Rect, scale: f32) -> Rect {
 }
 
 fn detail_image_el(shell: &Shell, post_id: PostId, bounds: Rect, image: &Image) -> El {
+    // Origin-relative: the caller positions the stack (see
+    // `detail_image_stack`).
     el().key(format!("detail-image-{post_id}"))
-        .absolute(bounds.x, bounds.y)
+        .absolute(0.0, 0.0)
         .size(bounds.width, bounds.height)
         .enter_in_instant()
         .transition(media_enter_transition(shell))
         .pixels_fit(image.pixels(), SurfaceFit::Fill)
+}
+
+/// Gapless preview -> full swap: the grid-thumbnail preview stays mounted
+/// under the full image so the full image's enter fade crossfades from
+/// the preview instead of from the backdrop (the old swap unmounted the
+/// preview in the same frame the fade started, flashing the backdrop).
+/// The preview is the same contained rect, so at rest it is fully
+/// covered by the opaque full image.
+fn detail_image_stack(shell: &Shell, post: &Post, bounds: Rect, image: &Image) -> El {
+    let mut stack = el()
+        .key(format!("detail-image-stack-{}", post.id))
+        .absolute(bounds.x, bounds.y)
+        .size(bounds.width, bounds.height)
+        .transition(rune::Transition::none());
+    if let Some(preview) = detail_preview(shell, post) {
+        stack = stack.child(
+            el().key(format!("detail-preview-under-{}", post.id))
+                .absolute(0.0, 0.0)
+                .size(bounds.width, bounds.height)
+                .transition(rune::Transition::none())
+                .pixels_fit(preview.pixels(), SurfaceFit::Fill),
+        );
+    }
+    stack.child(detail_image_el(shell, post.id, bounds, image))
 }
 
 /// The current detail post's media card/image. The page-level ambient behind
@@ -292,12 +318,12 @@ fn detail_media_content(shell: &Shell, theme: &tok::Theme, post: &Post) -> El {
         && *id == post.id
         && image_decoded_ok(image)
     {
-        return detail_image_el(shell, post.id, bounds, image);
+        return detail_image_stack(shell, post, bounds, image);
     }
     if let Some(image) = shell.detail.images.get(&post.id)
         && image_decoded_ok(image)
     {
-        return detail_image_el(shell, post.id, bounds, image);
+        return detail_image_stack(shell, post, bounds, image);
     }
     if shell
         .detail
@@ -337,23 +363,142 @@ fn detail_media_content(shell: &Shell, theme: &tok::Theme, post: &Post) -> El {
 /// texture prepared by [`Shell::refresh_detail_ambient`]. The texture already
 /// contains the crossfade and the dark wash, so there is no second fill and no
 /// per-post layer. Fixed: swipe-dismiss moves the media content only.
-pub(crate) fn detail_ambient(shell: &Shell) -> Option<El> {
+pub(crate) fn detail_ambient(shell: &Shell, safe: [f32; 4]) -> Option<El> {
+    if !shell.detail_background() {
+        return None;
+    }
     let pixels = shell.detail.ambient.pixels()?;
     // No per-frame opacity fade during dismiss drags: changing opacity on a
     // full-window quad re-encodes its isolated layer every move event
     // (measured 12-13 ms sustained drag frames vs ~8 ms baseline). The
     // media slides over the static ambient; the page exit transition
     // handles the rest.
-    Some(
-        el().key("detail-ambient")
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .a11y_hidden()
-            .transition(rune::Transition::none())
-            .image_filter(rune::ImageFilter::Linear)
-            .pixels_fit(pixels, SurfaceFit::Fill),
-    )
+    //
+    // Visible-region only: draw the ambient exactly where no opaque media
+    // (or the open sheet panel) covers it, recomputed from the live slot
+    // geometry every frame. A static full-window quad under the media
+    // measurably taxed every pager/sheet frame on device (+~1.5 ms pager,
+    // +~7 ms sheet scroll) despite being mostly covered and still; the
+    // same look at rest, and the correct blur in the areas a moving slot
+    // exposes during swipes/dismiss.
+    let win_w = shell.detail.width.max(1.0);
+    let win_h = shell.detail.height.max(1.0);
+    let dismissing = shell.detail.dismiss.phase()
+        != crate::detail::dismiss::DismissPhase::Idle
+        && shell.detail.dismiss.offset().abs() > 0.5;
+    let mut cuts: Vec<Rect> = Vec::new();
+    if let Some(model) = shell.model() {
+        for slot in shell.detail.pager.slots() {
+            if dismissing && slot.index != shell.detail.index {
+                continue;
+            }
+            let Some(post) = model.post_at(slot.index) else {
+                continue;
+            };
+            let mut r = if slot.index == shell.detail.index {
+                shell.detail.zoom.image_bounds()
+            } else {
+                preview_bounds(shell, &post)
+            };
+            r.x += slot.left * win_w;
+            if slot.index == shell.detail.index {
+                r.y += shell.detail.dismiss.offset();
+            }
+            // Media outside its own slot is clipped away by the slot, so
+            // it must not cut ambient holes in neighbouring pages (a
+            // zoomed neighbour's bounds otherwise black out corners of
+            // the current page).
+            let slot_x0 = slot.left * win_w;
+            let ix0 = r.x.max(slot_x0);
+            let iy0 = r.y.max(0.0);
+            let ix1 = (r.x + r.width).min(slot_x0 + win_w);
+            let iy1 = (r.y + r.height).min(win_h);
+            if ix1 > ix0 && iy1 > iy0 {
+                cuts.push(Rect::new(ix0, iy0, ix1 - ix0, iy1 - iy0));
+            }
+        }
+    }
+    if shell.detail.sheet {
+        let [safe_top, safe_right, safe_bottom, safe_left] = safe;
+        let content_w = (win_w - safe_left - safe_right).max(1.0);
+        let content_h = (win_h - safe_top - safe_bottom).max(1.0);
+        let sheet_w = (content_w - 24.0).max(120.0);
+        let sheet_h = super::sheet::sheet_height(content_h);
+        cuts.push(Rect::new(
+            safe_left + 12.0,
+            safe_top + content_h - sheet_h - 12.0,
+            sheet_w,
+            sheet_h,
+        ));
+    }
+    let mut visible = vec![Rect::new(0.0, 0.0, win_w, win_h)];
+    for cut in cuts {
+        visible = subtract_rects(visible, cut);
+        if visible.is_empty() {
+            break;
+        }
+    }
+    let mut root = el()
+        .key("detail-ambient")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .a11y_hidden()
+        .transition(rune::Transition::none());
+    for r in visible {
+        if r.width <= 0.5 || r.height <= 0.5 {
+            continue;
+        }
+        // Full-window quad clipped to this rect (the pager slots' own
+        // clip_soft idiom): UVs stay identical to the old full-window
+        // ambient — no per-rect stretch morphing during dismiss drags
+        // and no seams between neighbouring rects during swipes — while
+        // fragments are only shaded inside the visible rect.
+        root = root.child(
+            el().absolute(r.x, r.y)
+                .size(r.width, r.height)
+                .transition(rune::Transition::none())
+                .clip_soft(0.0)
+                .child(
+                    el().absolute(-r.x, -r.y)
+                        .size(win_w, win_h)
+                        .transition(rune::Transition::none())
+                        .image_filter(rune::ImageFilter::Linear)
+                        .pixels_fit(pixels, SurfaceFit::Fill),
+                ),
+        );
+    }
+    Some(root)
+}
+
+/// `rects` minus `cut`, as up to four strips per overlapped rect.
+fn subtract_rects(rects: Vec<Rect>, cut: Rect) -> Vec<Rect> {
+    let mut out = Vec::new();
+    for r in rects {
+        let ix0 = r.x.max(cut.x);
+        let iy0 = r.y.max(cut.y);
+        let ix1 = (r.x + r.width).min(cut.x + cut.width);
+        let iy1 = (r.y + r.height).min(cut.y + cut.height);
+        if ix0 >= ix1 || iy0 >= iy1 {
+            out.push(r);
+            continue;
+        }
+        if iy0 > r.y {
+            out.push(Rect::new(r.x, r.y, r.width, iy0 - r.y));
+        }
+        let rb = r.y + r.height;
+        if iy1 < rb {
+            out.push(Rect::new(r.x, iy1, r.width, rb - iy1));
+        }
+        if ix0 > r.x {
+            out.push(Rect::new(r.x, iy0, ix0 - r.x, iy1 - iy0));
+        }
+        let rr = r.x + r.width;
+        if ix1 < rr {
+            out.push(Rect::new(ix1, iy0, rr - ix1, iy1 - iy0));
+        }
+    }
+    out
 }
 
 /// Grid thumbnail reused as the loading/neighbour preview. Keep the (possibly
