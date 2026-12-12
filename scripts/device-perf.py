@@ -100,7 +100,7 @@ class Driver:
     def key(self, code):
         self.shell("input", "keyevent", str(code))
 
-    def launch(self, fixtures=True, open_index=None, sheet=False, settings=False):
+    def launch(self, fixtures=True, open_index=None, sheet=False, settings=False, state_log=False):
         self.shell("input", "keyevent", "224")  # WAKEUP
         self.shell("am", "force-stop", PKG)
         args = ["am", "start", "-n", ACT]
@@ -112,6 +112,8 @@ class Driver:
             args += ["--ez", "sheet", "true"]
         if settings:
             args += ["--ez", "settings", "true"]
+        if state_log:
+            args += ["--ez", "state_log", "true"]
         self.shell(*args)
         time.sleep(4)
 
@@ -214,6 +216,23 @@ def record(serial, duration_s, name):
     return path
 
 
+def wait_trace_stable(serial, device_path, max_extra=30):
+    # Perfetto finalizes (flushes + indexes) after its duration ends;
+    # pulling mid-finalize yields a truncated trace with no slices.
+    # Wait until the device file size stops changing.
+    last = None
+    for _ in range(max_extra // 2):
+        out, _, _ = adb(serial, "shell", "stat", "-c%s", device_path)
+        try:
+            size = int(out.split()[0])
+        except Exception:
+            size = None
+        if size is not None and size == last and size > 0:
+            return
+        last = size
+        time.sleep(2)
+
+
 def pull(serial, device_path, keep_dir, name):
     local = (
         os.path.join(keep_dir, f"{name}.pftrace")
@@ -288,6 +307,16 @@ def windows_for(marks):
     ]
 
 
+def gesture_windows(d, prefix):
+    t0 = d.marks[f"{prefix}_start"]
+    t1 = d.marks[f"{prefix}_end"]
+    return [
+        (f"{prefix}_ramp", t0, t0 + 300 * MS),
+        (f"{prefix}_active", t0, t1),
+        (f"{prefix}_settle", t1, t1 + 800 * MS),
+    ]
+
+
 # --- scenario steps -------------------------------------------------------
 # Each step: (name, record_duration_s, setup_or_None, run_fn).
 # setup runs BEFORE recording (navigation between groups); run_fn does
@@ -304,22 +333,28 @@ def step_grid_slow_drag(d):
 
 def step_grid_fling_up(d):
     d.idle()
-    d.mark("gesture_start")
+    wins = []
     for i in range(3):
+        d.mark(f"g{i}_start")
         d.grid_fling_up()
+        d.mark(f"g{i}_end")
+        wins += gesture_windows(d, f"g{i}")
         if i < 2:
             time.sleep(0.7)
-    d.mark("gesture_end")
+    return wins
 
 
 def step_grid_fling_down(d):
     d.idle()
-    d.mark("gesture_start")
+    wins = []
     for i in range(3):
+        d.mark(f"g{i}_start")
         d.grid_fling_down()
+        d.mark(f"g{i}_end")
+        wins += gesture_windows(d, f"g{i}")
         if i < 2:
             time.sleep(0.7)
-    d.mark("gesture_end")
+    return wins
 
 
 def step_detail_open(d):
@@ -340,12 +375,15 @@ def step_detail_idle_swipe(d):
 
 def step_detail_swipe_fast(d):
     d.idle()
-    d.mark("gesture_start")
+    wins = []
     for i in range(2):
+        d.mark(f"g{i}_start")
         d.detail_swipe_next()
+        d.mark(f"g{i}_end")
+        wins += gesture_windows(d, f"g{i}")
         if i == 0:
             time.sleep(0.8)
-    d.mark("gesture_end")
+    return wins
 
 
 def step_detail_swipe_slow(d):
@@ -385,6 +423,31 @@ def step_detail_double_tap_zoom(d):
     time.sleep(0.25)
     d.tap(d.x(0.5), d.y(0.5))
     time.sleep(0.8)
+    d.mark("gesture_end")
+
+
+def step_detail_drag_leftright_hold(d):
+    d.idle()
+    d.mark("gesture_start")
+    d.swipe(d.x(0.72), d.y(0.5), d.x(0.30), d.y(0.5), 2400)
+    time.sleep(0.8)
+    d.swipe(d.x(0.30), d.y(0.5), d.x(0.72), d.y(0.5), 2400)
+    d.mark("gesture_end")
+
+
+def step_detail_drag_updown_slow(d):
+    d.idle()
+    d.mark("gesture_start")
+    d.swipe(d.x(0.5), d.y(0.55), d.x(0.5), d.y(0.45), 1600)
+    time.sleep(0.6)
+    d.mark("gesture_end")
+
+
+def step_detail_drag_updown_fast(d):
+    d.idle()
+    d.mark("gesture_start")
+    d.swipe(d.x(0.5), d.y(0.55), d.x(0.5), d.y(0.45), 300)
+    time.sleep(0.6)
     d.mark("gesture_end")
 
 
@@ -493,6 +556,9 @@ STEPS = [
     ("detail_swipe_slow", 11, None, step_detail_swipe_slow),
     ("detail_dismiss_partial", 10, None, step_detail_dismiss_partial),
     ("detail_double_tap_zoom", 11, None, step_detail_double_tap_zoom),
+    ("detail_drag_leftright_hold", 12, None, step_detail_drag_leftright_hold),
+    ("detail_drag_updown_slow", 9, None, step_detail_drag_updown_slow),
+    ("detail_drag_updown_fast", 9, None, step_detail_drag_updown_fast),
     ("sheet_open", 9, None, step_sheet_open),
     ("sheet_scroll_slow", 11, launch_open0_sheet, step_sheet_scroll_slow),
     ("sheet_scroll_fling", 9, launch_open0_sheet, step_sheet_scroll_fling),
@@ -504,16 +570,166 @@ STEPS = [
 ]
 
 
+def freeform(serial, args):
+    import bisect
+    import re
+    from datetime import datetime, timedelta, timezone
+
+    d = Driver(serial, args.idle)
+    d.launch(fixtures=args.fixtures, state_log=True)
+
+    def clock_pair():
+        out, _, _ = adb(serial, "shell", "cat /proc/uptime; date +%s%3N; date +%z")
+        lines = out.splitlines()
+        mono_ms = int(float(lines[0].split()[0]) * 1000)
+        wall_ms = int(lines[1].split()[0])
+        tz = lines[2].split()[0]
+        sign = 1 if tz[0] == "+" else -1
+        offset = timedelta(hours=int(tz[1:3]), minutes=int(tz[3:5])) * sign
+        return mono_ms, wall_ms, offset
+
+    mono0, wall0, tzoff = clock_pair()
+    adb(serial, "logcat", "-c")
+    log_path = "/tmp/opencode/dp-freeform.log"
+    log_f = open(log_path, "w")
+    logcat = subprocess.Popen(
+        ["adb", "-s", serial, "logcat", "-v", "time", "Rune:I", "*:S"],
+        stdout=log_f, stderr=subprocess.DEVNULL,
+    )
+    # Segmented recording: Perfetto's ring buffer caps ~32 MiB, so a
+    # single long recording overwrites its own start (45s+ at these
+    # categories). Record in <=30s chunks and merge submits after.
+    chunks = []
+    remaining = args.seconds
+    idx = 0
+    while remaining > 0:
+        dur = min(30, remaining)
+        chunks.append(record(serial, dur, f"freeform{idx}"))
+        if idx == 0:
+            year = int(adb(serial, "shell", "date +%Y")[0].strip())
+            print(f"GO: freeform recording for {args.seconds}s — act freely now.", flush=True)
+        time.sleep(dur + 0.5)
+        remaining -= dur
+        idx += 1
+    mono1, wall1, _ = clock_pair()
+    logcat.terminate()
+    try:
+        logcat.wait(timeout=10)
+    except Exception:
+        logcat.kill()
+    log_f.close()
+    traces = []
+    for i, device_path in enumerate(chunks):
+        wait_trace_stable(serial, device_path)
+        traces.append(pull(serial, device_path, args.keep_traces, f"freeform{i}"))
+
+    # wall->monotonic offset, interpolated between the bracketing pairs.
+    def wall_to_mono(wall_ms):
+        span_wall = max(1, wall1 - wall0)
+        frac = min(1.0, max(0.0, (wall_ms - wall0) / span_wall))
+        off0 = wall0 - mono0
+        off1 = wall1 - mono1
+        return wall_ms - (off0 + (off1 - off0) * frac)
+
+    from perfetto.trace_processor import TraceProcessor
+
+    submits = []
+    for trace in traces:
+        tp = TraceProcessor(trace=trace)
+        submits += [row.ts for row in tp.query(
+            "SELECT s.ts AS ts FROM slice s JOIN thread_track tt ON s.track_id=tt.id "
+            "JOIN thread th ON tt.utid=th.utid JOIN process pr ON th.upid=pr.upid "
+            "WHERE s.name='QueuePresentKHR' AND pr.name='dev.foxyz.leafbooru.rune' ORDER BY s.ts")]
+        try:
+            tp.close()
+        except Exception:
+            pass
+        if not args.keep_traces:
+            try:
+                os.remove(trace)
+            except OSError:
+                pass
+    submits.sort()
+
+    pat = re.compile(
+        r"STATE t=(\d+) page=([\d.\-]+) phase=(\w+) zoom=([\d.]+) "
+        r"dismiss=(\w+)/([\d.\-]+) sheet=(\d) sheet_off=([\d.\-]+) settings=(\d)"
+    )
+    lpat = re.compile(r"^(\d\d)-(\d\d) (\d\d):(\d\d):(\d\d)\.(\d+)")
+    states = []
+    with open(log_path, errors="replace") as f:
+        for line in f:
+            m = pat.search(line)
+            if not m:
+                continue
+            lm = lpat.search(line)
+            if not lm:
+                continue
+            mo, dy, hh, mm, ss, ms = (int(x) for x in lm.groups())
+            dt = datetime(year, mo, dy, hh, mm, ss, ms * 1000, tzinfo=timezone(tzoff))
+            mono_ms = wall_to_mono(int(dt.timestamp() * 1000))
+            states.append({
+                "t_ms": mono_ms, "page": float(m.group(2)),
+                "phase": m.group(3), "zoom": float(m.group(4)),
+                "dismiss": m.group(5), "sheet": m.group(7) == "1",
+                "sheet_off": float(m.group(8)), "settings": m.group(9) == "1",
+            })
+    states.sort(key=lambda s: s["t_ms"])
+    print(f"state samples: {len(states)}  submits: {len(submits)}", flush=True)
+    ts_list = [s["t_ms"] for s in states]
+
+    def group_of(t_ms):
+        i = bisect.bisect_right(ts_list, t_ms) - 1
+        if i < 0:
+            return ("pre-state",)
+        s = states[i]
+        return (s["phase"], "sheet" if s["sheet"] else "nosheet",
+                "zoomed" if s["zoom"] > 1.01 else "unzoomed",
+                "dismiss" if s["dismiss"] != "Idle" else "nodismiss",
+                "settings" if s["settings"] else "nosettings")
+
+    groups = {}
+    for a, b in zip(submits, submits[1:]):
+        iv = (b - a) / 1e6
+        if iv >= 1000:
+            continue
+        groups.setdefault(group_of(a / 1e6), []).append(iv)
+    results = {"freeform_groups": {}, "segments": states}
+    for key in sorted(groups, key=lambda k: -len(groups[k])):
+        iv = groups[key]
+        if len(iv) < 10:
+            continue
+        srt = sorted(iv)
+        label = "/".join(key)
+        results["freeform_groups"][label] = {
+            "n": len(iv),
+            "p50_ms": round(srt[len(srt) // 2], 2),
+            "p95_ms": round(srt[min(len(srt) - 1, int(0.95 * len(srt)))], 2),
+            "max_ms": round(srt[-1], 2),
+        }
+        g = results["freeform_groups"][label]
+        print(f"  {label:55s} n={g['n']:5d} p50={g['p50_ms']} p95={g['p95_ms']} max={g['max_ms']}", flush=True)
+    if args.json:
+        with open(args.json, "w") as f:
+            json.dump(results, f, indent=1)
+        print(f"wrote {args.json}", flush=True)
+    return 0
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", default="", help="comma-separated step names (default: all, in order)")
-    ap.add_argument("--idle", type=float, default=3.0, help="idle lead-in seconds before each gesture")
+    ap.add_argument("--idle", type=float, default=2.0, help="idle lead-in seconds before each gesture")
     ap.add_argument("--serial", default="")
     ap.add_argument("--json", default="", help="write results JSON to this path (incremental)")
     ap.add_argument("--keep-traces", default="", help="directory to keep .pftrace files in")
+    ap.add_argument("--freeform", action="store_true", help="record trace+state log while the user acts freely")
+    ap.add_argument("--seconds", type=int, default=60, help="freeform recording window seconds")
+    ap.add_argument("--fixtures", action="store_true", help="freeform in fixture mode (default: real profile)")
     args = ap.parse_args()
 
     serial = pick_serial(args.serial)
+    if args.freeform:
+        return freeform(serial, args)
     wanted = [s for s in args.only.split(",") if s]
     steps = [st for st in STEPS if not wanted or st[0] in wanted]
     if wanted:
@@ -545,8 +761,9 @@ def main():
         d.marks = {}
         device_path = record(serial, dur_s, name)
         t_record_start = time.time()
+        custom_wins = None
         try:
-            run_fn(d)
+            custom_wins = run_fn(d)
         except Exception as e:
             print(f"  gesture error: {e}", flush=True)
         elapsed = time.time() - t_record_start
@@ -554,7 +771,7 @@ def main():
             time.sleep(dur_s - elapsed + 0.5)
         trace = pull(serial, device_path, args.keep_traces, name)
         try:
-            res = analyze(trace, windows_for(d.marks))
+            res = analyze(trace, custom_wins or windows_for(d.marks))
         except Exception as e:
             res = {"error": str(e)[:300]}
         results[name] = res
