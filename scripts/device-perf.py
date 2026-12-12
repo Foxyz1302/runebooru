@@ -108,7 +108,7 @@ class Driver:
         # rating:g on Gelbooru.
         if not fixtures:
             if source is None:
-                source = "sankaku"
+                source = getattr(self, "source_default", None) or "gelbooru"
             if search is None:
                 search = "rating:g" if source == "gelbooru" else "rating:s"
         self.shell("input", "keyevent", "224")  # WAKEUP
@@ -600,6 +600,7 @@ def freeform(serial, args):
     from datetime import datetime, timedelta, timezone
 
     d = Driver(serial, args.idle)
+    d.source_default = args.source
     d.launch(fixtures=args.fixtures, state_log=True)
 
     def clock_pair():
@@ -750,6 +751,7 @@ def main():
     ap.add_argument("--seconds", type=int, default=60, help="freeform recording window seconds")
     ap.add_argument("--fixtures", action="store_true", help="freeform in fixture mode (default: real profile)")
     ap.add_argument("--real", action="store_true", help="scripted suite on the real profile instead of fixtures")
+    ap.add_argument("--source", default="gelbooru", choices=["gelbooru", "sankaku"], help="real profile source for --real/--freeform (safe-rating search follows)")
     args = ap.parse_args()
 
     serial = pick_serial(args.serial)
@@ -782,6 +784,7 @@ def main():
         print(f"=== {name} ===", flush=True)
         d = Driver(serial, args.idle)
         d.fixtures = not args.real
+        d.source_default = args.source
         if setup:
             setup(d)
         d.marks = {}
