@@ -86,29 +86,27 @@ pub(crate) fn sheet_fact_columns(inner_width: f32) -> usize {
 ///
 /// The two axis hints split the remaining cases by modality:
 /// - `.touch_drag_axis(true)` (panel drags horizontally on touch only):
-///   a vertical finger leaving touch slop on a gap/text start does NOT
-///   enter this handler — Rune pans the sheet's own scroll viewport
-///   natively instead (momentum, rubber-band and all), and this handler
-///   only hears the resulting cancelled `Up`, which it ignores below.
-///   A horizontal finger enters `Mode::Drag` here and scrolls nothing
-///   vertical, exactly as the scrim's empty drag behaved before.
-/// - `.claims_drag_axis(false)`: a primary press that began on a
-///   descendant (chip, source link) is claimed by the panel once travel
-///   leads vertically — past the claim threshold under mouse, at touch
-///   slop under a finger — cancelling the descendant press (no tap-push,
-///   no link activation) and handing the rest of the gesture here.
-///   Mouse drags never pan a Rune scroll viewport on their own, so
-///   claimed mouse drags (from chips and gaps alike) live or die by
-///   this handler; touch drags from chips also land here (the claiming
-///   element is the scroll viewport itself, so it wins over the pan),
-///   hence the release glide below approximating the native fling.
-///
-/// `Down` stashes the sheet offset in the drag scratch; `Move` tracks
+///   a vertical finger leaving touch slop does NOT enter this handler —
+///   Rune pans the sheet's own scroll viewport natively instead
+///   (momentum, rubber-band and all), and this handler only hears the
+///   resulting cancelled `Up`, which it ignores below. A horizontal
+///   finger enters `Mode::Drag` here and scrolls nothing vertical,
+///   exactly as the scrim's empty drag behaved before.
+/// - No `claims_drag_axis`: a vertical touch starting on a chip pans
+///   native too (unified with gap starts — the claim used to divert
+///   chip-start touches into this handler's hard-clamped instant
+///   scroll, a second, laggier-feeling scroll behaviour with no
+///   rubber band). The cost is desktop-only: a mouse drag starting on
+///   a chip scrolls nothing (mouse cannot native-pan; the wheel and
+///   gap-start drags still do). Mouse drags never pan a Rune scroll
+///   viewport on their own, so mouse drags from gaps live or die by
+///   this handler.
+/// /// `Down` stashes the sheet offset in the drag scratch; `Move` tracks
 /// the finger 1:1 via instant scroll (an animated request would lag the
 /// drag, as in the grid's drag-to-scroll); a clean `Up` released at
 /// speed glides on by `velocity × SHEET_DRAG_FLING_SECS` (clamped by
 /// Rune). Taps never reach a `Move`, so a tap on a chip still pushes
-/// its search and a touch hold still opens the tag menu — claiming
+/// its search and a touch hold still opens the tag menu — a pan
 /// needs travel, and long-press needs stillness.
 fn sheet_drag_scroll(offset: &std::rc::Rc<std::cell::Cell<f32>>, drag: &mut Drag, tx: &mut Tx) {
     match drag.phase {
@@ -170,11 +168,10 @@ pub(crate) fn detail_sheet(
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        // Drag-to-scroll from ANY point in the panel (see below).
+        // Mouse drag-to-scroll from panel gaps (see below; touch pans native).
         .on_drag(move |_s: &mut Shell, drag: &mut Drag, tx: &mut Tx| {
             sheet_drag_scroll(&sheet_drag_offset, drag, tx)
         })
-        .claims_drag_axis(false)
         .touch_drag_axis(true)
         .on_scroll_offset(move |pos: ScrollPos| {
             // No `&mut Shell`/`Tx` here: record the offset for the drag
@@ -341,7 +338,7 @@ fn tag_chip(tag: &Tag, index: usize, theme: &tok::Theme, max_w: f32) -> El {
         .on_secondary_press(move |s: &mut Shell, _press, _tx| {
             s.open_tag_menu(secondary_name.clone());
         })
-        .hover(color.alpha(0.24))
+        .press(color.alpha(0.24))
         .child(el().size(7.0, 7.0).radius(2.0).fill(color).a11y_hidden())
         .child(
             text(tag.name.clone())
@@ -349,6 +346,10 @@ fn tag_chip(tag: &Tag, index: usize, theme: &tok::Theme, max_w: f32) -> El {
                 .color(theme.text)
                 .truncate(),
         );
+    #[cfg(not(target_os = "android"))]
+    {
+        chip = chip.hover(color.alpha(0.24));
+    }
     // Some sources report every count as 0; a chip of misleading zeroes
     // is worse than no count at all, so zero counts stay hidden.
     if tag.count > 0 {
@@ -1406,29 +1407,47 @@ mod tests {
     }
 
     #[test]
-    fn mouse_drag_from_sheet_gap_and_chip_scrolls_without_tapping() {
-        for (name, pick) in [
-            ("sheet-mouse-gap", &sheet_gap_point as &dyn Fn(&Runtime<Shell>) -> (f32, f32)),
-            ("sheet-mouse-chip", &sheet_chip_point),
-        ] {
-            let (_env, mut rt) = sheet_runtime(name, 1280.0, 800.0);
-            rt.poll = Some(crate::app::poll);
-            let (x, y) = pick(&rt);
-            rt.pointer_down(x, y);
-            rt.pointer_move(x, y - 25.0);
-            frame(&mut rt, 2);
-            rt.pointer_move(x, y - 55.0);
-            frame(&mut rt, 2);
-            assert!(
-                rt.state.detail.sheet_offset.get() > 20.0,
-                "{name}: a mouse drag scrolls the sheet (offset {})",
-                rt.state.detail.sheet_offset.get()
-            );
-            assert_sheet_drag_side_effects_free(&rt);
-            rt.pointer_up(x, y - 55.0);
-            frame(&mut rt, 10);
-            assert_sheet_drag_side_effects_free(&rt);
-        }
+    fn mouse_drag_from_sheet_gap_scrolls_chip_does_not() {
+        // Gap start: the panel handler scrolls (mouse cannot native-pan).
+        let (_env, mut rt) = sheet_runtime("sheet-mouse-gap", 1280.0, 800.0);
+        rt.poll = Some(crate::app::poll);
+        let (x, y) = sheet_gap_point(&rt);
+        rt.pointer_down(x, y);
+        rt.pointer_move(x, y - 25.0);
+        frame(&mut rt, 2);
+        rt.pointer_move(x, y - 55.0);
+        frame(&mut rt, 2);
+        assert!(
+            rt.state.detail.sheet_offset.get() > 20.0,
+            "sheet-mouse-gap: a mouse drag from a gap scrolls the sheet (offset {})",
+            rt.state.detail.sheet_offset.get()
+        );
+        assert_sheet_drag_side_effects_free(&rt);
+        rt.pointer_up(x, y - 55.0);
+        frame(&mut rt, 10);
+        assert_sheet_drag_side_effects_free(&rt);
+
+        // Chip start: no claiming ancestor (touch must native-pan unified),
+        // and mouse cannot pan — the drag cancels the chip press and
+        // scrolls nothing. No tap/search fires either.
+        let (_env, mut rt) = sheet_runtime("sheet-mouse-chip", 1280.0, 800.0);
+        rt.poll = Some(crate::app::poll);
+        let (x, y) = sheet_chip_point(&rt);
+        rt.pointer_down(x, y);
+        rt.pointer_move(x, y - 25.0);
+        frame(&mut rt, 2);
+        rt.pointer_move(x, y - 55.0);
+        frame(&mut rt, 2);
+        assert!(
+            rt.state.detail.sheet_offset.get() < 1.0,
+            "sheet-mouse-chip: a mouse drag from a chip does not scroll (offset {})",
+            rt.state.detail.sheet_offset.get()
+        );
+        assert_sheet_drag_side_effects_free(&rt);
+        rt.pointer_up(x, y - 55.0);
+        frame(&mut rt, 10);
+        assert_sheet_drag_side_effects_free(&rt);
+        assert!(rt.state.detail.sheet, "sheet-mouse-chip: sheet stays open");
     }
 
     #[test]
