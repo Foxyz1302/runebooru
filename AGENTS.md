@@ -111,19 +111,20 @@ Source-only repo for now; no releases yet.
   `--profile-dir /tmp/<scratch> --fixtures --search "<query>" --open <n>`
   plus Rune's `--snap/--tree/... --realtime` flags. Malformed hooks abort
   the launch (exit 2) instead of falling back to the live profile.
-- Upstream watch — run `gh-watch` as its OWN standalone shell call
-  (never chained into compound commands with `tail`/`head`/`grep`
-  filtering, which hid its detail lines on 2026-12-12; every work
-  block, after long builds, before upstream decisions): repo
-  `scripts/gh-watch`, also on PATH, state in
-  `~/.cache/runebooru/gh-watch.json`. It throttles itself to one real check
-  per 60 s (`GH_WATCH_INTERVAL=0` disables, `--force` bypasses) and prints
-  only NEW items — unread notifications + new comments on tracked threads
-  **#6176** profiler, **PR #2360** corners, **#6395** frost (closed),
-  **#6409** PaintKeep scroll —
-  silent otherwise. The upstream bot replies in minutes and marks decision
-  asks `needs_decision` — surface those the same session. Manual fallback:
-  `gh api notifications` and `gh issue view <n> --repo anomalyco/rune`.
+- Upstream watch — run `gh-watch` as its OWN standalone shell call,
+  never chained/filtered (piped tails hid detail lines on 2026-12-12):
+  repo `scripts/gh-watch` (PATH symlinked), state
+  `~/.cache/runebooru/gh-watch.json`. Per-session model: every agent
+  session (main AND subagents — subagents run it first thing, before
+  upstream-dependent work) is briefed once per new item on tracked
+  threads **#6176** profiler, **#2360** corners, **#6395** frost,
+  **#6409** PaintKeep/ScrollBlit, **#6633** regression, plus unread
+  notifications; `--ack` acks only the calling session, so no session
+  can consume another's briefing. Fetch throttles to one API check per
+  60 s (`GH_WATCH_INTERVAL=0` disables, `--force` bypasses); output is
+  never throttled. The upstream bot replies in minutes and marks
+  decision asks `needs_decision` — surface those the same session.
+  Manual fallback: `gh api notifications`, `gh issue view <n>`.
   Add new threads to the script's TRACKED list when filing.
 
 ## Gotchas

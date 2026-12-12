@@ -1,34 +1,58 @@
 #!/usr/bin/env python3
-"""Print UNACKED upstream activity only; never silently swallow it.
+"""Print upstream activity each agent session has not been shown yet.
 
-State (~/.cache/runebooru/gh-watch.json):
-  seen:  latest fetched comment per tracked thread (+ newest unread notifs)
-  acked: ids the main session has acknowledged (via --ack)
+State (~/.cache/runebooru/gh-watch.json, override GH_WATCH_STATE):
+  seen:          latest fetched comment per tracked thread + notification texts
+  last_fetch:    epoch of the last API fetch (throttle clock; state mtime is
+                 NOT used — every run saves state, which would starve fetching)
+  sessions:      per-session {"ack_threads", "ack_notifs", "shown_threads",
+                 "shown_notifs"}; session id from GH_WATCH_SESSION, else
+                 OPENCODE_SESSION_ID, else "default"
 
-Every run prints items whose latest id is newer than the acked id, so an
-agent shell running this cannot consume a notification nobody surfaces:
-it re-prints until the main session runs `gh-watch --ack`. Fetches are
-throttled to 60s (GH_WATCH_INTERVAL, 0 disables); throttled runs print
-from the stored snapshot. `--force` refetches now, `--ack` acknowledges.
-First run (or migration from the old format) seeds seen=acked silently
-for everything except items fetched in that same first run under the
-old format — see migrate() below.
+Model:
+- Fetches are throttled (GH_WATCH_INTERVAL, default 60s, 0 disables);
+  throttled runs print from the stored snapshot. The throttle limits API
+  calls only, never output.
+- A run prints tracked-thread items and notifications not yet shown to
+  THIS session (shown tracked per session), then marks them shown for
+  this session. Newer items print again when they arrive.
+- `--ack` acknowledges the current snapshot for THIS session only. One
+  session acking (or being shown) never suppresses another session: a
+  subagent spawned later still gets its full briefing on first run, and
+  the main session is never silently consumed by a subagent's run.
+- Legacy state (global acked/seen) migrates by seeding the current
+  session's ack+shown from the legacy ack; other sessions start empty
+  and get briefed. A brand-new state seeds the creating session
+  silently (history does not flood); later sessions still get briefed.
+- `--force` refetches now.
 """
+import fcntl
 import json
 import os
 import subprocess
 import sys
 import time
 
-STATE = os.path.expanduser("~/.cache/runebooru/gh-watch.json")
+STATE = os.environ.get(
+    "GH_WATCH_STATE", os.path.expanduser("~/.cache/runebooru/gh-watch.json")
+)
 TRACKED = [
     ("anomalyco/rune#6176", "repos/anomalyco/rune/issues/6176/comments"),
     ("anomalyco/rune#6123", "repos/anomalyco/rune/issues/6123/comments"),
     ("anomalyco/rune#2360", "repos/anomalyco/rune/issues/2360/comments"),
     ("anomalyco/rune#6395", "repos/anomalyco/rune/issues/6395/comments"),
     ("anomalyco/rune#6409", "repos/anomalyco/rune/issues/6409/comments"),
+    ("anomalyco/rune#6633", "repos/anomalyco/rune/issues/6633/comments"),
 ]
 ME = "Foxyz1302"
+
+
+def session_id():
+    return (
+        os.environ.get("GH_WATCH_SESSION")
+        or os.environ.get("OPENCODE_SESSION_ID")
+        or "default"
+    )
 
 
 def gh_api(path):
@@ -47,24 +71,40 @@ def first_line(body):
     return line[:160]
 
 
-def load_state():
+def empty_session():
+    return {"ack_threads": {}, "ack_notifs": [], "shown_threads": {}, "shown_notifs": []}
+
+
+def load_state(sid):
+    """Load state, migrating legacy global-ack format on first v3 load."""
     if os.path.exists(STATE):
         try:
             with open(STATE) as f:
                 s = json.load(f)
+            if "sessions" in s and "seen" in s:
+                return s, False
             if "acked" in s and "seen" in s:
-                return s
-            # migrate old format {threads:{label:id}, notifs:[ids]}
-            migrated = {"acked": {}, "seen": {}, "notif_acked": [], "notif_seen": []}
-            for label, cid in s.get("threads", {}).items():
-                migrated["acked"][label] = cid
-                migrated["seen"][label] = {"id": cid}
-            migrated["notif_acked"] = list(s.get("notifs", []))
-            migrated["notif_seen"] = list(s.get("notifs", []))
-            return migrated
+                sess = empty_session()
+                sess["ack_threads"] = dict(s.get("acked", {}))
+                sess["shown_threads"] = dict(s.get("acked", {}))
+                sess["ack_notifs"] = list(s.get("notif_acked", []))
+                sess["shown_notifs"] = list(s.get("notif_acked", []))
+                return (
+                    {
+                        "seen": s.get("seen", {}),
+                        "notif_seen": list(s.get("notif_seen", [])),
+                        "notif_map": dict(s.get("notif_map", {})),
+                        "last_fetch": 0,
+                        "sessions": {sid: sess},
+                    },
+                    True,
+                )
         except Exception:
             pass
-    return {"acked": {}, "seen": {}, "notif_acked": [], "notif_seen": []}
+    return (
+        {"seen": {}, "notif_seen": [], "notif_map": {}, "last_fetch": 0, "sessions": {}},
+        True,
+    )
 
 
 def save_state(state):
@@ -75,77 +115,122 @@ def save_state(state):
     os.replace(tmp, STATE)
 
 
+class LockedState:
+    """Exclusive flock around load/merge/save; fetching happens outside."""
+
+    def __enter__(self):
+        os.makedirs(os.path.dirname(STATE), exist_ok=True)
+        self._fd = open(STATE + ".lock", "a+")
+        fcntl.flock(self._fd, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        fcntl.flock(self._fd, fcntl.LOCK_UN)
+        self._fd.close()
+        return False
+
+
+def fetch_snapshot():
+    seen = {}
+    for label, path in TRACKED:
+        comments = gh_api(path)
+        if comments:
+            c = comments[-1]
+            seen[label] = {
+                "id": c["id"],
+                "author": c["user"]["login"],
+                "created": c["created_at"],
+                "url": c["html_url"],
+                "line": first_line(c.get("body")),
+            }
+    notifs = gh_api("notifications") or []
+    notif_seen = sorted(str(n["id"]) for n in notifs)[-200:]
+    notif_map = {
+        str(n["id"]): f"{n.get('reason')} {n['repository']['full_name']} "
+        f"{n.get('subject', {}).get('type')}: {n.get('subject', {}).get('title')}"
+        for n in notifs
+    }
+    return seen, notif_seen, notif_map
+
+
 def main():
     args = sys.argv[1:]
     force = "--force" in args
     ack = "--ack" in args
-    state = load_state()
-    first_run = not state["seen"] and not state["acked"]
-
+    sid = session_id()
     try:
         interval = int(os.environ.get("GH_WATCH_INTERVAL", "60"))
     except ValueError:
         interval = 60
-    throttled = (
-        not force
-        and not ack
-        and interval > 0
-        and os.path.exists(STATE)
-        and time.time() - os.path.getmtime(STATE) < interval
-    )
 
-    if not throttled and not ack:
-        # fetch fresh snapshot into seen (acked untouched)
-        for label, path in TRACKED:
-            comments = gh_api(path)
-            if comments:
-                c = comments[-1]
-                state["seen"][label] = {
-                    "id": c["id"],
-                    "author": c["user"]["login"],
-                    "created": c["created_at"],
-                    "url": c["html_url"],
-                    "line": first_line(c.get("body")),
-                }
-        notifs = gh_api("notifications") or []
-        seen_notifs = {str(n["id"]): n for n in notifs}
-        state["notif_seen"] = sorted(seen_notifs.keys())[-200:]
-        state["_notif_map"] = {
-            str(n["id"]): f"{n.get('reason')} {n['repository']['full_name']} {n.get('subject', {}).get('type')}: {n.get('subject', {}).get('title')}"
-            for n in notifs
-        }
-        if first_run:
-            # seed acked = seen so history doesn't flood
-            state["acked"] = {k: v["id"] for k, v in state["seen"].items()}
-            state["notif_acked"] = list(state["notif_seen"])
+    # Phase 1 (locked): load/migrate, decide whether to fetch.
+    with LockedState():
+        state, _migrated = load_state(sid)
+        brand_new = not state["seen"] and not state["sessions"]
+        need_fetch = (
+            not ack
+            and (force or interval == 0 or time.time() - state.get("last_fetch", 0) >= interval)
+        )
+        save_state(state)
 
+    fetched = fetch_snapshot() if need_fetch else None
+
+    # Phase 2 (locked): merge snapshot, compute lines / apply ack, save.
     lines = []
-    if not ack:
-        for label, _path in TRACKED:
-            seen = state["seen"].get(label)
-            if seen and seen.get("id", 0) > state["acked"].get(label, 0):
-                if seen.get("author") == ME:
+    with LockedState():
+        state, _ = load_state(sid)
+        if fetched is not None:
+            fseen, fnotifs, fmap = fetched
+            for label, item in fseen.items():
+                if item["id"] > state["seen"].get(label, {}).get("id", 0):
+                    state["seen"][label] = item
+            state["notif_seen"] = fnotifs
+            merged_map = dict(state.get("notif_map", {}))
+            merged_map.update(fmap)
+            state["notif_map"] = {k: merged_map[k] for k in fnotifs if k in merged_map}
+            state["last_fetch"] = time.time()
+
+        sess = state["sessions"].setdefault(sid, empty_session())
+
+        if ack:
+            sess["ack_threads"] = {k: v["id"] for k, v in state["seen"].items()}
+            sess["shown_threads"] = dict(sess["ack_threads"])
+            sess["ack_notifs"] = list(state["notif_seen"])
+            sess["shown_notifs"] = list(state["notif_seen"])
+        elif brand_new and fetched is not None:
+            # First-ever run: seed this session silently (no history flood).
+            sess["ack_threads"] = {k: v["id"] for k, v in state["seen"].items()}
+            sess["shown_threads"] = dict(sess["ack_threads"])
+            sess["ack_notifs"] = list(state["notif_seen"])
+            sess["shown_notifs"] = list(state["notif_seen"])
+        else:
+            for label, _path in TRACKED:
+                seen = state["seen"].get(label)
+                if not seen:
                     continue
-                tag = ""
-                lines.append(
-                    f"NEW {label} {seen.get('author')} {seen.get('created')}{tag}: {seen.get('line')}\n  {seen.get('url')}"
+                threshold = max(
+                    sess["ack_threads"].get(label, 0),
+                    sess["shown_threads"].get(label, 0),
                 )
-        nmap = state.get("_notif_map", {})
-        for nid in state.get("notif_seen", []):
-            if nid not in state.get("notif_acked", []):
-                lines.append(f"NOTIF {nmap.get(nid, nid)}")
+                if seen.get("id", 0) > threshold:
+                    if seen.get("author") != ME:
+                        lines.append(
+                            f"NEW {label} {seen.get('author')} {seen.get('created')}: "
+                            f"{seen.get('line')}\n  {seen.get('url')}"
+                        )
+                    sess["shown_threads"][label] = seen["id"]
+            shown_notifs = set(sess["shown_notifs"])
+            live_notifs = set(state["notif_seen"])
+            for nid in state["notif_seen"]:
+                if nid not in sess["ack_notifs"] and nid not in shown_notifs:
+                    lines.append(f"NOTIF {state['notif_map'].get(nid, nid)}")
+                    shown_notifs.add(nid)
+            sess["shown_notifs"] = sorted(shown_notifs & live_notifs)
+            sess["ack_notifs"] = [n for n in sess["ack_notifs"] if n in live_notifs]
 
-    if ack:
-        state["acked"] = {k: v["id"] for k, v in state["seen"].items()}
-        state["notif_acked"] = list(state["notif_seen"])
+        save_state(state)
 
-    state.pop("_notif_map", None) if not ack else None
-    # keep notif_map for throttled reprints, drop it only after ack
-    if ack:
-        state["notif_map"] = {}
-    save_state(state)
-
-    if lines and not first_run:
+    if lines:
         print("\n".join(lines))
     return 0
 
