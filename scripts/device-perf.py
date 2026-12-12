@@ -470,10 +470,11 @@ def step_detail_drag_updown_fast(d):
 
 
 def step_sheet_open(d):
+    # Cold hook launch as the recorded transition (blind pill taps kept
+    # missing depending on chrome visibility state).
     d.idle()
     d.mark("gesture_start")
-    d.open_sheet()
-    time.sleep(1.0)
+    d.launch(open_index=0, sheet=True)
     d.mark("gesture_end")
 
 
@@ -519,10 +520,10 @@ def step_detail_dismiss_complete(d):
 
 
 def step_settings_open(d):
+    # Cold hook launch as the recorded transition (see sheet_open).
     d.idle()
     d.mark("gesture_start")
-    d.tap(d.x(0.94), d.y(0.965))
-    time.sleep(2.0)
+    d.launch(settings=True)
     d.mark("gesture_end")
 
 
