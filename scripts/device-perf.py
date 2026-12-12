@@ -624,16 +624,21 @@ def freeform(serial, args):
     # Segmented recording: Perfetto's ring buffer caps ~32 MiB, so a
     # single long recording overwrites its own start (45s+ at these
     # categories). Record in <=30s chunks and merge submits after.
-    chunks = []
+    traces = []
     remaining = args.seconds
     idx = 0
     while remaining > 0:
         dur = min(30, remaining)
-        chunks.append(record(serial, dur, f"freeform{idx}"))
+        device_path = record(serial, dur, f"freeform{idx}")
         if idx == 0:
             year = int(adb(serial, "shell", "date +%Y")[0].strip())
             print(f"GO: freeform recording for {args.seconds}s — act freely now.", flush=True)
         time.sleep(dur + 0.5)
+        # Pull BEFORE launching the next chunk: starting a new perfetto
+        # session while the previous one is still finalizing aborts its
+        # file write (zero-submit traces, observed 2026-12-13).
+        wait_trace_stable(serial, device_path)
+        traces.append(pull(serial, device_path, args.keep_traces, f"freeform{idx}"))
         remaining -= dur
         idx += 1
     mono1, wall1, _ = clock_pair()
@@ -643,10 +648,6 @@ def freeform(serial, args):
     except Exception:
         logcat.kill()
     log_f.close()
-    traces = []
-    for i, device_path in enumerate(chunks):
-        wait_trace_stable(serial, device_path)
-        traces.append(pull(serial, device_path, args.keep_traces, f"freeform{i}"))
 
     # wall->monotonic offset, interpolated between the bracketing pairs.
     def wall_to_mono(wall_ms):
