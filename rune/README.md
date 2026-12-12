@@ -110,12 +110,12 @@ defaults apps to 60 Hz if neither vote lands. Debug intent extras: `fixtures`, `
 
 ## Status
 
-- Rework stages 0–7 implemented; 176 tests pass on `53432e1`. Every app source file is under
+- Rework stages 0–7 implemented; 441 tests pass on `e2efa0e` (+9 leaf-pasteboard, +4 leaf-ui). Every app source file is under
   the ~600 non-test-line target.
 - Desktop: model/search/paging, virtualized waterfall + justified grid, AVIF thumbnails, animated
   media in detail, pager/zoom/media tiers, facts sheet, settings/credentials/cache, mpv software
   video, frame-time HUD.
-- Android: shared shell + Kotlin host; release APK 30.2 MB on the `53432e1` build
+- Android: shared shell + Kotlin host; release APK ~31 MB on the `e2efa0e` build
   (the fixture clip is an asset). Phone smoke: grid loads from app-private storage, swipes pan
   the grid, the search capsule and detail chrome sit inside the system insets, and detail
   opens/closes from the grid. Video opens from `ImageReader` → AHB → `NativeSurface`, so the
@@ -158,7 +158,7 @@ defaults apps to 60 Hz if neither vote lands. Debug intent extras: `fixtures`, `
 - HUD reports `update_ms + encode_ms`, refresh and skipped frames, not scanout latency. It has no
   Android samples: Rune's Android host still does not wire `App::on_frame_encoded`. Use
   `LEAFBOORU_FRAME_LOG=1` (or `RUNE_COMMIT_BUDGET_MS=8`) on Android.
-- Android uses `53432e1` with default `Linear` (~119 fps). Reverting to `c12eb7d0e` needs
+- Android uses `e2efa0e` with default `Linear` (fixture poll-cadence ~119 Hz; real-content presents are repaint-bound — 46–90 Hz by overlay state, see AGENTS.md phone backlog). Reverting to `c12eb7d0e` needs
   `ImageFilter::Nearest` on grid tiles (~80.6 fps vs 58.7 with Linear). The grid draws under both
   system bars (`safe_top` joins `spec.top_inset`, `safe_bottom` joins `content_height`); tile
   hover is desktop-only; detail paging/zoom use the 2-D 100 ms tracker and prefetch neighbour

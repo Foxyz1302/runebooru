@@ -50,8 +50,7 @@ Source-only repo for now; no releases yet.
   (`PerfPanel`, `rune.perf.v1` export) and OTLP slow-interaction traces —
   this app uses only its own HUD. Missing: Android delivery of the frame
   hooks (phone HUD still polls intervals), a Chrome Trace/Perfetto export,
-  pipeline/layer build events (builds hide inside `Encode`, upstream
-  #6123), GPU time. The residual ramp is still perceptible; hypotheses
+  pipeline/layer build events (plain isolation builds were fixed upstream in #4480/#4672, already in pin and #6123 closed on that basis; effect-format first-use builds remain the residual), GPU time (timestamp ring landed #6363 but desktop-host delivery only; Android still absent — #6176). The residual ramp is still perceptible; hypotheses
   ranked in the profiler investigation (sync pipeline builds, PaintKeep
   cold misses — #5972 in the current pin, device DVFS).
 
@@ -118,7 +117,8 @@ Source-only repo for now; no releases yet.
   `~/.cache/runebooru/gh-watch.json`. It throttles itself to one real check
   per 60 s (`GH_WATCH_INTERVAL=0` disables, `--force` bypasses) and prints
   only NEW items — unread notifications + new comments on tracked threads
-  **#6176** profiler, **#6123** pipeline builds, **PR #2360** corners —
+  **#6176** profiler, **PR #2360** corners, **#6395** frost (closed),
+  **#6409** PaintKeep scroll —
   silent otherwise. The upstream bot replies in minutes and marks decision
   asks `needs_decision` — surface those the same session. Manual fallback:
   `gh api notifications` and `gh issue view <n> --repo anomalyco/rune`.
@@ -379,7 +379,11 @@ Source-only repo for now; no releases yet.
   pump. The Android host only polls when the app asks: while a loading spinner
   is visible or an animated image is shown, poll ends with
   `tx.wake_after(Duration::ZERO)` (vsync-paced); otherwise the app sleeps.
-- Grid tiles are square (radius 0, card fill behind the image). The tile focus ring
+- Grid tiles are rounded by default (`TILE_RADIUS` 10 pt, card radius + `clip_rounded` on
+  the image; Settings `rounded tiles` off = radius 0 with no clip record) with the card
+  fill behind the image, and tile overlays (info chip, tag pills, duration chip) are on by
+  default too (`tile_overlays` setting; device-measured ≈ half the grid-scroll frame cost —
+  overlays off took scroll from 46 Hz to 90 Hz @3col; see backlog). The tile focus ring
   paints only after keyboard navigation (`keyboard_focus` cell): pointer
   opens and background taps clear it, so touch users never see a stale
   outline on the last-opened tile. The search capsule insets wider than the
@@ -631,46 +635,8 @@ Source-only repo for now; no releases yet.
   and rejected as a bigger diff for a look nobody asked for). It exists
   because the Adreno cost is unmeasured and may be tanking phone fps
   alongside the other heavy features; the backlog measurement below is
-  unchanged. Desktop no-blur diagnosis (2026-12-11, owner screenshot sharp
-  tiles through the capsule, build eb95f5d; headless and phone blur):
-  headless GPU-offscreen on the same machine/driver measures blur working
-  (scrolled fixture snap σ16 gradient 0.17–0.19 vs σ0 2.6–3.2 in the
-  capsule bands, tiles outside bit-identical), and an unmapped-wl_surface
-  caps probe on the owner's NVIDIA 580 Wayland surface reports
-  `supportedUsageFlags=0x9f` (TRANSFER_SRC included) +
-  PREMULTIPLIED — so "transparent swapchain caps lack COPY_SRC" is refuted
-  for this machine (Rune requests caps∩COPY_SRC eagerly off Metal and
-  wgpu-hal applies it verbatim). App structure is also verified correct
-  post-restructure (capsule fill+blur on the same `topbar-capsule` element,
-  tree σ16). Remaining real-window-only branches, undiscriminated without
-  a real-window run: the damage-armed retained path (borrowed pass +
-  cached pyramid epoch; headless never arms), permanent CpuPainter
-  fallback when transparent-window GPU startup fails (no Vulkan retry,
-  blur degraded), and GL/XWayland adapter fallback. Upstream issue drafted
-  (unfiled) in the frost-diag handoff; owner re-check: steady capsule over
-  busy tiles with the toggle on — visibly melted or still sharp (if still
-  sharp, capture stderr with `RUNE_GPU_LOG=1`). Follow-up investigation
-  (2026-12-11, frost-workaround branch): no clean supported app-side
-  force-whole knob exists — `RUNE_WHOLE_FRAMES=1` is Rune-internal
-  (`pub(crate)`, diagnostic intent, `OnceLock` env read), and
-  `Tx::release_damage_copy` is a documented reclaim applied after the
-  frame (`shell` post-redraw) that primes exactly one whole-direct frame
-  before allocate-whole then partials resume, so holding whole would
-  need a ≤2-frame re-queue that poll cadence cannot guarantee during
-  Rune-driven scroll/animation. Discriminators shipped instead: a
-  CPU-settled window logs `frosted glass degraded to fill-only` once
-  (`Cx::renderer_kind`/`render_tier` in `view`), and
-  `LEAFBOORU_FRAME_LOG=1` logs presented-damage transitions
-  (`rects:N` vs `whole:<reason>`, from `FrameDamage` in
-  `App::on_frame_drawn`). Owner re-check: launch with
-  `RUNE_GPU_LOG=1 LEAFBOORU_FRAME_LOG=1`, scroll the capsule over busy
-  tiles, send the stderr lines (`rune: GPU …`, `a surface draws with …`,
-  app `presented damage …`) plus melted-or-sharp.
-  `RUNE_CPU_FIRST=off` discriminates branch 2 without a rebuild: on a
-  transparent window it only removes the silent Linux CPU fallback
-  (startup error instead of a degraded window), so an error confirms
-  that branch and unchanged fill-only refutes it.
-<- Desktop corners: transparent window on desktop only
+  unchanged. Desktop blur degradation RESOLVED upstream (#6395/#6407, pin `e2efa0e`, device-verified 2026-12-11): owner discriminators ruled out CpuPainter fallback (`RUNE_CPU_FIRST=off` opens on Vulkan) and the damage-armed borrowed pass (`RUNE_WHOLE_FRAMES=1` still fill-only); upstream `RUNE_GPU_LOG` logging printed nothing because the composite *succeeded* with a black erase mask. Root causes fixed in #6407: `resend_uploads` did not reset `BackdropBlur::white_uploaded` (a lost staged 1x1 white-mask upload stayed transparent-black permanently — erase pass no-ops on transparent targets only, exactly the steady-state sharp-through-capsule symptom), and pool reuse/`prepare_backdrop_blur` did not heal missing `first` binds (`encode_batch` silently skipped). Verified on the real window via inspect-socket capture: capsule interior gradient 1.25 vs 12.1 outside (~90% reduction). #6395 closed by #6407; confirmation comment posted with device numbers. Our app-side diagnostics remain (CPU-settled log line + `LEAFBOORU_FRAME_LOG` presented-damage transitions) and are now largely redundant with upstream `RUNE_GPU_LOG` branch logging.
+- Desktop corners: transparent window on desktop only
   (`App::transparent(!cfg!(target_os = "android"))` in `app.rs`; Android
   stays opaque), outermost `app-root` fill alpha-0 (`app_root_fill`),
   inner roots paint `theme.bg` inside the rounded clip
@@ -689,7 +655,7 @@ Source-only repo for now; no releases yet.
 - Caption controls contrast: Rune draws the own-frame caption glyphs itself
   (transparent fill, OS-scheme polarity) over app content, so white glyphs
   vanished over bright posts. `view::controls::caption_backdrop` paints a
-<  dark pill behind them: always on the grid; in detail only while the
+  dark pill behind them: always on the grid; in detail only while the
   unified chrome is shown (it rides the shared chrome opacity transition,
   fading out with the rest for a true clean view; the Rune-drawn glyphs
   themselves remain regardless and go faint over bright content).
@@ -994,6 +960,10 @@ Pending on-device checks, accumulated 2026-12-11:
   alike, the golden 118 Hz was the poll-cadence artifact above and
   the remaining work is the pre-existing sheet/settings-class GPU
   re-encode suspect (Perfetto capture decides), not a regression.
+  Owner A/B closed it (2026-12-11): narrower widths read 58 Hz @3col /
+  71 Hz @2col and overlays-off reads 90 Hz at both — decode-target size
+  and appearance state are NOT the lever; overlay draw cost is (~half
+  the frame), the remainder is the repaint class above.
 - **PaintKeep steady-scroll audit (2026-12-11, branch `rect-decode`)**:
   the rect-width decode follow-up was measured and **abandoned** —
   phone-geometry frame stages with decode at presented width vs at
@@ -1169,8 +1139,10 @@ Pending on-device checks, accumulated 2026-12-11:
   settings 45 Hz) — if steps 2–4 show nothing, the sheet/settings
   re-encode suspect is next and needs the Perfetto capture above, not
   another toggle.
-- **Overlay/rounding isolation experiment (2026-12-11, branch
-  `exp-overlay-rounding`, unmerged pending owner A/B)**: two suspected
+- **Overlay/rounding isolation experiment (2026-12-11, merged `0380f26`; owner device A/B done 2026-12-11: overlays OFF = 90 Hz at 3 and
+  2 columns, ON = 46 Hz @3col / 62 Hz @2col — overlays ≈ half the frame cost, rounding
+  minor. Cheap-overlay caching (`El::cache` per tile overlay) experiment running on
+  `exp-cheap-overlays`, pending owner A/B)**: two suspected
   per-frame grid draw costs split into Settings toggles, both default ON
   (current behaviour): `tile overlays` (`tile_overlays`) and
   `rounded tiles` (`rounded_tiles`), persisted in core `StoredSettings`.

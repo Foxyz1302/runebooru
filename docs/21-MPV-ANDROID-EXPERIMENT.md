@@ -830,7 +830,7 @@ deliberately not copied; double-tap-thirds seek is implemented instead
 
 ### 10.6 Android video state (2026-12-10)
 
-- **Current (pin `fdfcc0b`, #5594 layer reuse on top of `53432e1`):** Kotlin creates an `ImageReader` (RGBX_8888, 6
+- **Current (pin `e2efa0e`, #6407 backdrop_blur fix on top of `6c7ae557d`/`2d495d64d`/`fdfcc0b`):** Kotlin creates an `ImageReader` (RGBX_8888, 6
   buffers, `GPU_SAMPLED_IMAGE|GPU_COLOR_OUTPUT`) at the contained media size and
   passes its Surface to mpv as `wid` (`hwdec=mediacodec`, `vo=gpu`,
   `gpu-context=android`, bilinear scaling). Each `Image`/AHB/sync fence goes
@@ -881,3 +881,7 @@ deliberately not copied; double-tap-thirds seek is implemented instead
   invalidation; measured enter frames return to the ~8 ms idle baseline
   after the first few decode frames. Dismiss drags trim neighbour/clip
   paints (ambient stays mounted).
+
+- **Frosted glass (#6395/#6407, 2026-12-11):** `backdrop_blur` was fill-only on real transparent Vulkan/Wayland windows while headless and opaque Android blurred correctly. Root causes fixed upstream in #6407: `resend_uploads` did not reset the `BackdropBlur::white_uploaded` latch (a lost staged 1x1 white erase-mask upload stayed transparent-black permanently — erase pass no-ops on transparent targets only), and pool reuse/`prepare_backdrop_blur` did not heal missing `first` binds (`encode_batch` silently skipped). Owner discriminators refuted the CpuPainter-fallback (`RUNE_CPU_FIRST=off` opens on Vulkan) and damage-armed (`RUNE_WHOLE_FRAMES=1` still fill-only) branches; upstream now logs every degradation branch under `RUNE_GPU_LOG`. Device-verified: windowed socket capture capsule-interior gradient 1.25 vs 12.1 outside. Shipped surfaces: capsule/chips σ16 + vibrancy (saturate 0.75, brightness 0.9), video bar σ16, sheet σ20; scrims/settings plain; Settings toggle (σ→0).
+- **Scroll repaint (#6409, 2026-12-11):** steady grid/sheet/settings scroll is GPU-bound on device (Perfetto: GPU max OPP 100% during grid fling, presents ~53 fps median 18.8 ms, main+present threads ~22%/18% busy; detail swipe ~106 fps). Desktop counts show every offset-change frame repaints essentially the whole tile scene (paint hits ~3–6 vs ~380 stationary): Rune's scroll-shift PaintKeep reuse is built around `virtual_rows` rebasing and does not engage for absolute `VirtualItems` tiles in a generic `.scroll()` viewport (pose is in the keep key; transform-translate prototypes measured no better). Question filed as #6409. Device bisect additionally attributes ~half the grid frame cost to tile overlays (text pills/badges): overlays off measures 90 Hz at both 2 and 3 columns vs 46/62 Hz on. Cheap-overlay caching experiment pending device A/B.
+- **Video ambience (2026-12-11):** GPU clone-blur — the sharp video element is drawn a second time scaled 1.45x about its centre with `El::blur` (56 device px) at 0.85 opacity behind it, gated to settled detail pages; desktop default on, Android default off (platform-split serde default in core config) because the blur pyramid stacks on the GPU-bound 4K60 path and is unmeasured there. The earlier sampled-texture path (10 fps CPU samples + cross-blend) was measured against the clone and deleted; poster ambient and pager crossfade unchanged.

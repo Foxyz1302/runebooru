@@ -18,7 +18,14 @@ full-height portrait rendering stays capped at 1080p (see `AGENTS.md`).
 Detail uses unified tap-to-hide chrome (debounced so double-taps don't flicker
 it; video double-tap thirds seek ±10 s / toggle playback) with Lucide icon
 controls, a fullscreen orientation toggle, immersive system UI, and an
-optional in-app perf HUD (frame graph + video stats).
+optional in-app perf HUD (frame graph + video stats). Chrome, the search
+capsule, the video control bar and the tags sheet are frosted glass
+(backdrop blur, toggleable), videos get a GPU clone-blur ambience glow
+(behind the toggle, desktop-default-on), searches push/pop on a navigation
+stack (a tag tap pushes; back restores the previous search and its origin
+post), and desktop has full keyboard shortcuts plus a Ctrl+C copy menu
+(image/video/link/frame with exact payload sizes, via the reusable
+`leaf-pasteboard`/`leaf-ui` crates).
 
 ## Screenshots
 
@@ -50,8 +57,8 @@ Android (arm64 APK; needs the Android SDK/NDK, kotlinc, and an arm64
 
 ```sh
 git -C ~/sources/rune fetch origin dev
-git -C ~/sources/rune worktree add --detach /tmp/rune-fdfcc0b fdfcc0b21db9a108533f60e89ed9603e8d095084
-RUNE_SRC=/tmp/rune-fdfcc0b MPV_LIBRARY_DIR=/path/to/dir-with-libmpv \
+git -C ~/sources/rune worktree add --detach /tmp/rune-e2efa0e e2efa0e025397f16cf7472035d9aff8519a680c2
+RUNE_SRC=/tmp/rune-e2efa0e MPV_LIBRARY_DIR=/path/to/dir-with-libmpv \
   bash rune/android/build.sh --build-only --release --abi arm64-v8a
 # APK: rune/android/build/arm64-v8a/rune-leafbooru-arm64-v8a.apk
 ```
@@ -65,6 +72,8 @@ RUNE_SRC=/tmp/rune-fdfcc0b MPV_LIBRARY_DIR=/path/to/dir-with-libmpv \
 ```
 core/                 models, sources, cache, fixtures, layout (UI-agnostic)
 rune/app/             the Rune app: state, views, detail pager/zoom/video
+rune/leaf-pasteboard/ reusable clipboard copies with honest byte sizes
+rune/leaf-ui/         reusable toast state + pill (shared by future apps)
 rune/video-android/   JNI ImageReader/AHB bridge for Android video
 rune/android/         Gradle-free Kotlin host + packaging (build.sh)
 vendor/mpv-engine/    mpv wrapper used by both desktop and Android video
