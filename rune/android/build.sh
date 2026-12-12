@@ -22,7 +22,7 @@ REPO="$(cd "$ROOT/.." && pwd)"            # repository root
 # Fallback 6c7ae557d; 2d495d64d older; c12eb7d0e is merged #4879 (re-add
 # ImageFilter::Nearest if reverting that far).
 # `RUNE_SRC` must be a checkout at this rev, not the old ~/sources/rune default.
-PIN="e2efa0e025397f16cf7472035d9aff8519a680c2"
+PIN="7349c613d0d91a24bb3de219e24a9b0b8734fb36"
 RUNE_SRC="${RUNE_SRC:-$HOME/sources/rune}"
 MANIFEST="$HERE/AndroidManifest.xml"
 
@@ -144,7 +144,7 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/home/foxyz/opencode-probe-target/r
 
 echo "Building rune-leafbooru ($TARGET, $PROFILE)..."
 MPV_LIBRARY_DIR="$MPV_LIBRARY_DIR" \
-  cargo build --manifest-path "$ROOT/Cargo.toml" --target "$TARGET" -p rune-leafbooru "${CARGO_PROFILE_ARGS[@]}" -j 6
+  cargo build --manifest-path "$ROOT/Cargo.toml" --target "$TARGET" -p rune-leafbooru "${CARGO_PROFILE_ARGS[@]}" -j 3
 
 SO_PATH="$CARGO_TARGET_DIR/$TARGET/$PROFILE/librune_leafbooru.so"
 [ -f "$SO_PATH" ] || { echo "expected library not found: $SO_PATH" >&2; exit 1; }

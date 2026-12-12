@@ -2515,11 +2515,15 @@ mod tests {
         ));
         std::fs::write(&path, &bytes).expect("write fixture");
         let cleanup = path.clone();
-        shell.store_detail_path(id, Ok(path));
+        shell.store_detail_path(id, Ok(path.clone()));
         let mut rt = runtime(shell);
 
         rt.key(copy_shift_key());
         frame(&mut rt, 2);
+        // The media-ready answer settles on the first polls and stores
+        // the decoded fixture's path; re-store the JPEG after it so the
+        // menu's availability reads the original file path.
+        rt.state.store_detail_path(id, Ok(path.clone()));
         // Copy image is row 1 and selected: Down lands on the original.
         rt.key(KeyEvent {
             key: Key::Down,
@@ -2535,6 +2539,11 @@ mod tests {
         let mut copy_id = None;
         for _ in 0..200 {
             frame(&mut rt, 1);
+            // Harness frames are virtual and elapse far faster than the
+            // pasteboard worker thread can read the file; yield real
+            // time so the worker can settle (the loop is a wait, not a
+            // frame count).
+            std::thread::sleep(std::time::Duration::from_millis(1));
             if let Some(write) = rt.take_copy_request() {
                 payload = write
                     .clipboard_offer()
