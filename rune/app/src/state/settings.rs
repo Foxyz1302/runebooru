@@ -258,6 +258,26 @@ impl Shell {
         self.update_settings(|settings| settings.frosted_glass = enabled);
     }
 
+    /// Whether the detail page draws its blurred ambient backdrop behind
+    /// the media (default on; off is the plain theme background and also
+    /// stops the ambient cross-blend maintenance during pager drags).
+    pub(crate) fn detail_background(&self) -> bool {
+        self.model()
+            .map(|model| {
+                model
+                    .settings
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .detail_background
+            })
+            .unwrap_or(true)
+    }
+
+    pub(crate) fn toggle_detail_background(&mut self) {
+        let enabled = !self.detail_background();
+        self.update_settings(|settings| settings.detail_background = enabled);
+    }
+
     /// Whether animated-classified band tiles decode motion-capable and
     /// advance at rest (default on; off is the first-frame still decode).
     pub(crate) fn animate_thumbs(&self) -> bool {

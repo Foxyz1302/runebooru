@@ -108,6 +108,11 @@ pub struct StoredSettings {
     /// square tiles at radius 0 with no rounded clip. Old files keep the
     /// default (`true`) through the container serde default.
     pub rounded_tiles: bool,
+    /// Detail: draw the blurred ambient backdrop behind the media (and
+    /// maintain its cross-blend texture during pager drags). Off draws
+    /// the plain theme background. Old files keep the default (`true`)
+    /// through the container serde default.
+    pub detail_background: bool,
     /// Posts requested per search page (the Flutter `postsPerPage`): the UI
     /// only writes a `PAGE_SIZE_OPTIONS` value, but the file stores whatever
     /// it is given and shells normalize at the point of use. Old files
@@ -160,6 +165,7 @@ impl Default for StoredSettings {
             prefetch_thumbs: true,
             tile_overlays: true,
             rounded_tiles: true,
+            detail_background: true,
             page_size: PAGE_SIZE,
         }
     }
@@ -636,6 +642,18 @@ mod tests {
             serde_json::from_str(r#"{"tile_overlays": false, "rounded_tiles": false}"#).unwrap();
         assert!(!written.tile_overlays);
         assert!(!written.rounded_tiles);
+    }
+
+    #[test]
+    fn detail_background_defaults_on_and_round_trips() {
+        assert!(StoredSettings::default().detail_background);
+        let mut settings = StoredSettings::default();
+        settings.detail_background = false;
+        let written = serde_json::to_string(&settings).unwrap();
+        let loaded: StoredSettings = serde_json::from_str(&written).unwrap();
+        assert!(!loaded.detail_background);
+        let loaded: StoredSettings = serde_json::from_str(r#"{}"#).unwrap();
+        assert!(loaded.detail_background);
     }
 
     #[test]

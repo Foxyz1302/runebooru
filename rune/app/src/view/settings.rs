@@ -442,6 +442,13 @@ pub(crate) fn settings_panel(
             theme,
             |s| s.toggle_frosted_glass(),
         ))
+        .child(toggle(
+            "detail-background-toggle",
+            "detail background",
+            settings.detail_background,
+            theme,
+            |s| s.toggle_detail_background(),
+        ))
         .child(slider_row(
             "neighbor preload",
             format!("{} posts", settings.preload_neighbors),

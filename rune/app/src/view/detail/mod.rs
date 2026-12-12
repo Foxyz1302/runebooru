@@ -44,7 +44,7 @@ pub(crate) fn detail_view(shell: &Shell, cx: &mut Cx<Shell>, theme: &tok::Theme)
         != crate::detail::dismiss::DismissPhase::Idle
         && shell.detail.dismiss.offset().abs() > 0.5;
     let mut media = col().key("detail-media-layer").w_full().h_full();
-    if let Some(ambient) = detail_ambient(shell) {
+    if let Some(ambient) = detail_ambient(shell, [top, right, bottom, left]) {
         media = media.child(ambient);
     }
     if let Some(model) = shell.model() {
@@ -65,7 +65,12 @@ pub(crate) fn detail_view(shell: &Shell, cx: &mut Cx<Shell>, theme: &tok::Theme)
                 .w(shell.detail.width.max(1.0))
                 .h_full()
                 .center();
-            if !dismissing {
+            if shell.detail.zoom.scale() > 1.001 {
+                // Zoomed: hard-crop at the page boundary. The soft clip
+                // let zoomed neighbour bounds bleed a sliver into the
+                // current page.
+                slot_el = slot_el.clip_rounded(0.0);
+            } else if !dismissing {
                 slot_el = slot_el.clip_soft(0.0);
             }
             if slot.index == shell.detail.index {
