@@ -26,6 +26,9 @@
 //!   does not auto-page to reach `n`.
 //! - `--settings` — open the settings panel on launch.
 //! - `--sheet` — with `--open`, also open the tags sheet on landing.
+//! - `--source <id>` — run this source for this launch (`sankaku`,
+//!   `gelbooru`, `fixture`); in-memory only at model construction,
+//!   like `--fixtures` (the settings saver may still persist it).
 //!
 //! The same intents are available to the Android host as environment
 //! variables (`LEAFBOORU_OPEN`, `LEAFBOORU_SEARCH`, `LEAFBOORU_SETTINGS`,
@@ -51,6 +54,7 @@ pub struct StartupIntent {
     pub open: Option<usize>,
     pub settings: bool,
     pub sheet: bool,
+    pub source: Option<String>,
 }
 
 /// The part of a [`StartupIntent`] the shell still owes after construction:
@@ -123,7 +127,18 @@ fn intent_from_env() -> StartupIntent {
     }
     intent.settings = flag("LEAFBOORU_SETTINGS");
     intent.sheet = flag("LEAFBOORU_OPEN_SHEET");
+    if let Ok(v) = std::env::var("LEAFBOORU_SOURCE") {
+        if !v.is_empty() {
+            intent.source = Some(v);
+        }
+    }
     intent
+}
+
+/// Session source override (`--source` / `LEAFBOORU_SOURCE`), consumed
+/// at model construction like `--fixtures`.
+pub(crate) fn source_override() -> Option<String> {
+    startup_intent().source
 }
 
 pub(crate) fn fixtures_requested() -> bool {
@@ -176,6 +191,9 @@ pub fn parse_args(argv: &[String]) -> Result<StartupIntent, String> {
                     return Err("--sheet takes no value".to_owned());
                 }
                 intent.sheet = true;
+            }
+            "--source" => {
+                intent.source = Some(take_value(argv, &mut i, inline, "--source")?);
             }
             _ => {}
         }

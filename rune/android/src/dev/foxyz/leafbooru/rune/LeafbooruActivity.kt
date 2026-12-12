@@ -247,6 +247,7 @@ class LeafbooruActivity : RuneActivity() {
         // Startup-intent hooks (parity with desktop --open/--search/
         // --settings/--sheet/--profile-dir; see util/cli.rs).
         setInt("open", "LEAFBOORU_OPEN")
+        setString("source", "LEAFBOORU_SOURCE")
         setString("search", "LEAFBOORU_SEARCH")
         setFlag("settings", "LEAFBOORU_SETTINGS")
         setFlag("sheet", "LEAFBOORU_OPEN_SHEET")

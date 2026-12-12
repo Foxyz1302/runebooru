@@ -100,7 +100,17 @@ class Driver:
     def key(self, code):
         self.shell("input", "keyevent", str(code))
 
-    def launch(self, fixtures=True, open_index=None, sheet=False, settings=False, state_log=False):
+    def launch(self, fixtures=None, open_index=None, sheet=False, settings=False, state_log=False, source=None, search=None):
+        if fixtures is None:
+            fixtures = getattr(self, "fixtures", True)
+        # Real launches always carry a safe-rating search (content
+        # safety for screenshots/traces): rating:s on Sankaku,
+        # rating:g on Gelbooru.
+        if not fixtures:
+            if source is None:
+                source = "sankaku"
+            if search is None:
+                search = "rating:g" if source == "gelbooru" else "rating:s"
         self.shell("input", "keyevent", "224")  # WAKEUP
         self.shell("am", "force-stop", PKG)
         args = ["am", "start", "-n", ACT]
@@ -114,6 +124,10 @@ class Driver:
             args += ["--ez", "settings", "true"]
         if state_log:
             args += ["--ez", "state_log", "true"]
+        if source:
+            args += ["--es", "source", source]
+        if search:
+            args += ["--es", "search", search]
         self.shell(*args)
         time.sleep(4)
 
@@ -532,11 +546,21 @@ def launch_open0(d):
 
 
 def launch_open0_sheet(d):
-    d.launch(open_index=0, sheet=True)
+    if getattr(d, "fixtures", True):
+        d.launch(open_index=0, sheet=True)
+        return
+    # Real profile: hunt for a scrollable (tag-rich) post via hook
+    # launches, verified by settled-frame region diff.
+    for idx in range(4):
+        d.launch(open_index=idx, sheet=True)
+        if d.sheet_is_scrollable():
+            print(f"  sheet post index={idx} scrollable", flush=True)
+            return
+        print(f"  sheet post index={idx} not scrollable, next", flush=True)
 
 
 def launch_open0_sheet_scrolled(d):
-    d.launch(open_index=0, sheet=True)
+    launch_open0_sheet(d)
     d.sheet_fling_up()
     time.sleep(1.2)
 
@@ -725,6 +749,7 @@ def main():
     ap.add_argument("--freeform", action="store_true", help="record trace+state log while the user acts freely")
     ap.add_argument("--seconds", type=int, default=60, help="freeform recording window seconds")
     ap.add_argument("--fixtures", action="store_true", help="freeform in fixture mode (default: real profile)")
+    ap.add_argument("--real", action="store_true", help="scripted suite on the real profile instead of fixtures")
     args = ap.parse_args()
 
     serial = pick_serial(args.serial)
@@ -756,6 +781,7 @@ def main():
     for name, dur_s, setup, run_fn in steps:
         print(f"=== {name} ===", flush=True)
         d = Driver(serial, args.idle)
+        d.fixtures = not args.real
         if setup:
             setup(d)
         d.marks = {}
