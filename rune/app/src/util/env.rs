@@ -70,6 +70,24 @@ pub(crate) fn frame_log() -> bool {
     *FRAME_LOG.get_or_init(|| flag("LEAFBOORU_FRAME_LOG"))
 }
 
+/// Tri-state bool env override for test launches (`0`/`false` -> off,
+/// `1`/`true` -> on, anything else/unset -> None = persisted setting).
+fn bool_override(name: &str) -> Option<bool> {
+    match std::env::var(name).as_deref() {
+        Ok("1") | Ok("true") => Some(true),
+        Ok("0") | Ok("false") => Some(false),
+        _ => None,
+    }
+}
+
+pub(crate) fn frosted_glass_override() -> Option<bool> {
+    bool_override("LEAFBOORU_FROSTED_GLASS")
+}
+
+pub(crate) fn detail_background_override() -> Option<bool> {
+    bool_override("LEAFBOORU_DETAIL_BACKGROUND")
+}
+
 pub(crate) fn state_log() -> bool {
     *STATE_LOG.get_or_init(|| flag("LEAFBOORU_STATE_LOG"))
 }

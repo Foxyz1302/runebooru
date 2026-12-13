@@ -324,6 +324,7 @@ mod tests {
             open: Some(3),
             settings: true,
             sheet: true,
+            source: None,
         };
         assert_eq!(
             PendingIntent::from(&intent),

@@ -125,7 +125,8 @@ pub(crate) fn hud_video_width(window_width: f32, safe: [f32; 4]) -> f32 {
 
 /// Debug HUD overlay (graph + frame/thumb/video lines), shown on both pages
 /// while `settings.perf_hud` is on. Frame samples come from
-/// `on_frame_encoded` on desktop and poll timing on Android.
+/// `on_frame_encoded` on both platforms (CPU cost on desktop, Drawn-commit
+/// intervals on Android).
 pub(crate) fn hud_overlay(
     shell: &Shell,
     theme: &tok::Theme,

@@ -241,7 +241,12 @@ impl Shell {
 
     /// Whether the frosted-glass backdrop blur runs on the capsule, detail
     /// chips, video bar and tags sheet (default on; off is fill-only).
+    /// A test-launch env override (`LEAFBOORU_FROSTED_GLASS`) wins for
+    /// the session without touching the persisted setting.
     pub(crate) fn frosted_glass(&self) -> bool {
+        if let Some(v) = crate::util::env::frosted_glass_override() {
+            return v;
+        }
         self.model()
             .map(|model| {
                 model
@@ -261,7 +266,12 @@ impl Shell {
     /// Whether the detail page draws its blurred ambient backdrop behind
     /// the media (default on; off is the plain theme background and also
     /// stops the ambient cross-blend maintenance during pager drags).
+    /// A test-launch env override (`LEAFBOORU_DETAIL_BACKGROUND`) wins
+    /// for the session without touching the persisted setting.
     pub(crate) fn detail_background(&self) -> bool {
+        if let Some(v) = crate::util::env::detail_background_override() {
+            return v;
+        }
         self.model()
             .map(|model| {
                 model
