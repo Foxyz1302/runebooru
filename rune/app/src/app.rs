@@ -94,22 +94,6 @@ pub fn poll(shell: &mut Shell, now: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     shell.sync_video_cursor(tx);
-    let _perf_hud = shell.model().is_some_and(|model| {
-        model
-            .settings
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .perf_hud
-    });
-    #[cfg(target_os = "android")]
-    if _perf_hud
-        && crate::state::hud::note_poll_frame(&mut shell.ui.frame_stats, now)
-        && crate::state::hud::take_poll_publish(&mut shell.ui.frame_stats, now)
-    {
-        // Throttled publish: committing per sample would keep the host
-        // redrawing at vsync on a static screen.
-        changed = true;
-    }
 
     if let Some(answer) = shell.tasks.search.take() {
         shell.grid.searching = false;
@@ -772,7 +756,15 @@ pub fn app() -> App<Shell> {
             if !hook.enabled() {
                 return;
             }
-            let Some(stats) = hook.observe(frame) else {
+            // Desktop samples CPU cost; Android samples Drawn-commit
+            // intervals from the same report's `at` stamp (the Android host
+            // delivers this hook per drawn frame since the 208e pin). Both
+            // publish on the accumulator's 250 ms cadence via `update_if`.
+            #[cfg(target_os = "android")]
+            let stats = hook.observe_interval(frame);
+            #[cfg(not(target_os = "android"))]
+            let stats = hook.observe(frame);
+            let Some(stats) = stats else {
                 return;
             };
             hook_handle.update_if(move |shell, _| hud::commit(shell, stats));

@@ -365,11 +365,13 @@ Source-only repo for now; no releases yet.
   discriminator for DOUBLE properties, unlike `paused-for-cache` where
   INT64 is rejected): the drop counters are INT64 `frame-drop-count` +
   `decoder-frame-drop-count`, per session. mpv's codec string is verbose (`H.264 / AVC / …`) and is
-  shortened to its first segment. Desktop samples come from
-  `App::on_frame_encoded`; the
-  Android host never fires it, so poll intervals are sampled instead
-  (`state::hud::note_poll_frame` from `poll`, accepting 1-100 ms, publishing
-  throttled to 100 ms). Like GPUI's `on_frame_encoded`, the HUD samples only
+  shortened to its first segment. Samples come from
+  `App::on_frame_encoded` on both platforms (the Android host delivers it
+  per drawn frame at the 208e pin): CPU cost on desktop, intervals between
+  successive `Drawn` commits (`FrameEncoded::at`, accepting 1-100 ms) on
+  Android, publishing on the shared 250 ms cadence. The old Android poll
+  sampler is gone — poll ticks fire for unchanged steps too and aliased
+  into sub-vsync readings. Like GPUI's `on_frame_encoded`, the HUD samples only
   frames the app draws anyway and freezes when idle — it is not a reason to
   pump. The Android host only polls when the app asks: while a loading spinner
   is visible or an animated image is shown, poll ends with
