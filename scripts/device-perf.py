@@ -100,9 +100,13 @@ class Driver:
     def key(self, code):
         self.shell("input", "keyevent", str(code))
 
-    def launch(self, fixtures=None, open_index=None, sheet=False, settings=False, state_log=False, source=None, search=None):
+    def launch(self, fixtures=None, open_index=None, sheet=False, settings=False, state_log=False, source=None, search=None, frost=None, background=None):
         if fixtures is None:
             fixtures = getattr(self, "fixtures", True)
+        if frost is None:
+            frost = getattr(self, "frost_override", None)
+        if background is None:
+            background = getattr(self, "background_override", None)
         # Real launches always carry a safe-rating search (content
         # safety for screenshots/traces): rating:s on Sankaku,
         # rating:g on Gelbooru.
@@ -124,6 +128,10 @@ class Driver:
             args += ["--ez", "settings", "true"]
         if state_log:
             args += ["--ez", "state_log", "true"]
+        if frost is not None:
+            args += ["--ez", "frosted_glass", "true" if frost else "false"]
+        if background is not None:
+            args += ["--ez", "detail_background", "true" if background else "false"]
         if source:
             args += ["--es", "source", source]
         if search:
@@ -606,6 +614,8 @@ def freeform(serial, args):
 
     d = Driver(serial, args.idle)
     d.source_default = args.source
+    d.frost_override = (args.frost == "on") if args.frost else None
+    d.background_override = (args.background == "on") if args.background else None
     d.launch(fixtures=args.fixtures, state_log=True)
     pid_out, _, _ = adb(serial, "shell", "pidof", PKG)
     pid = int(pid_out.split()[0]) if pid_out.split() else None
@@ -761,6 +771,8 @@ def main():
     ap.add_argument("--fixtures", action="store_true", help="freeform in fixture mode (default: real profile)")
     ap.add_argument("--real", action="store_true", help="scripted suite on the real profile instead of fixtures")
     ap.add_argument("--source", default="gelbooru", choices=["gelbooru", "sankaku"], help="real profile source for --real/--freeform (safe-rating search follows)")
+    ap.add_argument("--frost", choices=["on", "off"], default="", help="session frosted-glass override for launches")
+    ap.add_argument("--background", choices=["on", "off"], default="", help="session detail-background override for launches")
     args = ap.parse_args()
 
     serial = pick_serial(args.serial)
@@ -794,6 +806,8 @@ def main():
         d = Driver(serial, args.idle)
         d.fixtures = not args.real
         d.source_default = args.source
+        d.frost_override = (args.frost == "on") if args.frost else None
+        d.background_override = (args.background == "on") if args.background else None
         if setup:
             setup(d)
         d.marks = {}

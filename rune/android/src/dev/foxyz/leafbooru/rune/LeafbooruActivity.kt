@@ -250,6 +250,8 @@ class LeafbooruActivity : RuneActivity() {
         setString("source", "LEAFBOORU_SOURCE")
         setString("search", "LEAFBOORU_SEARCH")
         setFlag("settings", "LEAFBOORU_SETTINGS")
+        setFlag("frosted_glass", "LEAFBOORU_FROSTED_GLASS")
+        setFlag("detail_background", "LEAFBOORU_DETAIL_BACKGROUND")
         setFlag("sheet", "LEAFBOORU_OPEN_SHEET")
         intent.getStringExtra("profile_dir")?.let { raw ->
             val f = File(raw)
