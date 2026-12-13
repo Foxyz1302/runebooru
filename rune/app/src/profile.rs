@@ -13,9 +13,9 @@
 //! The file is opened only when `LEAFBOORU_PROFILE_JSONL` is set (a distinct
 //! name from Rune's `RUNE_FRAME_LOG`: both owners create/truncate their file,
 //! so sharing a path would clobber). With the env unset this collector is
-//! inert. The hooks run on desktop windows, web, and headless runs only —
-//! the Android embed host does not deliver them at the current pin, so on
-//! the phone this writes nothing (the poll-sampled HUD remains the source).
+//! inert. The hooks run on desktop windows, web, headless runs, and the
+//! Android embed host (which delivers them per drawn frame at the current
+//! pin).
 
 use std::io::Write as _;
 use std::sync::Mutex;
