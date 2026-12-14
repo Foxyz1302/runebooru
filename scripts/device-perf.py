@@ -16,7 +16,7 @@ monotonic clock):
   settle  1.2 s after gesture end (spring/settle landing)
 
 Usage:
-  /tmp/opencode/perf-venv/bin/python scripts/device-perf.py [--only a,b]
+  ~/.local/share/runebooru-perf-venv/bin/python scripts/device-perf.py [--only a,b]
       [--idle 3] [--json out.json] [--keep-traces DIR]
 
 Requires: adb device with the app installed, perfetto trace_processor
