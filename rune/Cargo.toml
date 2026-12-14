@@ -22,7 +22,7 @@ publish = false
 # eviction, #4993 outline-free Vulkan glyphs, #4986/#4979/#4971).
 # Fallback 7349c613d; 2d495d64d older; c12eb7d0e is merged #4879 (re-add
 # ImageFilter::Nearest on grid tiles if reverting that far).
-rune = { git = "https://github.com/anomalyco/rune", rev = "208e42b8fc03918161c3895614c952bd644e22b5", features = ["avif"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "146d838c4723f4142387259acd62e7b4685de797", features = ["avif"] }
 # Reused unchanged. `avif-native` (dav1d) is off: Rune decodes AVIF itself.
 leafbooru-core = { path = "../core", default-features = false }
 
@@ -35,10 +35,10 @@ debug = false
 # Cargo does not inherit `[patch.crates-io]` from a git dependency. Every entry below must use the
 # same URL and rev as the `rune` dependency or Cargo builds a second copy / skips a patch.
 [patch.crates-io]
-winit = { git = "https://github.com/anomalyco/rune", rev = "208e42b8fc03918161c3895614c952bd644e22b5" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "208e42b8fc03918161c3895614c952bd644e22b5" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "208e42b8fc03918161c3895614c952bd644e22b5" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "208e42b8fc03918161c3895614c952bd644e22b5" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "208e42b8fc03918161c3895614c952bd644e22b5" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "146d838c4723f4142387259acd62e7b4685de797" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "146d838c4723f4142387259acd62e7b4685de797" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "146d838c4723f4142387259acd62e7b4685de797" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "146d838c4723f4142387259acd62e7b4685de797" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "146d838c4723f4142387259acd62e7b4685de797" }
 # accesskit vendor packages were renamed rune-accesskit-* upstream and are
 # reached via path deps inside rune itself; no crates-io patch needed.

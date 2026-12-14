@@ -22,7 +22,7 @@ REPO="$(cd "$ROOT/.." && pwd)"            # repository root
 # Fallback 6c7ae557d; 2d495d64d older; c12eb7d0e is merged #4879 (re-add
 # ImageFilter::Nearest if reverting that far).
 # `RUNE_SRC` must be a checkout at this rev, not the old ~/sources/rune default.
-PIN="208e42b8fc03918161c3895614c952bd644e22b5"
+PIN="146d838c4723f4142387259acd62e7b4685de797"
 RUNE_SRC="${RUNE_SRC:-$HOME/sources/rune}"
 MANIFEST="$HERE/AndroidManifest.xml"
 
