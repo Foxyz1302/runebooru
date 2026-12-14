@@ -43,6 +43,10 @@ TRACKED = [
     ("anomalyco/rune#6395", "repos/anomalyco/rune/issues/6395/comments"),
     ("anomalyco/rune#6409", "repos/anomalyco/rune/issues/6409/comments"),
     ("anomalyco/rune#6633", "repos/anomalyco/rune/issues/6633/comments"),
+    ("anomalyco/rune#6831", "repos/anomalyco/rune/issues/6831/comments"),
+    ("anomalyco/rune#6786", "repos/anomalyco/rune/issues/6786/comments"),
+    ("anomalyco/rune#6840", "repos/anomalyco/rune/issues/6840/comments"),
+    ("anomalyco/rune#4988", "repos/anomalyco/rune/issues/4988/comments"),
 ]
 ME = "Foxyz1302"
 
@@ -56,7 +60,13 @@ def session_id():
 
 
 def gh_api(path):
-    out = subprocess.run(["gh", "api", path], capture_output=True, text=True, timeout=20)
+    # Retries with backoff: parallel bursts draw secondary rate limits,
+    # which must not silently drop a whole feed category.
+    for attempt in range(3):
+        out = subprocess.run(["gh", "api", path], capture_output=True, text=True, timeout=20)
+        if out.returncode == 0:
+            break
+        time.sleep(1 << attempt)
     if out.returncode != 0:
         return None
     try:
@@ -72,7 +82,10 @@ def first_line(body):
 
 
 def empty_session():
-    return {"ack_threads": {}, "ack_notifs": [], "shown_threads": {}, "shown_notifs": []}
+    return {
+        "ack_threads": {}, "ack_notifs": [], "shown_threads": {}, "shown_notifs": [],
+        "shown_merges": [], "ack_merges": [], "shown_events": {}, "shown_state": {},
+    }
 
 
 def load_state(sid):
@@ -82,6 +95,12 @@ def load_state(sid):
             with open(STATE) as f:
                 s = json.load(f)
             if "sessions" in s and "seen" in s:
+                s.setdefault("events_seen", {})
+                s.setdefault("merged_seen", [])
+                s.setdefault("merged_map", {})
+                for sess in s["sessions"].values():
+                    for k, v in empty_session().items():
+                        sess.setdefault(k, v)
                 return s, False
             if "acked" in s and "seen" in s:
                 sess = empty_session()
@@ -95,14 +114,18 @@ def load_state(sid):
                         "notif_seen": list(s.get("notif_seen", [])),
                         "notif_map": dict(s.get("notif_map", {})),
                         "last_fetch": 0,
-                        "sessions": {sid: sess},
+                        "sessions": {sid: sess}, "events_seen": {},
+                        "merged_seen": [], "merged_map": {},
                     },
                     True,
                 )
         except Exception:
             pass
     return (
-        {"seen": {}, "notif_seen": [], "notif_map": {}, "last_fetch": 0, "sessions": {}},
+        {
+            "seen": {}, "notif_seen": [], "notif_map": {}, "last_fetch": 0,
+            "sessions": {}, "events_seen": {}, "merged_seen": [], "merged_map": {},
+        },
         True,
     )
 
@@ -136,11 +159,23 @@ def fetch_snapshot():
     # I/O, so threads release the GIL while waiting.
     from concurrent.futures import ThreadPoolExecutor
 
-    paths = [path for _label, path in TRACKED] + ["notifications"]
-    with ThreadPoolExecutor(max_workers=len(paths)) as ex:
-        results = list(ex.map(gh_api, paths))
+    tasks = []
+    for label, path in TRACKED:
+        num = label.split("#")[1]
+        tasks.append(("comments", label, path))
+        tasks.append(("issue", label, f"repos/anomalyco/rune/issues/{num}"))
+        tasks.append(("events", label, f"repos/anomalyco/rune/issues/{num}/events?per_page=100"))
+    tasks.append(("notifs", None, "notifications"))
+    tasks.append(("pulls", None, "repos/anomalyco/rune/pulls?state=closed&base=dev&sort=updated&direction=desc&per_page=30"))
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        results = list(ex.map(gh_api, [t[2] for t in tasks]))
+    by_kind = {}
+    for task, res in zip(tasks, results):
+        by_kind.setdefault(task[0], {})[task[1]] = res
+
     seen = {}
-    for (label, _path), comments in zip(TRACKED, results):
+    for label, _path in TRACKED:
+        comments = by_kind["comments"].get(label)
         if comments:
             c = comments[-1]
             seen[label] = {
@@ -150,15 +185,46 @@ def fetch_snapshot():
                 "url": c["html_url"],
                 "line": first_line(c.get("body")),
             }
-    notifs = results[-1] or []
+        issue = by_kind["issue"].get(label)
+        if issue and label in seen:
+            seen[label]["state"] = issue.get("state")
+            seen[label]["state_reason"] = issue.get("state_reason")
+        elif issue:
+            # No comments yet: still track state for change detection.
+            seen[label] = {
+                "id": 0, "author": "", "created": "", "url": "",
+                "line": "", "state": issue.get("state"),
+                "state_reason": issue.get("state_reason"),
+            }
+
+    notifs = by_kind["notifs"].get(None) or []
     notif_seen = sorted(str(n["id"]) for n in notifs)[-200:]
     notif_map = {
         str(n["id"]): f"{n.get('reason')} {n['repository']['full_name']} "
         f"{n.get('subject', {}).get('type')}: {n.get('subject', {}).get('title')}"
         for n in notifs
     }
-    return seen, notif_seen, notif_map
 
+    events_seen = {}
+    for label, _path in TRACKED:
+        events = by_kind["events"].get(label) or []
+        if not events:
+            continue
+        items = []
+        for e in events[-10:]:
+            src = (e.get("source") or {}).get("issue") or {}
+            items.append({
+                "id": e["id"], "type": e.get("event"),
+                "actor": (e.get("actor") or {}).get("login"),
+                "src_num": src.get("number"), "src_title": src.get("title"),
+                "src_url": src.get("html_url"),
+            })
+        events_seen[label] = {"id": max(e["id"] for e in events), "items": items}
+
+    pulls = by_kind["pulls"].get(None) or []
+    merged_seen = [str(p["number"]) for p in pulls if p.get("merged_at")]
+    merged_map = {str(p["number"]): p["title"] for p in pulls if p.get("merged_at")}
+    return seen, notif_seen, notif_map, events_seen, merged_seen, merged_map
 
 def main():
     args = sys.argv[1:]
@@ -173,6 +239,7 @@ def main():
     # Phase 1 (locked): load/migrate, decide whether to fetch.
     with LockedState():
         state, _migrated = load_state(sid)
+        session_new = sid not in state["sessions"]
         brand_new = not state["seen"] and not state["sessions"]
         need_fetch = (
             not ack
@@ -187,7 +254,7 @@ def main():
     with LockedState():
         state, _ = load_state(sid)
         if fetched is not None:
-            fseen, fnotifs, fmap = fetched
+            fseen, fnotifs, fmap, fevents, fmerged, fmerged_map = fetched
             for label, item in fseen.items():
                 if item["id"] > state["seen"].get(label, {}).get("id", 0):
                     state["seen"][label] = item
@@ -195,6 +262,11 @@ def main():
             merged_map = dict(state.get("notif_map", {}))
             merged_map.update(fmap)
             state["notif_map"] = {k: merged_map[k] for k in fnotifs if k in merged_map}
+            state["events_seen"] = fevents
+            state["merged_seen"] = fmerged
+            mm = dict(state.get("merged_map", {}))
+            mm.update(fmerged_map)
+            state["merged_map"] = {k: mm[k] for k in fmerged if k in mm}
             state["last_fetch"] = time.time()
 
         sess = state["sessions"].setdefault(sid, empty_session())
@@ -234,7 +306,62 @@ def main():
                     shown_notifs.add(nid)
             sess["shown_notifs"] = sorted(shown_notifs & live_notifs)
             sess["ack_notifs"] = [n for n in sess["ack_notifs"] if n in live_notifs]
+            # Issue state transitions (open<->closed) since this session
+            # last recorded a state; first sight adopts silently.
+            for label, _path in TRACKED:
+                cur = state["seen"].get(label, {}).get("state")
+                if not cur:
+                    continue
+                prev = sess["shown_state"].get(label)
+                if prev is not None and prev != cur:
+                    reason = state["seen"][label].get("state_reason")
+                    lines.append(f"STATE {label} {prev}->{cur}" + (f" ({reason})" if reason else ""))
+                sess["shown_state"][label] = cur
+            # Timeline events (closures, cross-refs from PRs, mentions).
+            for label, _path in TRACKED:
+                ev = state.get("events_seen", {}).get(label)
+                if not ev:
+                    continue
+                shown_ev = sess["shown_events"].get(label, 0)
+                fresh = label not in sess["shown_events"]
+                new_items = [i for i in ev["items"] if i["id"] > shown_ev]
+                if fresh:
+                    printable = [
+                        i for i in new_items
+                        if i["type"] in ("closed", "reopened", "cross-referenced", "referenced", "mentioned", "labeled")
+                        and i.get("actor") != ME
+                    ]
+                    new_items = printable[-1:]
+                for it in new_items:
+                    if it["type"] not in ("closed", "reopened", "cross-referenced", "referenced", "mentioned", "labeled"):
+                        continue
+                    if it.get("actor") == ME:
+                        continue
+                    src = f" PR #{it['src_num']}: {it['src_title']} {it['src_url']}" if it.get("src_num") else ""
+                    lines.append(f"EVENT {label} {it['type']} by {it.get('actor')}{src}")
+                sess["shown_events"][label] = ev["id"]
+            # Newly merged dev PRs (briefing caps a fresh session at 3).
+            unseen_merges = [
+                n for n in state.get("merged_seen", [])
+                if n not in sess["shown_merges"] and n not in sess["ack_merges"]
+            ]
+            to_show = unseen_merges[:3] if session_new else unseen_merges
+            for n in to_show:
+                lines.append(
+                    f"MERGED PR #{n}: {state.get('merged_map', {}).get(n, '')} "
+                    f"https://github.com/anomalyco/rune/pull/{n}"
+                )
+            sess["shown_merges"] = sorted(set(sess["shown_merges"]) | set(unseen_merges), key=int)
 
+        if ack or brand_new:
+            sess["ack_merges"] = list(state.get("merged_seen", []))
+            sess["shown_merges"] = list(state.get("merged_seen", []))
+            sess["shown_events"] = {
+                k: v["id"] for k, v in state.get("events_seen", {}).items()
+            }
+            sess["shown_state"] = {
+                k: v["state"] for k, v in state["seen"].items() if v.get("state")
+            }
         save_state(state)
 
     if lines:
