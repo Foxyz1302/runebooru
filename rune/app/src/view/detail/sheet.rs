@@ -144,6 +144,7 @@ pub(crate) fn detail_sheet(
     // No scroll frost gate: σ20 applies whenever the frosted-glass
     // toggle is on, even mid-scroll (see `SHEET_BLUR_SIGMA`).
     let frost_on = shell.frosted_glass();
+    let opaque = shell.sheet_opaque();
     let sheet_offset = std::rc::Rc::clone(&shell.detail.sheet_offset);
     let sheet_drag_offset = std::rc::Rc::clone(&shell.detail.sheet_offset);
     let mut sheet = col()
@@ -154,12 +155,12 @@ pub(crate) fn detail_sheet(
         .padding(16.0)
         .gap(8.0)
         .radius(16.0)
-        .backdrop_blur(if crate::util::env::sheet_opaque() {
+        .backdrop_blur(if opaque {
             rune::BackdropBlur::new(0.0)
         } else {
             frost_blur(frost_on, SHEET_BLUR_SIGMA)
         })
-        .fill(if crate::util::env::sheet_opaque() {
+        .fill(if opaque {
             theme.card
         } else {
             theme.card.alpha(SHEET_FILL_ALPHA)
@@ -265,7 +266,7 @@ pub(crate) fn detail_sheet(
             .flex_wrap()
             .gaps(6.0, 6.0);
         for tag in tags {
-            chips = chips.child(tag_chip(tag, index, theme, inner_width));
+            chips = chips.child(tag_chip(tag, index, theme, inner_width, opaque));
             index += 1;
         }
         sheet = sheet.child(chips);
@@ -318,7 +319,7 @@ fn tag_header(kind: TagKind, theme: &tok::Theme) -> El {
 /// the tap, so a hold never scrolls the sheet or searches by accident.
 /// `max_w` is the sheet's inner width: a very long tag caps there and
 /// its name truncates instead of overflowing the row.
-fn tag_chip(tag: &Tag, index: usize, theme: &tok::Theme, max_w: f32) -> El {
+fn tag_chip(tag: &Tag, index: usize, theme: &tok::Theme, max_w: f32, opaque: bool) -> El {
     let color = kind_color(tag.kind);
     let name = tag.name.clone();
     let long_name = tag.name.clone();
@@ -330,14 +331,14 @@ fn tag_chip(tag: &Tag, index: usize, theme: &tok::Theme, max_w: f32) -> El {
         .gap(6.0)
         .items_center()
         .radius(6.0)
-        .fill(if crate::util::env::sheet_opaque() {
+        .fill(if opaque {
             theme.control_track
         } else {
             color.alpha(0.14)
         })
         .border(
             1.0,
-            if crate::util::env::sheet_opaque() {
+            if opaque {
                 color
             } else {
                 color.alpha(0.40)
@@ -847,14 +848,16 @@ mod tests {
                         0,
                         &theme,
                         200.0,
+                        false,
                     ))
-                    .child(super::tag_chip(&tag("bbbb_tag", 400), 1, &theme, 200.0))
-                    .child(super::tag_chip(&tag("cccc", 0), 2, &theme, 200.0))
+                    .child(super::tag_chip(&tag("bbbb_tag", 400), 1, &theme, 200.0, false))
+                    .child(super::tag_chip(&tag("cccc", 0), 2, &theme, 200.0, false))
                     .child(super::tag_chip(
                         &tag("dddddddddddddddddddddddddddd_long", 300),
                         3,
                         &theme,
                         200.0,
+                        false,
                     )),
             )
         }
@@ -1142,8 +1145,8 @@ mod tests {
             rune::col()
                 .key("tag-count-stage")
                 .size(300.0, 100.0)
-                .child(super::tag_chip(&zero, 0, &theme, 300.0))
-                .child(super::tag_chip(&counted, 1, &theme, 300.0))
+                .child(super::tag_chip(&zero, 0, &theme, 300.0, false))
+                .child(super::tag_chip(&counted, 1, &theme, 300.0, false))
         }
 
         fn collect_names(value: &Value, names: &mut Vec<String>) {

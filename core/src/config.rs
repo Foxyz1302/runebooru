@@ -113,6 +113,11 @@ pub struct StoredSettings {
     /// the plain theme background. Old files keep the default (`true`)
     /// through the container serde default.
     pub detail_background: bool,
+    /// Detail sheet: render the panel and tag chips fully opaque
+    /// (enables the ScrollBlit path for the nested viewport; frosted
+    /// translucency off). Default off (translucent). Old files keep
+    /// the default (`false`) through the container serde default.
+    pub sheet_opaque: bool,
     /// Posts requested per search page (the Flutter `postsPerPage`): the UI
     /// only writes a `PAGE_SIZE_OPTIONS` value, but the file stores whatever
     /// it is given and shells normalize at the point of use. Old files
@@ -166,6 +171,7 @@ impl Default for StoredSettings {
             tile_overlays: true,
             rounded_tiles: true,
             detail_background: true,
+            sheet_opaque: false,
             page_size: PAGE_SIZE,
         }
     }
@@ -654,6 +660,18 @@ mod tests {
         assert!(!loaded.detail_background);
         let loaded: StoredSettings = serde_json::from_str(r#"{}"#).unwrap();
         assert!(loaded.detail_background);
+    }
+
+    #[test]
+    fn sheet_opaque_defaults_off_and_round_trips() {
+        assert!(!StoredSettings::default().sheet_opaque);
+        let mut settings = StoredSettings::default();
+        settings.sheet_opaque = true;
+        let written = serde_json::to_string(&settings).unwrap();
+        let loaded: StoredSettings = serde_json::from_str(&written).unwrap();
+        assert!(loaded.sheet_opaque);
+        let loaded: StoredSettings = serde_json::from_str(r#"{}"#).unwrap();
+        assert!(!loaded.sheet_opaque);
     }
 
     #[test]

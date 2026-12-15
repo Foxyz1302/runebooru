@@ -449,6 +449,13 @@ pub(crate) fn settings_panel(
             theme,
             |s| s.toggle_detail_background(),
         ))
+        .child(toggle(
+            "sheet-opaque-toggle",
+            "opaque sheet",
+            settings.sheet_opaque,
+            theme,
+            |s| s.toggle_sheet_opaque(),
+        ))
         .child(slider_row(
             "neighbor preload",
             format!("{} posts", settings.preload_neighbors),

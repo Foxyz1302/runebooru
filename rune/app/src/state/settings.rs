@@ -288,6 +288,30 @@ impl Shell {
         self.update_settings(|settings| settings.detail_background = enabled);
     }
 
+    /// Whether the tags sheet renders fully opaque (panel + chips),
+    /// allowing the nested viewport to take the ScrollBlit path
+    /// (default off; frosted translucency). A test-launch env override
+    /// (`LEAFBOORU_SHEET_OPAQUE`) wins for the session.
+    pub(crate) fn sheet_opaque(&self) -> bool {
+        if let Some(v) = crate::util::env::sheet_opaque() {
+            return v;
+        }
+        self.model()
+            .map(|model| {
+                model
+                    .settings
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .sheet_opaque
+            })
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn toggle_sheet_opaque(&mut self) {
+        let enabled = !self.sheet_opaque();
+        self.update_settings(|settings| settings.sheet_opaque = enabled);
+    }
+
     /// Whether animated-classified band tiles decode motion-capable and
     /// advance at rest (default on; off is the first-frame still decode).
     pub(crate) fn animate_thumbs(&self) -> bool {
