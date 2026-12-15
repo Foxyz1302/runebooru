@@ -132,6 +132,8 @@ class Driver:
             args += ["--ez", "frosted_glass", "true" if frost else "false"]
         if background is not None:
             args += ["--ez", "detail_background", "true" if background else "false"]
+        if getattr(self, "opaque_enabled", False):
+            args += ["--ez", "sheet_opaque", "true"]
         if source:
             args += ["--es", "source", source]
         if search:
@@ -616,6 +618,7 @@ def freeform(serial, args):
     d.source_default = args.source
     d.frost_override = (args.frost == "on") if args.frost else None
     d.background_override = (args.background == "on") if args.background else None
+    d.opaque_enabled = args.opaque_sheet
     d.launch(fixtures=args.fixtures, state_log=True)
     pid_out, _, _ = adb(serial, "shell", "pidof", PKG)
     pid = int(pid_out.split()[0]) if pid_out.split() else None
@@ -773,6 +776,7 @@ def main():
     ap.add_argument("--source", default="gelbooru", choices=["gelbooru", "sankaku"], help="real profile source for --real/--freeform (safe-rating search follows)")
     ap.add_argument("--frost", choices=["on", "off"], default="", help="session frosted-glass override for launches")
     ap.add_argument("--background", choices=["on", "off"], default="", help="session detail-background override for launches")
+    ap.add_argument("--opaque-sheet", action="store_true", help="diagnostic: opaque panel+chips (ScrollBlit engagement test)")
     args = ap.parse_args()
 
     serial = pick_serial(args.serial)
@@ -808,6 +812,7 @@ def main():
         d.source_default = args.source
         d.frost_override = (args.frost == "on") if args.frost else None
         d.background_override = (args.background == "on") if args.background else None
+        d.opaque_enabled = args.opaque_sheet
         if setup:
             setup(d)
         d.marks = {}

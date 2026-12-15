@@ -20,6 +20,7 @@ static NO_SCRIM: OnceLock<bool> = OnceLock::new();
 static EMPTY_SETTINGS: OnceLock<bool> = OnceLock::new();
 static FRAME_LOG: OnceLock<bool> = OnceLock::new();
 static STATE_LOG: OnceLock<bool> = OnceLock::new();
+static SHEET_OPAQUE: OnceLock<bool> = OnceLock::new();
 static REDUCE_MOTION_ENV: OnceLock<Option<bool>> = OnceLock::new();
 
 pub(crate) fn detail_log() -> bool {
@@ -90,6 +91,12 @@ pub(crate) fn detail_background_override() -> Option<bool> {
 
 pub(crate) fn state_log() -> bool {
     *STATE_LOG.get_or_init(|| flag("LEAFBOORU_STATE_LOG"))
+}
+
+/// Diagnostic only: opaque sheet panel + chip fills/borders (tests
+/// whether ScrollBlit engages for the nested sheet viewport).
+pub(crate) fn sheet_opaque() -> bool {
+    *SHEET_OPAQUE.get_or_init(|| flag("LEAFBOORU_SHEET_OPAQUE"))
 }
 
 /// The explicit environment override. `Some(true)`/`Some(false)` win over the

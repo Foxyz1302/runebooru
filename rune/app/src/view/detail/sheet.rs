@@ -154,8 +154,16 @@ pub(crate) fn detail_sheet(
         .padding(16.0)
         .gap(8.0)
         .radius(16.0)
-        .backdrop_blur(frost_blur(frost_on, SHEET_BLUR_SIGMA))
-        .fill(theme.card.alpha(SHEET_FILL_ALPHA))
+        .backdrop_blur(if crate::util::env::sheet_opaque() {
+            rune::BackdropBlur::new(0.0)
+        } else {
+            frost_blur(frost_on, SHEET_BLUR_SIGMA)
+        })
+        .fill(if crate::util::env::sheet_opaque() {
+            theme.card
+        } else {
+            theme.card.alpha(SHEET_FILL_ALPHA)
+        })
         .shadow(-2.0, 16.0, rune::Color::BLACK.alpha(0.35))
         // Presence slide: up from below + fade on open, reverse on close.
         // Drag-to-close physics are the detail pager's, not this track's;
@@ -322,8 +330,19 @@ fn tag_chip(tag: &Tag, index: usize, theme: &tok::Theme, max_w: f32) -> El {
         .gap(6.0)
         .items_center()
         .radius(6.0)
-        .fill(color.alpha(0.14))
-        .border(1.0, color.alpha(0.40))
+        .fill(if crate::util::env::sheet_opaque() {
+            theme.control_track
+        } else {
+            color.alpha(0.14)
+        })
+        .border(
+            1.0,
+            if crate::util::env::sheet_opaque() {
+                color
+            } else {
+                color.alpha(0.40)
+            },
+        )
         .role("button")
         .label(format!("search {name}"))
         .cursor(rune::Cursor::Pointer)
