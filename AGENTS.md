@@ -97,6 +97,44 @@ Source-only repo for now; no releases yet.
   `adb input` slow drags are injection-bound ~90 Hz — fling/settle windows
   are the truth. Segments must stay ≤30 s or the ~32 MiB ring overwrites
   the start.)
+- **Perf/debugging tooling inventory:**
+  - `scripts/device-perf.py` (on-device, Perfetto): submit
+    (`QueuePresentKHR`, matched by pid captured at record start — trace
+    process names are intermittently None) vs display (`present`
+    slices) cadence; ramp/steady/settle windows; grouped launches;
+    hook-based navigation; `--freeform` records ≤30 s trace segments +
+    state telemetry while the user acts freely and groups presents by
+    concurrent app state (wall/monotonic clock-calibrated). Flags:
+    `--frost/--background on|off`, `--opaque-sheet` (pin-latest+),
+    `--real` (Gelbooru `rating:g` / Sankaku `rating:s` defaults),
+    `--fixtures` freeform. adb slow drags are injection-bound (~90 Hz).
+  - State telemetry (app): `LEAFBOORU_STATE_LOG` (extra `state_log`)
+    emits quantized detail-state transitions from `poll` (`STATE t=…
+    page/phase/zoom/dismiss/sheet/settings`, `rune/app/src/app.rs`).
+  - Desktop profile harness: opt-in `--features profile` (frame-profile
+    JSONL via `RUNE_FRAME_LOG`/`RUNE_COMMIT_BUDGET_MS=1`, collector
+    `LEAFBOORU_PROFILE_JSONL`); ignored manual harnesses in
+    `rune/app/src/profile_harness.rs` (`phone_sheet_harness`,
+    `phone_overlay_rounding_harness`, `bisect_*`); scenarios
+    `rune/scripts/profile-*.json` (+ `rune/scripts/README.md` §5,
+    `profile-phone-analyze.py`).
+  - Startup hooks (permanent interface): desktop `--profile-dir`,
+    `--fixtures`, `--search`, `--open`, `--settings` on main; `--sheet`,
+    `--source` on pin-latest. Android extras map in `LeafbooruActivity`:
+    intent hooks (`open` int, `sheet`/`settings` flags, `search`/
+    `source`/`profile_dir` strings), session settings overrides
+    (`frosted_glass`, `detail_background`; `sheet_opaque` pin-latest+),
+    legacy diagnostics (`no_images`, `no_overlays`, `empty_tiles`,
+    `tile_clip`, `no_chip_clip`, `no_chip_truncate`, `no_scrim`,
+    `empty_settings`, `detail_log`, `state_log`, `commit_budget`,
+    `ahb_fence` default true, `probe`).
+  - Diagnostic branches (experiments, not shipped): `diag-dup-chips`
+    (committed+pushed; `LEAFBOORU_DUP_CHIPS` mounts chips twice —
+    verdict: offscreen instances are free, sheet cost unchanged);
+    rects-only chips recipe (NOT committed — applied on tip146 then
+    reverted: `tag_chip` early-returns a plain rect at estimated width
+    under `LEAFBOORU_SHEET_RECTS`; verdict: text ≈15% of sheet cost);
+    `diag-opaque-sheet` worktree superseded by the pin-latest toggle.
 - Headless: `cargo run --manifest-path rune/Cargo.toml -p rune-leafbooru -- --snap <png> --tree <json> --realtime`
   (debug build, or release with `--features tooling`).
 - Automation MUST launch with a profile sandbox and never against the live
@@ -129,14 +167,18 @@ Source-only repo for now; no releases yet.
   repo `scripts/gh-watch` (PATH symlinked), state
   `~/.cache/runebooru/gh-watch.json`. Per-session model: every agent
   session (main AND subagents — subagents run it first thing, before
-  upstream-dependent work) is briefed once per new item on tracked
-  threads **#6176** profiler, **#2360** corners, **#6395** frost,
-  **#6409** PaintKeep/ScrollBlit, **#6633** regression, plus unread
-  notifications; `--ack` acks only the calling session, so no session
-  can consume another's briefing. Fetch throttles to one API check per
-  60 s (`GH_WATCH_INTERVAL=0` disables, `--force` bypasses); output is
-  never throttled. The upstream bot replies in minutes and marks
-  decision asks `needs_decision` — surface those the same session.
+  upstream-dependent work) is briefed once per new item (v4: comments,
+  issue **state transitions**, **timeline events** incl. PR
+  cross-references, and **merged-to-dev PRs**, plus unread
+  notifications) on tracked threads **#6176** profiler, **#2360**
+  corners, **#6395** frost, **#6409** PaintKeep/ScrollBlit, **#6633**
+  regression, **#6831** blur resample, **#6786** frame hooks, **#6840**
+  blur reuse, **#4988** ramp; `--ack` acks only the calling session, so
+  no session can consume another's briefing. Fetch throttles to one API
+  check per 60 s (`GH_WATCH_INTERVAL=0` disables, `--force` bypasses);
+  output is never throttled. The upstream bot replies in minutes and
+  marks decision asks `needs_decision` — surface those the same
+  session.
   Manual fallback: `gh api notifications`, `gh issue view <n>`.
   Add new threads to the script's TRACKED list when filing.
 
