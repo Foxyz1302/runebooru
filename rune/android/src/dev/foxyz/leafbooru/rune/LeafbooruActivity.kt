@@ -241,6 +241,7 @@ class LeafbooruActivity : RuneActivity() {
         setFlag("no_chip_truncate", "LEAFBOORU_NO_CHIP_TRUNCATE")
         setFlag("detail_log", "LEAFBOORU_DETAIL_LOG")
         setFlag("state_log", "LEAFBOORU_STATE_LOG")
+        setFlag("dup_chips", "LEAFBOORU_DUP_CHIPS")
         setFlag("no_scrim", "LEAFBOORU_NO_SCRIM")
         setFlag("empty_settings", "LEAFBOORU_EMPTY_SETTINGS")
         setString("commit_budget", "RUNE_COMMIT_BUDGET_MS")

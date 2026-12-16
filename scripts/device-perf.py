@@ -100,13 +100,15 @@ class Driver:
     def key(self, code):
         self.shell("input", "keyevent", str(code))
 
-    def launch(self, fixtures=None, open_index=None, sheet=False, settings=False, state_log=False, source=None, search=None, frost=None, background=None):
+    def launch(self, fixtures=None, open_index=None, sheet=False, settings=False, state_log=False, source=None, search=None, frost=None, background=None, dup_chips=None):
         if fixtures is None:
             fixtures = getattr(self, "fixtures", True)
         if frost is None:
             frost = getattr(self, "frost_override", None)
         if background is None:
             background = getattr(self, "background_override", None)
+        if dup_chips is None:
+            dup_chips = getattr(self, "dup_chips_enabled", False)
         # Real launches always carry a safe-rating search (content
         # safety for screenshots/traces): rating:s on Sankaku,
         # rating:g on Gelbooru.
@@ -132,6 +134,8 @@ class Driver:
             args += ["--ez", "frosted_glass", "true" if frost else "false"]
         if background is not None:
             args += ["--ez", "detail_background", "true" if background else "false"]
+        if dup_chips:
+            args += ["--ez", "dup_chips", "true"]
         if source:
             args += ["--es", "source", source]
         if search:
@@ -616,6 +620,7 @@ def freeform(serial, args):
     d.source_default = args.source
     d.frost_override = (args.frost == "on") if args.frost else None
     d.background_override = (args.background == "on") if args.background else None
+    d.dup_chips_enabled = args.dup_chips
     d.launch(fixtures=args.fixtures, state_log=True)
     pid_out, _, _ = adb(serial, "shell", "pidof", PKG)
     pid = int(pid_out.split()[0]) if pid_out.split() else None
@@ -773,6 +778,7 @@ def main():
     ap.add_argument("--source", default="gelbooru", choices=["gelbooru", "sankaku"], help="real profile source for --real/--freeform (safe-rating search follows)")
     ap.add_argument("--frost", choices=["on", "off"], default="", help="session frosted-glass override for launches")
     ap.add_argument("--background", choices=["on", "off"], default="", help="session detail-background override for launches")
+    ap.add_argument("--dup-chips", action="store_true", help="diagnostic: mount tag chips twice (instance-count probe)")
     args = ap.parse_args()
 
     serial = pick_serial(args.serial)
@@ -808,6 +814,7 @@ def main():
         d.source_default = args.source
         d.frost_override = (args.frost == "on") if args.frost else None
         d.background_override = (args.background == "on") if args.background else None
+        d.dup_chips_enabled = args.dup_chips
         if setup:
             setup(d)
         d.marks = {}

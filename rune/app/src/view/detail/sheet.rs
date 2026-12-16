@@ -256,9 +256,12 @@ pub(crate) fn detail_sheet(
             .w_full()
             .flex_wrap()
             .gaps(6.0, 6.0);
-        for tag in tags {
-            chips = chips.child(tag_chip(tag, index, theme, inner_width));
-            index += 1;
+        let reps = if crate::util::env::dup_chips() { 2 } else { 1 };
+        for _ in 0..reps {
+            for tag in tags {
+                chips = chips.child(tag_chip(tag, index, theme, inner_width));
+                index += 1;
+            }
         }
         sheet = sheet.child(chips);
     }
