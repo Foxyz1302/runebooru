@@ -57,8 +57,8 @@ Android (arm64 APK; needs the Android SDK/NDK, kotlinc, and an arm64
 
 ```sh
 git -C ~/sources/rune fetch origin dev
-git -C ~/sources/rune worktree add --detach /tmp/rune-a17957657 a179576570a87998f7495d69272826991650bffe
-RUNE_SRC=/tmp/rune-a17957657 MPV_LIBRARY_DIR=/path/to/dir-with-libmpv \
+git -C ~/sources/rune worktree add --detach /tmp/rune-146d838c4 146d838c4723f4142387259acd62e7b4685de797
+RUNE_SRC=/tmp/rune-146d838c4 MPV_LIBRARY_DIR=/path/to/dir-with-libmpv \
   bash rune/android/build.sh --build-only --release --abi arm64-v8a
 # APK: rune/android/build/arm64-v8a/rune-leafbooru-arm64-v8a.apk
 ```

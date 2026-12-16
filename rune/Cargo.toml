@@ -11,16 +11,13 @@ publish = false
 
 [workspace.dependencies]
 # Rune is pinned to one rev for the whole port; `dev` is never rewritten.
-# a17957657 is dev tip incl. b3a4cbd77 (#6637 1-tap premultiplied filtering),
-# 9f75a05fb (#6638 MobileTbdr retained-damage gating), 797b729a7 (#6615 Android
-# ScrollBlit for photo grids + mobile outline_gliding off + integer pixel snap),
+# 146d838c4 is dev incl. 38cc2ae7e (#6840 confirmed backdrop-pyramid reuse), b3a4cbd77 (#6637 1-tap premultiplied filtering), 9f75a05fb (#6638 MobileTbdr),
+# 797b729a7 (#6615 Android ScrollBlit + mobile outline_gliding off + integer pixel snap),
 # on top of 7349c613d, on top of e2efa0e (6b769d486 #6407 backdrop_blur fix +
 # RUNE_GPU_LOG), on top of 6c7ae55 (#6394), on top of 2d495d64d (#6145), on top
 # of fdfcc0b21 (#5594), on top of 53432e17f (#5300), on top of 1ecebea (#5022
 # AHB import and #5006 layer reuse) and the 2b3fcfdaa set
-# (#4995 pinned shaders/damage, #4997 live image_fast, #4991 idle font
-# eviction, #4993 outline-free Vulkan glyphs, #4986/#4979/#4971).
-# Fallback 7349c613d; 2d495d64d older; c12eb7d0e is merged #4879 (re-add
+# Fallback a17957657 (7349c613d older); 2d495d64d older; c12eb7d0e is merged #4879 (re-add
 # ImageFilter::Nearest on grid tiles if reverting that far).
 rune = { git = "https://github.com/anomalyco/rune", rev = "146d838c4723f4142387259acd62e7b4685de797", features = ["avif"] }
 # Reused unchanged. `avif-native` (dav1d) is off: Rune decodes AVIF itself.

@@ -5,7 +5,7 @@ decodes AVIF itself. This workspace needs its own `[patch.crates-io]` block
 (same URL/rev as the `rune` dependency) because Cargo does not inherit patches
 from a git dependency.
 
-Pinned Rune rev: `a179576570a87998f7495d69272826991650bffe` (**dev** tip incl. #6637 premultiplied 1-tap filtering, #6638 MobileTbdr retained-damage gating, #6615 Android ScrollBlit for photo grids + mobile outline_gliding off + integer pixel snap, on top of `7349c613d`, on top of `e2efa0e` #6407 backdrop_blur fix). Fallback `7349c613d`. Bump to a newer `dev` only after re-testing the phone numbers.
+Pinned Rune rev: `146d838c4723f4142387259acd62e7b4685de797` (**dev** incl. #6840 backdrop-pyramid reuse, #6637 premultiplied 1-tap, #6638 MobileTbdr, #6615 ScrollBlit). Unmerged `pin-latest` branch: `43bdb657d` + opaque-sheet toggle, pending owner verdict. Fallback `a17957657`. Bump to a newer `dev` only after re-testing the phone numbers (scripts/device-perf.py harness). Bump to a newer `dev` only after re-testing the phone numbers.
 Parity gate: [`../docs/RUNE-PORT-PLAN.md`](../docs/RUNE-PORT-PLAN.md). Rework status and deviations:
 [`../docs/RUNE-REWORK-PLAN.md`](../docs/RUNE-REWORK-PLAN.md) and
 [`../docs/notes/2026-12-07-rune-port.md`](../docs/notes/2026-12-07-rune-port.md).
@@ -90,8 +90,8 @@ script, not the main repository and not `CARGO_TARGET_DIR`.
 
 ```sh
 git -C ~/sources/rune fetch origin dev
-git -C ~/sources/rune worktree add --detach /tmp/opencode/rune-a17957657 a179576570a87998f7495d69272826991650bffe
-RUNE_SRC=/tmp/opencode/rune-a17957657 bash rune/android/build.sh --release --abi arm64-v8a
+git -C ~/sources/rune worktree add --detach /tmp/opencode/rune-146d838c4 146d838c4723f4142387259acd62e7b4685de797
+RUNE_SRC=/tmp/opencode/rune-146d838c4 bash rune/android/build.sh --release --abi arm64-v8a
 ```
 
 The manifest uses `applicationId dev.foxyz.leafbooru.rune`, minSdk 26. The release APK contains
@@ -110,12 +110,12 @@ defaults apps to 60 Hz if neither vote lands. Debug intent extras: `fixtures`, `
 
 ## Status
 
-- Rework stages 0–7 implemented; 441 tests pass on `a17957657` (+9 leaf-pasteboard, +4 leaf-ui). Every app source file is under
+- Rework stages 0–7 implemented; 443 tests pass on `146d838c4` (+9 leaf-pasteboard, +4 leaf-ui). Every app source file is under
   the ~600 non-test-line target.
 - Desktop: model/search/paging, virtualized waterfall + justified grid, AVIF thumbnails, animated
   media in detail, pager/zoom/media tiers, facts sheet, settings/credentials/cache, mpv software
   video, frame-time HUD.
-- Android: shared shell + Kotlin host; release APK ~31 MB on the `a17957657` build
+- Android: shared shell + Kotlin host; release APK ~33 MB on the `146d838c4` build
   (the fixture clip is an asset). Phone smoke: grid loads from app-private storage, swipes pan
   the grid, the search capsule and detail chrome sit inside the system insets, and detail
   opens/closes from the grid. Video opens from `ImageReader` → AHB → `NativeSurface`, so the
@@ -158,7 +158,7 @@ defaults apps to 60 Hz if neither vote lands. Debug intent extras: `fixtures`, `
 - HUD reports `update_ms + encode_ms`, refresh and skipped frames, not scanout latency. It has no
   Android samples: Rune's Android host still does not wire `App::on_frame_encoded`. Use
   `LEAFBOORU_FRAME_LOG=1` (or `RUNE_COMMIT_BUDGET_MS=8`) on Android.
-- Android uses `a17957657` with default `Linear` (grid scroll ~119 Hz overlays-on via #6615 ScrollBlit; details sheet still 16 ms flat — see #6633 and the AGENTS.md phone backlog). Reverting to `c12eb7d0e` needs
+- Android uses `146d838c4` with default `Linear` (grid ~119 Hz overlays-on via #6615 ScrollBlit; translucent sheet cannot blit — opaque toggle on pin-latest branch; see #7056 and the AGENTS.md backlog). Reverting to `c12eb7d0e` needs
   `ImageFilter::Nearest` on grid tiles (~80.6 fps vs 58.7 with Linear). The grid draws under both
   system bars (`safe_top` joins `spec.top_inset`, `safe_bottom` joins `content_height`); tile
   hover is desktop-only; detail paging/zoom use the 2-D 100 ms tracker and prefetch neighbour

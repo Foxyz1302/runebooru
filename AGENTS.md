@@ -44,19 +44,25 @@ Source-only repo for now; no releases yet.
   app-side. Protect that boundary now; extract a `media-ui` tier move-only
   when safe; design generic grid/detail APIs against a second real app,
   not hypothetically.
-- **Profiler largely exists; delivery is the gap:** Rune ships
+- **Profiler largely exists and now delivers on Android:** Rune ships
   `on_frame_encoded`/`on_frame_stage` (17 stages), opt-in `frame-profile`
   (`RUNE_FRAME_LOG` JSONL, wall + CPU per stage), `rune-perf-monitor`
-  (`PerfPanel`, `rune.perf.v1` export) and OTLP slow-interaction traces —
-  this app uses only its own HUD. Missing: Android delivery of the frame
-  hooks (phone HUD still polls intervals), a Chrome Trace/Perfetto export,
-  pipeline/layer build events (plain isolation builds were fixed upstream in #4480/#4672, already in pin and #6123 closed on that basis; effect-format first-use builds remain the residual), GPU time (timestamp ring landed #6363 but desktop-host delivery only; Android still absent — #6176). The residual ramp is still perceptible; hypotheses
-  ranked in the profiler investigation (sync pipeline builds, PaintKeep
-  cold misses — #5972 in the current pin, device DVFS).
+  (`PerfPanel`, `rune.perf.v1` export) and OTLP slow-interaction traces.
+  Android delivery landed upstream in #6786 (in pin since `208e42b8f`);
+  #6176 closed on that basis. Our Android HUD consumes
+  `on_frame_encoded` commit stamps (single-writer; poll sampler deleted —
+  see backlog 2026-12-16). Remaining gaps: no Android scanout clock
+  (`on_frame_presented` silently dropped at 208e; `presents_at` is a
+  Choreographer target estimate), Present stage absent under
+  PresentWorker offload, pipeline/layer build *events* (plain isolation
+  builds were fixed upstream in #4480/#4672, #6123 closed; effect-format
+  first-use builds remain the residual). The residual ramp is a
+  cold-clock multiplier on steady cost (see backlog 2026-12-16), not a
+  separate rebuild bug.
 
 ## Stack
 
-- Rune pinned at `a179576570a87998f7495d69272826991650bffe` (dev tip incl. `b3a4cbd77` #6637 1-tap premultiplied filtering + `9f75a05fb` #6638 MobileTbdr retained-damage gating + `797b729a7` #6615 Android ScrollBlit for photo grids / mobile outline_gliding off / integer pixel snap, on top of `7349c613d`, on top of `e2efa0e` #6407 backdrop_blur fix, `6c7ae557d` #6394, `2d495d64d` #6145, `fdfcc0b21` #5594, `53432e17f` #5300, `1ecebea` #5022). `rune/Cargo.toml` is the pin; `build.sh` fails on a `RUNE_SRC` mismatch. Fallback `7349c613d`.
+- Rune pinned at `146d838c4723f4142387259acd62e7b4685de797` on main (dev incl. `38cc2ae7e` #6840 confirmed backdrop-pyramid reuse on unsplit whole-frame draws, `9f75a05fb` #6638 MobileTbdr, `b3a4cbd77` #6637 1-tap premultiplied filtering, `797b729a7` #6615 Android ScrollBlit). Unmerged branch `pin-latest` (`d1f0eba`, pushed) bumps to `43bdb657d22a0178ad648ecc3f6ded0abedfdf99` and adds the opaque-sheet Settings toggle — pending owner verdict (see backlog 2026-12-16). `rune/Cargo.toml` is the pin; `build.sh` fails on a `RUNE_SRC` mismatch. Fallback `a17957657`. Do not bump again until the branch verdict lands (keep A/Bs single-variable).
   Downstream patch table: accesskit vendor packages were renamed
   `rune-accesskit-*` upstream and are reached via path deps inside rune —
   no crates-io patches for them; the remaining vendor patches stay git-rev.
@@ -71,7 +77,7 @@ Source-only repo for now; no releases yet.
 
 ## Commands
 
-- Tests: `cargo test --manifest-path rune/Cargo.toml -p rune-leafbooru` (441; +9 `leaf-pasteboard`, +4 `leaf-ui`; clone merge netted −9 vs 440 before this batch. Core via `core/Cargo.toml`, its `avif_media_decodes_for_ui_shells` fails pre-existing under the rune workspace's `default-features = false` core build, unrelated). Opt-in `--features profile` adds frame-profile logging (default off; +3 collector tests, +4 ignored manual harnesses).
+- Tests: `cargo test --manifest-path rune/Cargo.toml --release -p rune-leafbooru -- --test-threads=2` (443; use threads=2 — default-parallel full runs intermittently flake 2 timing-sensitive tests on this machine, all pass at threads=2/solo; +9 `leaf-pasteboard`, +4 `leaf-ui`; clone merge netted −9 vs 440 before this batch. Core via `core/Cargo.toml`, its `avif_media_decodes_for_ui_shells` fails pre-existing under the rune workspace's `default-features = false` core build, unrelated). Opt-in `--features profile` adds frame-profile logging (default off; +3 collector tests, +4 ignored manual harnesses).
 - Compiler cache: `kache` via `rustc-wrapper` in `~/.cargo/config.toml`
   (machine-global, wrapper line only — do not run `kache init`: no fish
   shims, daemon, or auto-delete wanted). Content-addressed store with
@@ -85,6 +91,12 @@ Source-only repo for now; no releases yet.
 - Android APK: fetch a Rune worktree at the pin, then
   `RUNE_SRC=<checkout> MPV_LIBRARY_DIR=<arm64 libmpv dir> bash rune/android/build.sh --build-only --release --abi arm64-v8a`.
   APK lands in `rune/android/build/arm64-v8a/`.
+- Device perf harness: `~/.local/share/runebooru-perf-venv/bin/python scripts/device-perf.py [--only a,b] [--frost on|off] [--background on|off] [--opaque-sheet] [--real|--freeform --seconds N]`
+  (Perfetto submit-vs-display cadence, ramp/steady/settle windows; venv is
+  machine-local, recreate with `pip install perfetto pillow` if missing.
+  `adb input` slow drags are injection-bound ~90 Hz — fling/settle windows
+  are the truth. Segments must stay ≤30 s or the ~32 MiB ring overwrites
+  the start.)
 - Headless: `cargo run --manifest-path rune/Cargo.toml -p rune-leafbooru -- --snap <png> --tree <json> --realtime`
   (debug build, or release with `--features tooling`).
 - Automation MUST launch with a profile sandbox and never against the live
@@ -99,7 +111,16 @@ Source-only repo for now; no releases yet.
   instead of the restored query; after sign-in when a stored account holds
   the first search), `--open <n>` (0-based index into the first loaded
   page, clamped to the last loaded post, opened once that page lands),
-  `--settings` (panel open on launch). Canonical automation launch:
+  `--settings` (panel open on launch), `--sheet` (sheet open with
+  `--open`), `--source <id>` (session source override). Android parity via
+  intent extras mapped in `LeafbooruActivity` (`open` int, `sheet`/
+  `settings`/`state_log`/`sheet_opaque`/`frosted_glass`/`detail_background`
+  booleans, `search`/`source`/`profile_dir` strings → `LEAFBOORU_*` env;
+  `profile_dir` resolves relative to filesDir). Session settings overrides:
+  `LEAFBOORU_FROSTED_GLASS`, `LEAFBOORU_DETAIL_BACKGROUND`,
+  `LEAFBOORU_SHEET_OPAQUE` (tri-state; persisted setting unchanged).
+  Fixture posts with `id % 5 == 1` carry 60 tags (sheet scroll range).
+  Canonical automation launch:
   `--profile-dir /tmp/<scratch> --fixtures --search "<query>" --open <n>`
   plus Rune's `--snap/--tree/... --realtime` flags. Malformed hooks abort
   the launch (exit 2) instead of falling back to the live profile.
@@ -1199,6 +1220,55 @@ Pending on-device checks, accumulated 2026-12-11:
   `tests::tile_opens_with_overlays_off_and_square_corners`, core
   `config::tests::tile_overlays_and_rounded_tiles_round_trip_and_default_on`.
 - Shell: immersive system bars in detail, IME/search focus, bottom_ui.
+
+- **Handover state (2026-12-16, pre-compaction snapshot)**:
+  - **Pins/branches:** main at `3d9c988` (pin `146d838c4`, gh-watch v4,
+    `2852657` venv path). Unmerged pushed branch `pin-latest` at `d1f0eba`
+    (pin `43bdb657d` + opaque-sheet **Settings toggle**, default off +
+    env override; 443 app + 79 core tests pass). Gate: owner tries
+    `~/runebooru-opaque-sheet.apk` (toggle build, SHA-256 `8fdda608…55efb0`,
+    same signing cert as installed builds) — flip Settings → opaque sheet
+    and compare sheet scroll (frost off cleanest); then merge `pin-latest`
+    (expect a comment-only conflict in `rune/Cargo.toml` pin notes) or
+    split pin-only. APKs in home dir are scratch, not releases.
+    `~/runebooru-pin-latest.apk` is the env-gated variant — superseded.
+  - **Phone state uncertain:** last adb-installed build was the `208e42b8f`
+    stack (HUD fix + hooks); owner self-installs via SFTP since. Verify by
+    Settings → opaque sheet presence (= toggle build) before trusting
+    device A/Bs. Perf venv: `~/.local/share/runebooru-perf-venv`.
+  - **HUD fixed (merged `fc9a589`):** Android was dual-writer (encoded
+    CPU samples vs poll intervals in one deque → 3 ms/380 Hz hopping).
+    Now single-writer commit intervals from `on_frame_encoded` `at()`
+    stamps (Drawn only), host `refresh_hz` (label always 120 — judge by
+    ms), poll sampler deleted. Known limits: commit ≠ presented
+    intervals (no Android scanout clock at 208e; `on_frame_presented`
+    dropped upstream), Present stage absent under PresentWorker offload.
+  - **Sheet verdict (upstream-closed):** translucent sheet cannot
+    ScrollBlit (compositing semantics) — https://github.com/anomalyco/rune/issues/7056
+    closed NOT_PLANNED with that analysis; opaque panel+chips is the
+    supported fast path (our toggle). Frost tax after #6840: sheet
+    submits 18.3 ms frost-on vs ~13.3 ms frost-off (was 23.3 vs 12.1);
+    https://github.com/anomalyco/rune/issues/6831 closed by
+    https://github.com/anomalyco/rune/pull/6840, residual Part-draw
+    blur cost commented there. Rects-only diagnostic: text = ~15% of
+    sheet cost; dup-chips: offscreen instances free. Do not re-litigate
+    windowing/baking/caching for the sheet.
+  - **Ramp verdict:** cold-clock multiplier on steady cost + first-use
+    uploads; at-budget surfaces show ~none. https://github.com/anomalyco/rune/issues/4988
+    closed on that model. https://github.com/anomalyco/rune/issues/6633 and
+    https://github.com/anomalyco/rune/issues/6409 closed (ScrollBlit/PaintKeep
+    landed: #6615/#6637/#6638/#6681/#6701/#6702/#6772). https://github.com/anomalyco/rune/issues/6176
+    closed (#6786 delivery). Desktop corners: https://github.com/anomalyco/rune/pull/2360
+    closed superseded by merged https://github.com/anomalyco/rune/pull/7948
+    (single-surface Wayland CSD) — retiring our transparent-corners
+    workaround needs a pin bump past it + desktop verification; do it
+    only as its own change.
+  - **Next moves:** (1) owner opaque verdict → merge/split `pin-latest`;
+    (2) harness subset on the merged pin (`--frost on/off`, sheet + grid);
+    (3) later bump past `5a99e1977` dev tip (517 commits past `43bdb657d`
+    at last fetch) only on a trigger (sheet/scroll fix, ~5-day drift) with
+    the harness subset as gate; (4) kache cache was emptied 2026-12-15 —
+    cold builds until rewarm, do not re-empty routinely.
 
 ## Autonomous verification gaps (harness cannot prove; desktop eyeball)
 
